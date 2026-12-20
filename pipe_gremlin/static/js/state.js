@@ -19,7 +19,7 @@ export const state = {
   inspectorTab: "code", // code | preview | profile | runs
 
   showPackets: true,
-  showDrones: true,
+  showDrones: false,
   viewMode3D: true,
   workspaceFiles: [],
   activeEdgePulses: new Map(), // edgeId -> timestamp ms
@@ -106,6 +106,7 @@ export function toast(message, kind = "info") {
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
   el.textContent = message;
+  if (kind === "success" || kind === "info") stack.querySelectorAll(".success, .info").forEach(t => t.remove());
   stack.appendChild(el);
   setTimeout(() => {
     el.style.opacity = "0";

@@ -7,6 +7,7 @@ import binascii
 import json
 import mimetypes
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -37,6 +38,7 @@ from .engine import EventBus, ExecutionEngine
 from .governance import apply_dynamic_masking, mask_profile_stats, scan_node_governance
 from .lineage import build_lineage_graph, compute_blast_radius
 from .models import ENVIRONMENTS, detect_cycle, has_permission, new_id, utc_now
+from .providers import provider_status
 from .scheduler import FactoryScheduler
 from .tick_importer import import_tick_snapshot, is_tick_snapshot
 from .warehouse import WarehouseManager
@@ -65,8 +67,10 @@ class PipeGremlinApp:
                 self.swarm.ensure_agents(ws["id"])
             return
 
+        starter = self.store.create_workspace(name="My pipeline", workspace_id="ws_start")
+        self.swarm.ensure_agents(starter["id"])
         ws = self.store.create_workspace(
-            name="AetherCommerce Foundry",
+            name="Example · AetherCommerce",
             description="Production revenue, CRM, clickstream & ML fraud detection industrial data foundry.",
             workspace_id="ws_aether",
         )
@@ -230,7 +234,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                             "status": "ok",
                             "version": __version__,
                             "started_at": app.started_at,
-                            "llm_configured": bool(app.settings.openai_api_key or app.settings.gemini_api_key),
+                            "llm_configured": any(p["configured"] for p in provider_status(app.settings).values()),
                             "workspaces_count": len(app.store.list_workspaces()),
                         }
                     )
@@ -455,8 +459,9 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         self._send_json(
                             {
                                 "agents": app.swarm.ensure_agents(ws_id),
+                                "providers": provider_status(app.settings),
                                 "actions": app.store.list_agent_actions(ws_id, env, limit=60),
-                                "llm_configured": bool(app.settings.openai_api_key or app.settings.gemini_api_key),
+                                "llm_configured": any(p["configured"] for p in provider_status(app.settings).values()),
                             }
                         )
                         return
@@ -573,6 +578,12 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
 
+        def _seed_sql(self, source: dict, target: dict) -> dict:
+            if target["node_type"] == "sql" and not target["code"].strip():
+                code = "SELECT * FROM {{ ref('" + source["table_name"] + "') }}"
+                return app.store.update_node(target["id"], {"code": code})
+            return target
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
@@ -581,6 +592,15 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
 
             try:
                 body = self._read_json()
+                is_sensitive_action = (
+                    parts[3:] in (["agents", "draft"], ["agents", "build"], ["connectors", "clickhouse-tables"])
+                    or (len(parts) == 4 and parts[:2] == ["api", "agent-actions"] and parts[3] in ("apply", "reject"))
+                )
+                if is_sensitive_action:
+                    origin = self.headers.get("Origin")
+                    host_hdr = (self.headers.get("Host") or "").strip().lower()
+                    if origin and urlparse(origin).netloc.lower() != host_hdr:
+                        raise PermissionError("Use the pipeline editor on this server.")
 
                 # Webhook ingestion endpoint (accepts JSON object or array)
                 if len(parts) == 3 and parts[0] == "api" and parts[1] == "webhooks":
@@ -636,7 +656,14 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         auth = self._require("edit")
                         if not auth:
                             return
-                        node = app.store.create_node(ws_id, env, body)
+                        with app.store.tx():
+                            node = app.store.create_node(ws_id, env, body)
+                            if body.get("input_id"):
+                                source = app.store.get_node(body["input_id"])
+                                if not source or source["workspace_id"] != ws_id or source["env"] != env or source["id"] == node["id"]:
+                                    raise ValueError("Choose an input from the same pipeline and environment.")
+                                app.store.create_edge(ws_id, env, {"source_id": source["id"], "target_id": node["id"]})
+                                node = self._seed_sql(source, node)
                         app.store.add_audit(ws_id, env, auth[1], auth[0], "node.create", "node", node["id"], f"Created {node['node_type']} node '{node['name']}'")
                         app.bus.publish("graph_updated", {"workspace_id": ws_id, "env": env})
                         self._send_json(node, status=201)
@@ -665,7 +692,10 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         if cyc:
                             self._send_json({"error": f"Connection would create a cycle: {' -> '.join(cyc)}"}, status=400)
                             return
-                        edge = app.store.create_edge(ws_id, env, body)
+                        with app.store.tx():
+                            edge = app.store.create_edge(ws_id, env, body)
+                            if not any(e["target_id"] == tgt_id for e in edges):
+                                self._seed_sql(app.store.get_node(src_id), app.store.get_node(tgt_id))
                         app.store.add_audit(ws_id, env, auth[1], auth[0], "edge.create", "edge", edge["id"], f"Wired conduit {edge['source_id']} -> {edge['target_id']}")
                         app.bus.publish("graph_updated", {"workspace_id": ws_id, "env": env})
                         self._send_json(edge, status=201)
@@ -886,6 +916,15 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         )
                         return
 
+                    if parts[3:] == ["connectors", "clickhouse-tables"]:
+                        if not self._require("edit"):
+                            return
+                        if not app.store.get_workspace(ws_id):
+                            raise ValueError("Workspace not found.")
+                        tables = app.engine.clickhouse.query(ws_id, body, discover=True, password=body.get("password"))
+                        self._send_json({"tables": [{"name": t["name"]} for t in tables]})
+                        return
+
                     if sub == "connectors" and len(parts) == 5 and parts[4] == "sqlite-tables":
                         auth = self._require("edit")
                         if not auth:
@@ -1002,6 +1041,19 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                             return
 
                     if sub == "agents":
+                        if parts[4:] in (["draft"], ["build"]):
+                            auth = self._require("edit")
+                            if not auth:
+                                return
+                            if env != "dev":
+                                raise ValueError("Design and build in development, then promote from Deploy.")
+                            if parts[4] == "draft":
+                                self._send_json(app.swarm.draft_pipeline(ws_id, body, auth[1], auth[0]), status=201)
+                            elif self._require("run"):
+                                self._send_json(app.swarm.build_pipeline(
+                                    ws_id, body.get("scope"), body.get("target_node_id"), auth[1], auth[0],
+                                    expected_assets=body.get("expected_assets")))
+                            return
                         if len(parts) == 5 and parts[4] == "sweep":
                             auth = self._require("run")
                             if not auth:
@@ -1056,7 +1108,8 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         return
                     if parts[3] == "reject":
                         res = app.swarm.reject_action(parts[2], actor=auth[1], role=auth[0])
-                        self._send_json(res, status=200 if res.get("ok") else 404)
+                        status = 200 if res.get("ok") else (404 if res.get("not_found") else 400)
+                        self._send_json(res, status=status)
                         return
 
                 self._send_json({"error": f"Unknown POST endpoint: {path}"}, status=404)
@@ -1066,6 +1119,32 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"error": str(exc)}, status=400)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
+
+        def _edit_asset(self, node_id: str, patch: dict) -> dict | None:
+            with app.store.tx():
+                before = app.store.get_node(node_id)
+                node = app.store.update_node(node_id, patch)
+                if not before or not node or before["table_name"] == node["table_name"]:
+                    return node
+                workspace, env = node["workspace_id"], node["env"]
+                nodes = app.store.list_nodes(workspace, env)
+                if any(n["id"] != node_id and n["table_name"] == node["table_name"] for n in nodes):
+                    raise ValueError("That table name is already in use. Choose a different asset name.")
+                # Keep downstream SQL refs in sync after a source rename (any quote/spacing style).
+                old_names = {before["table_name"], before["name"]}
+                ref_pattern = re.compile(
+                    r"\{\{\s*ref\(\s*(['\"])(" + "|".join(re.escape(n) for n in old_names if n) + r")\1\s*\)\s*\}\}"
+                )
+                new_ref = "{{ ref('" + node["table_name"] + "') }}"
+                targets = {e["target_id"] for e in app.store.list_edges(workspace, env) if e["source_id"] == node_id}
+                for child in nodes:
+                    if child["id"] in targets and child["node_type"] == "sql" and ref_pattern.search(child["code"]):
+                        code = ref_pattern.sub(lambda _m: new_ref, child["code"])
+                        config = child["config"]
+                        if isinstance(config.get("mapping"), dict) and config["mapping"].get("sql") == child["code"]:
+                            config["mapping"]["sql"] = code
+                        app.store.update_node(child["id"], {"code": code, "config": config})
+                return node
 
         def do_PATCH(self) -> None:
             parsed = urlparse(self.path)
@@ -1081,10 +1160,11 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                     auth = self._require("edit")
                     if not auth:
                         return
-                    node = app.store.update_node(parts[2], body)
+                    node = self._edit_asset(parts[2], body)
                     if not node:
                         self._send_json({"error": "Node not found"}, status=404)
                         return
+                    app.bus.publish("graph_updated", {"workspace_id": node["workspace_id"], "env": node["env"]})
                     # Avoid flooding audit log on canvas drag position updates
                     if set(body.keys()) - {"x", "y"}:
                         app.store.add_audit(

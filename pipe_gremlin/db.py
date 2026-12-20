@@ -280,6 +280,7 @@ class MetaStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._lock = threading.RLock()
+        self._active_tx: sqlite3.Connection | None = None
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -292,7 +293,12 @@ class MetaStore:
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            # The RLock excludes other threads. Nested store calls join the outer transaction.
+            if self._active_tx is not None:
+                yield self._active_tx
+                return
             conn = self._connect()
+            self._active_tx = conn
             try:
                 yield conn
                 conn.commit()
@@ -300,6 +306,7 @@ class MetaStore:
                 conn.rollback()
                 raise
             finally:
+                self._active_tx = None
                 conn.close()
 
     def _init_schema(self) -> None:
@@ -379,7 +386,18 @@ class MetaStore:
             row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
             return self._row_node(row) if row else None
 
+    @staticmethod
+    def _validate_node_config(subtype: Any, config: Any) -> dict[str, Any]:
+        if config is None:
+            return {}
+        if not isinstance(config, dict):
+            raise ValueError("Node config must be a JSON object.")
+        if subtype == "clickhouse" and any(str(k).lower() == "password" for k in config):
+            raise ValueError("Use ClickHouse table discovery to supply a password.")
+        return config
+
     def create_node(self, workspace_id: str, env: str, data: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._validate_node_config(data.get("subtype"), data.get("config"))
         nid = data.get("id") or new_id("nd")
         name = data.get("name") or f"node_{nid[-4:]}"
         table_name = sanitize_table_name(data.get("table_name") or name)
@@ -404,7 +422,7 @@ class MetaStore:
                     data.get("owner", "data-platform"),
                     data.get("layer", "silver"),
                     _jdump(data.get("tags", [])),
-                    _jdump(data.get("config", {})),
+                    _jdump(cfg),
                     data.get("code", ""),
                     float(data.get("x", 160)),
                     float(data.get("y", 160)),
@@ -429,6 +447,7 @@ class MetaStore:
                 return None
             node = self._row_node(row)
             merged = {**node, **patch}
+            merged["config"] = self._validate_node_config(merged.get("subtype"), merged.get("config"))
             if "table_name" in patch and patch["table_name"]:
                 merged["table_name"] = sanitize_table_name(patch["table_name"])
             elif "name" in patch and "table_name" not in patch and node["table_name"] == sanitize_table_name(node["name"]):
@@ -1318,6 +1337,7 @@ class MetaStore:
             conn.execute("DELETE FROM nodes WHERE workspace_id=? AND env=?", (workspace_id, env))
             conn.execute("DELETE FROM governance_columns WHERE workspace_id=? AND env=?", (workspace_id, env))
             for data in nodes:
+                cfg = self._validate_node_config(data.get("subtype"), data.get("config"))
                 nid = data.get("id") or new_id("nd")
                 name = data.get("name") or f"node_{nid[-4:]}"
                 table_name = sanitize_table_name(data.get("table_name") or name)
@@ -1340,7 +1360,7 @@ class MetaStore:
                         data.get("owner", "data-platform"),
                         data.get("layer", "silver"),
                         _jdump(data.get("tags", [])),
-                        _jdump(data.get("config", {})),
+                        _jdump(cfg),
                         data.get("code", ""),
                         float(data.get("x", 160)),
                         float(data.get("y", 160)),

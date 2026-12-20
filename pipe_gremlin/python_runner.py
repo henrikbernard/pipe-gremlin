@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -216,6 +217,8 @@ def run_python_transform(
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", str(harness_path), str(spec_path), str(out_path)],
+                env={k: v for k, v in os.environ.items()
+                     if k.upper() not in ("OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY")},
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,

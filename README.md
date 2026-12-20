@@ -1,61 +1,54 @@
-# PIPE GREMLIN — 3D Industrial Data Engineering Platform & Autonomous Agent Foundry
+# Pipe Gremlin
 
-**Pipe Gremlin** is a production-grade, zero-external-dependency Tangle-style data engineering platform for **building real pipelines** on a living **3D Factorio-inspired industrial factory floor** powered by Three.js 0.180 (`UnrealBloomPass`), binary glTF 2.0 (`.glb`) industrial machine assets, Blender `bpy` asset scripts, and a swarm of 5 autonomous AI agents.
+Build a data pipeline on a shared 3D floor or 2D map. Engineers can connect sources, edit transforms and check real rows. Agents can propose SQL, diagnose failures and run the saved design. Pipe Gremlin uses Python 3.11+ and the bundled browser assets.
 
-## Capabilities
-
-- **3D Factorio-Inspired Builder Floor (Three.js 0.180 + Real `.glb` Assets + Optional 2D Schematic)**:
-  - **Real 3D Industrial Assets** in `pipe_gremlin/static/assets/models/*.glb` (`extractor_drill.glb`, `sql_smelter.glb`, `python_refinery.glb`, `quality_scanner.glb`, `export_silo.glb`, `agent_drone.glb`, `conveyor_pylon.glb`) with animated rotating gears/drills/rotors (`part_rotor`) and emissive plasma cores (`part_core`).
-  - **Native Blender Asset Pipeline**: run `./blender/build_with_blender.sh` (uses `blender/generate_factorio_assets.py` via `bpy` when Blender is installed to emit `.blend` + `.glb`, or falls back to `blender/compile_glb_assets.py`).
-  - **Tactile 3D Construction**: Click **+ New Factory** for a blank builder floor, press **`1`–`5`** for Factorio-style holographic 3D ghost blueprint stamping (`Shift+Click` to multi-stamp), press **`C`** to wire elevated 3D conveyor belts with moving cargo parcels, drag machines across the 3D grid, orbit with right-drag, pan with `WASD`, or **drag & drop real `.csv`/`.json`/`.ndjson`/`.db` files directly onto the 3D floor**!
-- **Real Builder Data Connectors & Sinks**:
-  - **File Upload & Local Glob Loader**: upload or point at real `.csv`, `.tsv`, `.json`, `.ndjson` files (supports globbing like `*.csv`).
-  - **External SQLite Database Connector**: discover tables and query any real local `.db` / `.sqlite` file on disk.
-  - **REST / HTTP API Connector**: `GET`/`POST`, custom headers, and dotted JSON root path extraction (e.g. `data.items`).
-  - **Live Webhook Receiver**: `POST /api/webhooks/<node_id>?trigger=1` with one-click test event push.
-  - **`tick` Discovery Importer (`snapshot.json` → 3D Factory)**: drop any `snapshot.json` produced by [`tick`](https://github.com/henrikbernard/tick) (`tick discover <db-or-lake> -o ./out`) onto the 3D floor — or run `./bin/pipe-gremlin import-tick snapshot.json --new-workspace` — to auto-build Bronze Extractors, Silver SQL Smelters (ERP semantic aliases, PK dedup, legacy dates), Quality Scanners, FK-joined Gold Star Marts, Recursive BOMs, and Governance PII/ITAR masking rules.
-  - **Real Export Sinks**: write materialized Gold tables to downloadable `.csv`/`.json`/`.ndjson` artifacts, **external SQLite `.db` databases**, or **HTTP POST webhooks**.
-  - Optional synthetic generators remain available as dev/test sources and starter reference templates.
-- **SQL Analytical Warehouse**:
-  - Per-environment isolated SQLite 3.54.1 analytical warehouses (`dev`, `staging`, `prod`), dbt-style `{{ ref('node_name') }}` macro compilation, `table` (atomic swap), `view`, and `incremental` materializations, plus an interactive **SQL Workbench** with `EXPLAIN QUERY PLAN` & CSV export.
-- **Isolated Python Transform Runtime**:
-  - Executes real Python transforms in isolated subprocesses with a clean `Table` SDK (`ctx.input()`, `ctx.sql()`, `ctx.emit()`, `ctx.log()`, `ctx.metric()`) and full traceback/log capture.
-- **Quality Gates & Quarantine**:
-  - Blocking or warning Data Contracts (`not_null`, `unique`, `range`, `accepted_values`, `row_count`, `freshness`, `schema_match`, `custom_sql`) that halt downstream flows on critical breaches and materialize violating rows into `<node>__quarantine` tables.
-- **Orchestration & Scheduling**:
-  - Parallel topological stage executor, partial subgraph runs (`single`, `upstream`, `downstream`, `all`), multi-date partition backfills, Gantt waterfall timeline, and background 5-field cron / interval scheduler.
-- **Column-Level Lineage & Blast Radius**:
-  - Parses SQL `SELECT` projections and Python ASTs to construct column-to-column provenance graphs and exact downstream blast-radius reports.
-- **Observability & Incident Control Room**:
-  - Time-series latency, row volume & throughput charts, row-count drop anomaly detection, schema drift alerting, incident queue, and searchable structured logs pushed live over **Server-Sent Events (SSE)**.
-- **Governance, PII Masking & RBAC**:
-  - Automated PII scanner (email, phone, SSN, card PAN, IPv4), dynamic server-side role-based masking (`Admin`, `Engineer`, `Analyst [PII Masked]`, `Viewer [Read-Only]`) across previews, wire taps, and SQL console, plus an immutable audit log.
-- **Multi-Environment Deployment & Rollback**:
-  - Isolated `dev -> staging -> prod` promotion with unified code diffs, pre-deploy static validation gates (DAG acyclicity, SQL grammar, Python AST), semantic releases, one-click rollback, and Blueprint JSON export/import.
-- **Autonomous AI Agent Swarm (5 Factory Drones)**:
-  - **`PATCH-01`** (Auto-Heal & Schema Drift Surgeon): diagnoses failed runs & schema drift, synthesizes executable SQL/Python patches, and heals downstream DAGs (human approval or Autopilot).
-  - **`TURBO-02`** (Query Plan & Throughput Optimizer): inspects `EXPLAIN QUERY PLAN` and builds real warehouse indexes on full-table-scanned join/filter keys.
-  - **`AEGIS-03`** (Quality & Governance Sentinel): detects unmasked PII and attaches automated Data Contracts to Gold marts.
-  - **`FORGE-04`** (Pipeline Architect): natural-language-to-DAG synthesizer that inspects live schemas, creates wired SQL/Python/Quality/Sink nodes, and executes them (supports optional `OPENAI_API_KEY` or runs 100% deterministically offline).
-  - **`GREMLIN-05`** (Controlled Chaos Adversary): injects realistic schema drift or dirty bursts on demand to test resilience & auto-healing.
-
-## Quick Start
+## Start locally
 
 ```bash
-# Start the live industrial data foundry workstation (default http://127.0.0.1:8765)
-./bin/pipe-gremlin serve
-
-# Or via python module:
-python3 -m pipe_gremlin serve --host 127.0.0.1 --port 8765
-
-# CLI pipeline commands:
-./bin/pipe-gremlin run --workspace ws_aether --env dev
-./bin/pipe-gremlin deploy --from dev --to staging -m "Release v1.1.0"
-./bin/pipe-gremlin export --workspace ws_aether --env prod > factory_prod.json
+python3 -m pipe_gremlin serve
 ```
 
-## Running Tests
+Open [the builder](http://127.0.0.1:8765). A fresh installation opens **My pipeline** with an empty floor. The workspace menu also contains a populated example. In an existing installation, choose **+ New pipeline** to start from scratch.
+
+## From database to mart
+
+1. In **Dev**, click **Database**, then click the floor. Give the asset a name.
+   - For SQLite, enter a file path accessible to the server and choose **Discover Tables**. You can also upload a database file.
+   - For ClickHouse, choose the HTTPS connector. Enter the host or IPv4 address, port (default 8443), database, user and password. Choose **Connect and discover tables**. Use a read-only account and a server certificate trusted by the Pipe Gremlin host. Reconnect after a server restart.
+2. Pick a table and choose **Save & run** to load it. Check **Preview** and **Schema**. The connector reads the whole table into memory. For SQLite, a custom extract query can limit the rows.
+3. Leave the source selected and place a **Transform**. With **Link to selected asset** enabled the builder creates the connection and a query referencing the input. Choose columns, enter aliases or set a filter, then choose **Replace SQL with these rules**. Review or edit the SQL and choose **Save & run**.
+4. Add a **Mart** to the transform. It defaults to a gold table in the environment’s SQLite warehouse. You can edit the query to aggregate the data. Add a **Quality check** to enforce a contract or **Export** to write a file, an external SQLite table or a webhook.
+5. Choose **Run pipeline** or delegate a build to the agent. Use **Runs** for failures, **Lineage** for dependencies and **Deploy** for a separate promotion to staging or production.
+
+Drag assets to move them. Use **Connect assets** to wire existing assets or drag between ports in 2D. Press Esc to cancel placement. The builder also accepts CSV, JSON, REST APIs, webhooks, Python transforms and [tick](https://github.com/henrikbernard/tick) discovery snapshots.
+
+## Work with agents
+
+Select an input asset and choose **Ask agent**. Choose a provider and enter an API key for this request, or set a server environment variable before startup. You can change the model in the editor.
+
+| Provider | Server variable |
+| --- | --- |
+| OpenAI (ChatGPT models) | `OPENAI_API_KEY` |
+| Google Gemini | `GEMINI_API_KEY` |
+| Anthropic Claude | `ANTHROPIC_API_KEY` |
+
+For example, ask “Keep only paid orders, then build a mart with revenue by region.” The selected provider receives the prompt, input name and column names and types. Run the source first to supply its schema. The **Local summary** option counts rows and can group and sum named columns offline.
+
+**Request SQL draft** adds a proposal to the shared activity list. Review the SQL and choose **Add to floor** or **Reject**. Accepted drafts add up to eight linked transforms and marts in development. Edit them like any other asset. The legacy `agents/forge` API uses local templates for direct creation.
+
+**Ask agent to build** runs the saved design in Dev. Choose the entire pipeline or a target and its upstream dependencies. Check the listed assets before starting. Included exports write to their configured destinations, even in Dev. Building needs no model key. The activity list records the result and **Runs** shows the execution details.
+
+The workspace agent API uses `POST /api/workspaces/<id>/agents/draft` with `source_id`, `prompt`, `provider` (`local`, `openai`, `gemini` or `anthropic`), optional `model` and optional `api_key`. Review the response before posting to `/api/agent-actions/<id>/apply` or `/reject`. For `POST /api/workspaces/<id>/agents/build`, send `{"scope":"all"}` or `{"scope":"upstream","target_node_id":"<id>"}`.
+
+Keep the server on a trusted machine. Read [the security notes](SECURITY.md) before using real credentials or sharing access.
+
+## CLI and verification
 
 ```bash
+./bin/pipe-gremlin run --workspace ws_aether --env dev
+./bin/pipe-gremlin deploy --workspace ws_aether --from dev --to staging -m "Release v1.1.0"
+./bin/pipe-gremlin export --workspace ws_aether --env prod > pipeline.json
 python3 -m unittest discover -s tests -v
+for f in pipe_gremlin/static/js/*.js; do node --check "$f"; done
+./blender/build_with_blender.sh
 ```

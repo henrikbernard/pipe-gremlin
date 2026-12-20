@@ -31,28 +31,30 @@ const NEW_NODE_TEMPLATES = {
     config: { file_path: "", load_mode: "replace" },
     code: "",
   },
+  database: {
+    name: "database", node_type: "ingestion", subtype: "sqlite", layer: "bronze",
+    config: { load_mode: "replace" }, code: "",
+  },
   sql: {
-    name: "sql_smelter",
-    node_type: "sql",
-    subtype: "smelter",
-    layer: "silver",
-    owner: "analytics-eng",
-    description: "SQL transformation smelter.",
-    config: { materialization: "table" },
-    code: "-- Reference any upstream machine with {{ ref('node_name') }}\nSELECT *\nFROM {{ ref('src_dataset') }}\nLIMIT 200",
+    name: "transform", node_type: "sql", subtype: "transform", layer: "silver",
+    config: { materialization: "table" }, code: "",
+  },
+  mart: {
+    name: "mart", node_type: "sql", subtype: "mart", layer: "gold",
+    config: { materialization: "table" }, code: "",
   },
   python: {
-    name: "py_refinery",
+    name: "python_transform",
     node_type: "python",
     subtype: "refinery",
     layer: "silver",
     owner: "ml-eng",
-    description: "Isolated Python transform refinery.",
+    description: "Python transform.",
     config: { load_mode: "replace" },
-    code: `def transform(ctx):\n    tbl = ctx.input()\n    ctx.log(f"Loaded {len(tbl)} upstream rows")\n    ctx.metric("processed_rows", len(tbl))\n    return [{**r, "refined_by": "pipe_gremlin_py"} for r in tbl]\n`,
+    code: `def transform(ctx):\n    tbl = ctx.input()\n    ctx.log(f"Loaded {len(tbl)} upstream rows")\n    ctx.metric("processed_rows", len(tbl))\n    return [dict(r) for r in tbl]\n`,
   },
   quality: {
-    name: "qg_scanner",
+    name: "quality_check",
     node_type: "quality",
     subtype: "contract",
     layer: "ops",
@@ -75,12 +77,6 @@ const NEW_NODE_TEMPLATES = {
   },
 };
 
-function smartSqlTemplate() {
-  const src = state.nodes.find((n) => n.node_type === "ingestion" || n.node_type === "sql");
-  const refName = src ? src.name : "src_dataset";
-  return `-- Connected to ${refName}\nSELECT *\nFROM {{ ref('${refName}') }}\nLIMIT 200`;
-}
-
 function updateBuildBanner({ buildMode, wireMode } = {}) {
   const banner = document.getElementById("build-banner");
   const wireBtn = document.getElementById("btn-wire-mode");
@@ -91,10 +87,11 @@ function updateBuildBanner({ buildMode, wireMode } = {}) {
 
   if (!banner) return;
   if (buildMode) {
-    banner.textContent = `⬡ STAMP MODE: ${buildMode.toUpperCase()} — Click 3D floor to place (Shift+Click multi-place · Right-Click / Esc to exit)`;
+    const label = document.querySelector(`[data-add-type="${buildMode}"] strong`)?.textContent || buildMode;
+    banner.textContent = `Click the floor to place ${label} · Esc to cancel`;
     banner.classList.remove("hidden");
   } else if (wireMode) {
-    banner.textContent = `⛓ CONVEYOR WIRE MODE — Click source machine, then click target machine (Shift+Click chain · Esc to exit)`;
+    banner.textContent = `Select the input, then the destination · Esc to cancel`;
     banner.classList.remove("hidden");
   } else {
     banner.classList.add("hidden");
@@ -231,9 +228,9 @@ const callbacks = {
     try {
       await api(`/api/workspaces/${state.workspaceId}/edges`, {
         method: "POST",
-        body: { env: state.env, source_id: sourceId, target_id: targetId, label: "belt" },
+        body: { env: state.env, source_id: sourceId, target_id: targetId, label: "" },
       });
-      toast("3D Conveyor Belt wired!", "success");
+      toast("Assets connected", "success");
       await loadGraph();
     } catch (e) {
       toast(e.message, "error");
@@ -241,9 +238,13 @@ const callbacks = {
   },
 
   async onDropNewNode(ntype, x, y, overrides = {}) {
-    const tpl = NEW_NODE_TEMPLATES[ntype] || NEW_NODE_TEMPLATES.sql;
-    const suffix = Math.floor(Math.random() * 900 + 100);
-    const code = ntype === "sql" && !overrides.code ? smartSqlTemplate() : (overrides.code ?? tpl.code);
+    const tpl = NEW_NODE_TEMPLATES[ntype];
+    if (!tpl) return;
+    const input = tpl.node_type !== "ingestion" && document.getElementById("auto-connect")?.checked
+      ? state.nodes.find(n => n.id === state.selectedNodeId && n.node_type !== "sink") : null;
+    let name = tpl.name;
+    let suffix = 2;
+    while (state.nodes.some(n => n.name === name || n.table_name === name)) name = `${tpl.name}_${suffix++}`;
     try {
       const created = await api(`/api/workspaces/${state.workspaceId}/nodes`, {
         method: "POST",
@@ -251,14 +252,13 @@ const callbacks = {
           ...tpl,
           ...overrides,
           config: { ...tpl.config, ...(overrides.config || {}) },
-          code,
+          input_id: input?.id,
           env: state.env,
-          name: overrides.name || `${tpl.name}_${suffix}`,
+          name: overrides.name || name,
           x,
           y,
         },
       });
-      toast(`Constructed 3D ${created.name} on foundry floor`, "success");
       await loadGraph();
       state.selectedNodeId = created.id;
       state.selectedEdgeId = null;
@@ -294,7 +294,7 @@ const callbacks = {
     try {
       await api(`/api/nodes/${nodeId}`, { method: "DELETE" });
       state.selectedNodeId = null;
-      toast("Machine decommissioned", "info");
+      toast("Asset removed", "info");
       await loadGraph();
     } catch (e) {
       toast(e.message, "error");
@@ -305,7 +305,7 @@ const callbacks = {
     try {
       await api(`/api/edges/${edgeId}`, { method: "DELETE" });
       state.selectedEdgeId = null;
-      toast("Conveyor belt dismantled", "info");
+      toast("Link removed", "info");
       await loadGraph();
     } catch (e) {
       toast(e.message, "error");
@@ -352,26 +352,22 @@ const callbacks = {
     }
   },
 
-  async onForgePrompt(prompt) {
-    toast("FORGE-04 synthesizing & materializing pipeline...", "agent");
-    try {
-      const res = await api(`/api/workspaces/${state.workspaceId}/agents/forge`, {
-        method: "POST",
-        body: { env: state.env, prompt, auto_execute: true },
-      });
-      const createdNodes = res.nodes || [];
-      toast(`FORGE-04 built ${createdNodes.map((n) => n.name).join(" → ")}!`, "success");
-      await loadGraph();
-      if (createdNodes[0]) {
-        state.selectedNodeId = createdNodes[0].id;
-        state.selectedEdgeId = null;
-        await foundry3D?.syncGraph();
-        await renderInspector(callbacks);
-      }
-      fitActiveView();
-    } catch (e) {
-      toast(e.message, "error");
+  async onForgePrompt(prompt = "") {
+    await switchView("agents");
+    const field = document.getElementById("ag-forge-input");
+    if (field) {
+      field.value = prompt;
+      field.focus();
     }
+  },
+
+  async onShowAsset(id) {
+    state.selectedNodeId = id;
+    state.selectedEdgeId = null;
+    state.inspectorTab = "code";
+    await loadGraph();
+    await switchView("factory");
+    fitActiveView();
   },
 
   async onChaosDrill(scenario) {
@@ -445,6 +441,7 @@ function setRenderMode(is3D) {
     foundry3D.setBuildMode(null);
     foundry3D.setWireMode(false);
   }
+  document.querySelectorAll(".cam-preset").forEach(b => b.classList.toggle("hidden", !state.viewMode3D));
   const wrap3d = document.getElementById("factory-3d-wrap");
   const c2d = document.getElementById("factory-canvas");
   wrap3d?.classList.toggle("hidden", !state.viewMode3D);
@@ -583,6 +580,7 @@ async function autoLayoutNodes() {
 // ---- VIEW NAVIGATION ----
 
 async function switchView(viewName) {
+  if (state.activeView === "agents") document.getElementById("view-agents")?.replaceChildren();
   state.activeView = viewName;
   document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
   document.getElementById(`view-${viewName}`)?.classList.add("active");
@@ -702,15 +700,15 @@ function openImportTickModal() {
 function openNewBlankFactoryModal() {
   openModal(`
     <div style="display:flex;justify-content:space-between;align-items:center">
-      <h3 class="panel-title">CREATE NEW 3D BUILDER FACTORY</h3>
+      <h3 class="panel-title">New pipeline</h3>
       <button class="btn btn-ghost btn-xs" id="nb-close">✕</button>
     </div>
     <div style="font-size:12px;color:var(--text-1)">
-      Start with a clean 3D industrial floor. Drop your own CSV/JSON/SQLite files, connect live REST APIs or Webhooks, stamp 3D SQL Smelters & Python Refineries, and wire conveyor belts.
+      Start with a blank development workspace.
     </div>
     <div class="field">
-      <label>Factory Name</label>
-      <input id="nb-name" class="input" placeholder="e.g. Stripe Billing Pipeline" value="My Data Foundry" />
+      <label>Pipeline name</label>
+      <input id="nb-name" class="input" placeholder="e.g. Stripe Billing Pipeline" value="My pipeline" />
     </div>
     <div class="field">
       <label>Description</label>
@@ -718,19 +716,22 @@ function openNewBlankFactoryModal() {
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
       <button class="btn btn-ghost" id="nb-cancel">Cancel</button>
-      <button class="btn btn-primary" id="nb-create">⬡ Create Blank 3D Factory</button>
+      <button class="btn btn-primary" id="nb-create">Create pipeline</button>
     </div>
   `);
   document.getElementById("nb-close")?.addEventListener("click", closeModal);
   document.getElementById("nb-cancel")?.addEventListener("click", closeModal);
   document.getElementById("nb-create")?.addEventListener("click", async () => {
-    const name = document.getElementById("nb-name").value.trim() || "New Data Foundry";
+    const name = document.getElementById("nb-name").value.trim() || "New pipeline";
     const description = document.getElementById("nb-desc").value.trim();
     try {
       const ws = await api("/api/workspaces", { method: "POST", body: { name, description } });
       closeModal();
+      state.env = "dev";
+      document.querySelectorAll(".env-btn").forEach(b => b.classList.toggle("active", b.dataset.env === state.env));
       await loadWorkspaces(ws.id);
-      toast(`Created blank 3D factory "${ws.name}" — drop a CSV/JSON/DB file or press 1–5 to build!`, "success");
+      await switchView("factory");
+      toast(`Created ${ws.name}`, "success");
     } catch (e) {
       toast(e.message, "error");
     }
@@ -752,7 +753,7 @@ async function openBlueprintModal() {
       <button class="btn btn-ghost btn-xs" id="bp-close">✕</button>
     </div>
     <div style="font-size:12px;color:var(--text-1)">
-      Prefer building from scratch? Click <strong>+ New Factory</strong> in the top bar. Or load a starter architecture below as a reference:
+      Prefer building from scratch? Click <strong>+ New pipeline</strong> in the top bar. Or load a starter architecture below as a reference:
     </div>
     <div style="display:flex;flex-direction:column;gap:8px">
       ${state.blueprints.map((b) => `
@@ -822,7 +823,7 @@ function closeCmdPalette() {
 function renderCmdResults(query) {
   const q = query.trim().toLowerCase();
   const items = [
-    { label: "+ Create New Blank 3D Factory", badge: "BUILD", run: () => openNewBlankFactoryModal() },
+    { label: "+ New pipeline", badge: "BUILD", run: () => openNewBlankFactoryModal() },
     { label: "◫ Import tick Discovery snapshot.json → 3D Factory", badge: "TICK", run: () => openImportTickModal() },
     { label: "⤒ Upload Real CSV / JSON / SQLite File", badge: "INGEST", run: () => { pendingUploadNodeId = null; document.getElementById("real-file-input")?.click(); } },
     { label: "⛓ Toggle 3D Conveyor Wire Mode (C)", badge: "BUILD", run: () => foundry3D?.setWireMode(!foundry3D.wireMode) },
@@ -838,7 +839,7 @@ function renderCmdResults(query) {
     { label: "⇪ View: Deployments & Environments", badge: "VIEW", run: () => switchView("deployments") },
     { label: "◈ View: AI Agent Swarm Console", badge: "VIEW", run: () => switchView("agents") },
     ...state.nodes.map((n) => ({
-      label: `Machine: ${n.name} (${n.node_type} · ${n.layer})`,
+      label: `Asset · ${n.name} (${n.node_type} · ${n.layer})`,
       badge: "NODE",
       run: async () => {
         await switchView("factory");
@@ -878,7 +879,9 @@ async function loadWorkspaces(selectId = null) {
   state.workspaces = res.workspaces || [];
   const sel = document.getElementById("workspace-select");
   sel.innerHTML = state.workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("");
-  state.workspaceId = selectId || state.workspaceId || state.workspaces[0]?.id;
+  const last = localStorage.getItem("pipe-gremlin-workspace");
+  state.workspaceId = selectId || state.workspaceId || state.workspaces.find(w => w.id === last)?.id || state.workspaces[0]?.id;
+  if (state.workspaceId) localStorage.setItem("pipe-gremlin-workspace", state.workspaceId);
   sel.value = state.workspaceId;
   resetContextState();
   await loadGraph();
@@ -929,13 +932,19 @@ function handleSSE(ev) {
 async function boot() {
   // Initialize both 3D Three.js Foundry (default) and 2D Schematic fallback
   if (window.THREE) {
-    foundry3D = new Factory3D(
-      document.getElementById("factory-3d-wrap"),
-      document.getElementById("label-3d-layer"),
-      callbacks
-    );
+    try {
+      foundry3D = new Factory3D(
+        document.getElementById("factory-3d-wrap"),
+        document.getElementById("label-3d-layer"),
+        callbacks
+      );
+    } catch {
+      toast("WebGL unavailable. Using the 2D editor.", "info");
+    }
   }
   canvas2D = new FactoryCanvas(document.getElementById("factory-canvas"), callbacks);
+  const mode3dBtn = document.getElementById("btn-mode-3d");
+  if (mode3dBtn) mode3dBtn.disabled = !foundry3D;
   setRenderMode(Boolean(foundry3D));
 
   // Navigation rail
@@ -948,6 +957,7 @@ async function boot() {
   // Topbar controls
   document.getElementById("workspace-select")?.addEventListener("change", async (e) => {
     state.workspaceId = e.target.value;
+    localStorage.setItem("pipe-gremlin-workspace", state.workspaceId);
     resetContextState();
     await loadGraph();
     fitActiveView();
@@ -977,7 +987,7 @@ async function boot() {
 
   document.getElementById("btn-new-blank")?.addEventListener("click", openNewBlankFactoryModal);
   document.getElementById("btn-run-factory")?.addEventListener("click", () => callbacks.onRunFactory("all"));
-  document.getElementById("btn-swarm-sweep")?.addEventListener("click", () => callbacks.onSwarmSweep());
+  document.getElementById("btn-ask-agent")?.addEventListener("click", () => callbacks.onForgePrompt());
   document.getElementById("btn-blueprint-modal")?.addEventListener("click", openBlueprintModal);
   document.getElementById("btn-cmd-palette")?.addEventListener("click", openCmdPalette);
 
@@ -996,14 +1006,6 @@ async function boot() {
     pendingUploadNodeId = null;
   });
 
-  document.getElementById("btn-add-sqlite")?.addEventListener("click", () => {
-    callbacks.onDropNewNode("ingestion", 160, 180 + state.nodes.length * 40, {
-      name: `sqlite_src_${Math.floor(Math.random() * 900 + 100)}`,
-      subtype: "sqlite",
-      description: "External local SQLite database connector.",
-      config: { db_path: "", source_table: "", load_mode: "replace" },
-    });
-  });
   document.getElementById("btn-add-http")?.addEventListener("click", () => {
     callbacks.onDropNewNode("ingestion", 160, 180 + state.nodes.length * 40, {
       name: `api_src_${Math.floor(Math.random() * 900 + 100)}`,
@@ -1042,7 +1044,11 @@ async function boot() {
         foundry3D.setBuildMode(next);
       } else {
         const center = canvas2D.screenToWorld(canvas2D.viewW / 2, canvas2D.viewH / 2);
-        callbacks.onDropNewNode(ntype, Math.round(center.x / 14) * 14, Math.round(center.y / 14) * 14);
+        const input = state.nodes.find(n => n.id === state.selectedNodeId);
+        const x = input ? input.x + 270 : center.x - 100;
+        let y = input ? input.y : center.y - 50;
+        while (state.nodes.some(n => Math.abs(n.x - x) < 220 && Math.abs(n.y - y) < 120)) y += 145;
+        callbacks.onDropNewNode(ntype, x, y).then(fitActiveView);
       }
     });
   });
@@ -1070,17 +1076,6 @@ async function boot() {
       foundry3D?.setCameraPreset(b.dataset.cam);
     });
   });
-  document.getElementById("btn-toggle-packets")?.addEventListener("click", (e) => {
-    state.showPackets = !state.showPackets;
-    e.currentTarget.classList.toggle("active", state.showPackets);
-  });
-  document.getElementById("btn-toggle-drones")?.addEventListener("click", (e) => {
-    state.showDrones = !state.showDrones;
-    e.currentTarget.classList.toggle("active", state.showDrones);
-  });
-  document.getElementById("btn-chaos-drift")?.addEventListener("click", () => callbacks.onChaosDrill("schema_drift"));
-  document.getElementById("btn-chaos-dirty")?.addEventListener("click", () => callbacks.onChaosDrill("dirty_burst"));
-
   // Modals & Command Palette
   document.getElementById("modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target.id === "modal-backdrop") closeModal();
@@ -1091,7 +1086,7 @@ async function boot() {
   document.getElementById("cmd-input")?.addEventListener("input", (e) => renderCmdResults(e.target.value));
 
   // Global keyboard shortcuts (including Factorio 1–5 stamp & W wire hotkeys!)
-  const STAMP_KEYS = { "1": "ingestion", "2": "sql", "3": "python", "4": "quality", "5": "sink" };
+  const STAMP_KEYS = { "1": "database", "2": "sql", "3": "mart", "4": "quality", "5": "sink", "6": "python" };
   window.addEventListener("keydown", (e) => {
     const typing = ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement?.tagName);
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
