@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .clickhouse import ClickHouse
 from .db import MetaStore
 from .models import quote_ident
 
@@ -268,6 +269,7 @@ def run_ingestion_node(
     node: dict[str, Any],
     store: MetaStore,
     params: dict[str, Any] | None = None,
+    clickhouse: ClickHouse | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Execute an ingestion node and return (rows, log_lines)."""
     cfg = {**node.get("config", {}), **(params or {})}
@@ -298,6 +300,13 @@ def run_ingestion_node(
             rows.extend(file_rows)
             logs.append(f"[INGEST:file] Loaded {len(file_rows)} rows from '{p.name}'.")
         return rows, logs
+
+    if subtype == "clickhouse":
+        if clickhouse is None:
+            raise ValueError("ClickHouse connector unavailable.")
+        # Run parameters must never redirect an authenticated connection.
+        rows = clickhouse.query(node["workspace_id"], node["config"])
+        return rows, [f"[INGEST:clickhouse] Extracted {len(rows)} rows."]
 
     if subtype == "sqlite":
         db_path = (cfg.get("db_path") or cfg.get("file_path") or "").strip()

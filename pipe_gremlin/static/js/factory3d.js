@@ -279,7 +279,7 @@ export class Factory3D {
       this.ghostGroup = null;
     }
     if (this.buildMode) {
-      const url = MODEL_URLS[this.buildMode] || MODEL_URLS.sql;
+      const url = MODEL_URLS[this.buildMode === "database" ? "ingestion" : this.buildMode] || MODEL_URLS.sql;
       try {
         const g = await loadGLBModel(url);
         if (seq !== this._buildModeSeq || !this.buildMode) {
@@ -368,8 +368,19 @@ export class Factory3D {
       maxZ = Math.max(maxZ, p.z);
     }
     this.target.set((minX + maxX) * 0.5, 0, (minZ + maxZ) * 0.5);
-    const span = Math.max(10, maxX - minX, maxZ - minZ);
-    this.distance = Math.max(14, Math.min(48, span * 0.92 + 8));
+    // Fit the assets at their projected depths, including the near end of a long chain.
+    const tan = Math.tan(this.camera.fov * Math.PI / 360);
+    let distance = 16;
+    for (const node of state.nodes) {
+      const p = nodeTo3D(node.x, node.y);
+      const dx = p.x - this.target.x, dz = p.z - this.target.z;
+      const across = dx * Math.cos(this.yaw) - dz * Math.sin(this.yaw);
+      const forward = dx * Math.sin(this.yaw) + dz * Math.cos(this.yaw);
+      const depth = forward * Math.cos(this.pitch);
+      distance = Math.max(distance, depth + (Math.abs(across) + 2.4) / (tan * this.camera.aspect),
+        depth + (Math.abs(forward * Math.sin(this.pitch)) + 3.5) / tan);
+    }
+    this.distance = Math.min(72, distance);
     this._applyCamera();
     this._updateZoomHud();
   }
@@ -712,7 +723,7 @@ export class Factory3D {
     if (!this._setMouseNDC(e)) return null;
     this.raycaster.setFromCamera(this.mouseNDC, this.camera);
     const hits = this.raycaster.intersectObjects(
-      [this.machinesGroup, this.dronesGroup, this.conveyorsGroup],
+      [this.machinesGroup, this.conveyorsGroup, ...(state.showDrones ? [this.dronesGroup] : [])],
       true
     );
     for (const h of hits) {
@@ -788,7 +799,7 @@ export class Factory3D {
           if (!this.wireSourceId) {
             this.wireSourceId = hit.nodeId;
             this.syncGraph();
-            this.cb.onWireStatus?.(`Wiring from ${state.nodes.find((n) => n.id === hit.nodeId)?.name || "node"} — click destination machine`);
+            this.cb.onWireStatus?.(`Wiring from ${state.nodes.find((n) => n.id === hit.nodeId)?.name || "node"} — select the destination`);
           } else if (hit.nodeId !== this.wireSourceId) {
             const srcId = this.wireSourceId;
             this.wireSourceId = null;

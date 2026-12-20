@@ -922,43 +922,98 @@ export async function renderDeploymentsView(cb) {
 export async function renderAgentsView(cb) {
   const el = document.getElementById("view-agents");
   if (!el) return;
-  const data = await api(`/api/workspaces/${state.workspaceId}/agents?env=${state.env}`);
+  const { workspaceId, env } = state;
+  el.replaceChildren();
+  const data = await api(`/api/workspaces/${workspaceId}/agents?env=${env}`);
+  if (state.activeView !== "agents" || workspaceId !== state.workspaceId || env !== state.env) return;
   const agents = data.agents || [];
   const actions = data.actions || [];
+  const providerNames = { openai: "OpenAI (ChatGPT)", gemini: "Google Gemini", anthropic: "Anthropic Claude" };
+  const options = build => state.nodes.filter(n => n.enabled && (build || n.node_type !== "sink")).map(n =>
+    `<option value="${esc(n.id)}" ${state.selectedNodeId === n.id ? "selected" : ""}>${build ? "Through " : ""}${esc(n.name)}</option>`
+  ).join("");
   state.agents = agents;
 
   el.innerHTML = `
     <div class="panel-page">
       <div class="panel-header">
         <div>
-          <h2 class="panel-title">AUTONOMOUS AI AGENT SWARM // ${esc(state.env.toUpperCase())}</h2>
-          <div class="panel-sub">5 specialized frontier factory agents operating directly on live SQL, Python, schemas, indexes, contracts & chaos resilience.</div>
+          <h2 class="panel-title">Agents · ${esc(state.env)}</h2>
+          <div class="panel-sub">Review proposed changes, then build the saved design.</div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center">
-          <span class="badge ${data.llm_configured ? "badge-success" : "badge-violet"}">
-            ${data.llm_configured ? "HYBRID LLM + DETERMINISTIC ENGINE" : "AUTONOMOUS OFFLINE ENGINE ACTIVE"}
-          </span>
-          <button class="btn btn-agent btn-sm" id="ag-run-sweep">◈ Dispatch Full Swarm Sweep</button>
+        <button class="btn btn-ghost btn-sm" id="ag-run-sweep">Check pipeline health</button>
+      </div>
+      ${state.env !== "dev" ? '<div class="card">Switch to Dev to draft or build a pipeline.</div>' : `
+        <div class="agent-work">
+          <div class="card">
+            <h3>Draft new assets</h3>
+            <div class="field-row">
+              <div class="field"><label for="ag-source">Start from</label>
+                <select class="input" id="ag-source">${options(false)}</select>
+              </div>
+              <div class="field"><label for="ag-provider">Provider</label>
+                <select class="input" id="ag-provider">
+                  <option value="local">Local summary</option>
+                  ${Object.entries(data.providers || {}).map(([id, p]) => `<option value="${esc(id)}">${esc(providerNames[id] || id)}${p.configured ? " · server key" : ""}</option>`).join("")}
+                </select>
+              </div>
+            </div>
+            <div id="ag-credentials" class="field-row hidden">
+              <div class="field"><label for="ag-model">Model</label><input id="ag-model" class="input" /></div>
+              <div class="field"><label for="ag-key">API key</label><input id="ag-key" autocomplete="off" type="password" class="input" /></div>
+            </div>
+            <textarea rows="3" class="textarea" id="ag-forge-input" aria-label="Request for the agent" placeholder="Summarize amount by region"></textarea>
+            <div class="hint" id="ag-privacy"></div>
+            <button id="ag-forge-submit" class="btn btn-agent">Request SQL draft</button>
+          </div>
+          <div class="card">
+            <h3>Build the saved design</h3>
+            <div class="field"><label for="ag-target">Build scope</label>
+              <select class="input" id="ag-target">
+                <option value="">Entire pipeline</option>${options(true)}
+              </select>
+            </div>
+            <div class="hint">The agent runs these assets in development, including configured exports. Deployment is separate.</div>
+            <div id="ag-plan" class="build-plan"></div>
+            <button id="ag-build" class="btn btn-primary">Ask agent to build</button>
+          </div>
+        </div>`}
+
+      <!-- AGENT ACTION & PATCH QUEUE -->
+      <div class="card">
+        <div class="card-title"><span>Proposals and activity (${actions.length})</span></div>
+        <div style="display:flex;flex-direction:column;gap:10px">
+          ${actions.map((a) => `
+            <div class="check-item" style="padding:10px;gap:6px">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+                <div style="display:flex;gap:6px;align-items:center">
+                  <span class="badge badge-violet">${esc(a.agent_name)}</span>
+                  <strong style="font-size:12px">${esc(a.title)}</strong>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center">
+                  ${statusBadge(a.status)}
+                  <span class="mono" style="font-size:10px;color:var(--text-2)">${fmtAgo(a.created_at)}</span>
+                </div>
+              </div>
+              <div style="font-size:11px;color:var(--text-1)">${esc(a.reasoning)}</div>
+              ${(a.proposed_patch?.steps || []).map(step => `
+                <div><strong>${esc(step.name)}</strong> · ${esc(step.subtype)}</div>
+                <pre class="diff-block">${esc(step.code)}</pre>`).join("")}
+              ${a.proposed_patch?.new_code ? `
+                <div class="diff-block" style="max-height:150px">${esc(a.proposed_patch.new_code)}</div>
+              ` : ""}
+              ${a.result_summary ? `<div class="mono" style="font-size:11px;color:var(--emerald)">→ ${esc(a.result_summary)}</div>` : ""}
+              ${a.status === "proposed" ? `
+                <div style="display:flex;gap:6px;margin-top:4px">
+                  <button class="btn btn-emerald btn-xs ag-apply" data-id="${esc(a.id)}">${a.action_type === "draft_pipeline" ? "Add to floor" : "Approve & apply"}</button>
+                  <button class="btn btn-danger-soft btn-xs ag-reject" data-id="${esc(a.id)}">✕ Reject</button>
+                </div>
+              ` : ""}
+            </div>
+          `).join("") || `<div style="color:var(--text-2)">Requested drafts and build results will appear here.</div>`}
         </div>
       </div>
-
-      <!-- FORGE-04 NATURAL LANGUAGE BUILDER -->
-      <div class="card" style="border-color:rgba(167,139,250,0.45);background:linear-gradient(135deg, rgba(167,139,250,0.08), rgba(13,18,26,0.95))">
-        <div class="card-title">
-          <span style="color:var(--violet)">◈ FORGE-04 // NATURAL-LANGUAGE PIPELINE ARCHITECT</span>
-          <span class="mono" style="font-size:10px;color:var(--text-2)">Synthesizes real wired SQL/Python/Quality/Sink DAGs</span>
-        </div>
-        <div style="display:flex;gap:8px">
-          <input id="ag-forge-input" class="input" style="flex:1" placeholder="Try: Build a channel revenue mart from stg_orders_clean with a quality gate and CSV export" />
-          <button class="btn btn-agent" id="ag-forge-submit">◈ Forge & Materialize</button>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn btn-ghost btn-xs ag-preset">Build a regional payment method SQL mart from stg_orders_clean with a quality gate</button>
-          <button class="btn btn-ghost btn-xs ag-preset">Add a Python z-score anomaly detector on stg_orders_clean with JSON export</button>
-          <button class="btn btn-ghost btn-xs ag-preset">Create a device latency summary mart from raw_clickstream with CSV export</button>
-        </div>
-      </div>
-
+      <details class="advanced"><summary>Agent settings and diagnostics</summary>
       <!-- 5 AGENT DRONE CARDS -->
       <div class="agent-grid">
         ${agents.map((ag) => `
@@ -987,57 +1042,83 @@ export async function renderAgentsView(cb) {
         `).join("")}
       </div>
 
-      <!-- AGENT ACTION & PATCH QUEUE -->
-      <div class="card">
-        <div class="card-title"><span>SWARM REMEDIATIONS, OPTIMIZATIONS & PATCH QUEUE (${actions.length})</span></div>
-        <div style="display:flex;flex-direction:column;gap:10px">
-          ${actions.map((a) => `
-            <div class="check-item" style="padding:10px;gap:6px">
-              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
-                <div style="display:flex;gap:6px;align-items:center">
-                  <span class="badge badge-violet">${esc(a.agent_name)}</span>
-                  <strong style="font-size:12px">${esc(a.title)}</strong>
-                </div>
-                <div style="display:flex;gap:6px;align-items:center">
-                  ${statusBadge(a.status)}
-                  <span class="mono" style="font-size:10px;color:var(--text-2)">${fmtAgo(a.created_at)}</span>
-                </div>
-              </div>
-              <div style="font-size:11px;color:var(--text-1)">${esc(a.reasoning)}</div>
-              ${a.proposed_patch?.new_code ? `
-                <div class="diff-block" style="max-height:150px">${esc(a.proposed_patch.new_code)}</div>
-              ` : ""}
-              ${a.result_summary ? `<div class="mono" style="font-size:11px;color:var(--emerald)">→ ${esc(a.result_summary)}</div>` : ""}
-              ${a.status === "proposed" ? `
-                <div style="display:flex;gap:6px;margin-top:4px">
-                  <button class="btn btn-emerald btn-xs ag-apply" data-id="${esc(a.id)}">✓ Approve & Apply Patch</button>
-                  <button class="btn btn-danger-soft btn-xs ag-reject" data-id="${esc(a.id)}">✕ Reject</button>
-                </div>
-              ` : ""}
-            </div>
-          `).join("") || `<div style="color:var(--text-2)">No agent proposals yet — click "Dispatch Full Swarm Sweep" or trigger a Chaos Drill!</div>`}
-        </div>
-      </div>
+      </details>
     </div>
   `;
 
   el.querySelector("#ag-run-sweep")?.addEventListener("click", async () => {
     await cb.onSwarmSweep();
-    await renderAgentsView(cb);
   });
 
-  el.querySelectorAll(".ag-preset").forEach((b) => {
-    b.addEventListener("click", () => {
-      el.querySelector("#ag-forge-input").value = b.textContent.trim();
+  const provider = el.querySelector("#ag-provider");
+  if (provider) {
+    const target = el.querySelector("#ag-target");
+    const key = el.querySelector("#ag-key");
+    const model = el.querySelector("#ag-model");
+    const input = el.querySelector("#ag-forge-input");
+    const source = el.querySelector("#ag-source");
+    const draft = el.querySelector("#ag-forge-submit");
+    const build = el.querySelector("#ag-build");
+    const base = `/api/workspaces/${state.workspaceId}/agents`;
+    provider.onchange = () => {
+      const p = data.providers[provider.value];
+      el.querySelector("#ag-credentials").classList.toggle("hidden", !p);
+      key.value = "";
+      key.placeholder = p?.configured ? "Use server key" : "For this request only";
+      model.value = p?.model || "";
+      input.placeholder = p ? "Filter paid orders, then build a daily revenue mart" : "Summarize amount by region";
+      el.querySelector("#ag-privacy").textContent = p
+        ? "Sends your request, input name and column names and types to this provider. The request and draft are shared with your workspace. Keep secrets out of the prompt."
+        : "Offline template for counts and totals. Mention a text column to group by and a number column to sum.";
+    };
+    provider.onchange();
+    if (!source.value) {
+      draft.disabled = true;
+      input.placeholder = "Add an input in the builder first";
+    }
+    let expectedAssets;
+    target.onchange = () => {
+      const enabled = state.nodes.filter(n => n.enabled);
+      const scope = new Set([target.value]);
+      if (target.value) {
+        for (const id of scope) {
+          for (const edge of state.edges) {
+            if (edge.target_id === id && enabled.some(n => n.id === edge.source_id)) scope.add(edge.source_id);
+          }
+        }
+      }
+      const assets = enabled.filter(n => !target.value || scope.has(n.id));
+      expectedAssets = Object.fromEntries(assets.map(n => [n.id, n.updated_at]));
+      el.querySelector("#ag-plan").innerHTML = assets.map(n => `<span class="badge ${n.node_type === "sink" ? "badge-warn" : "badge-muted"}">${esc(n.name)}${n.node_type === "sink" ? " · export" : ""}</span>`).join("") || "No assets yet";
+      build.disabled = !assets.length;
+    };
+    target.onchange();
+    async function request(button, action, body) {
+      const label = button.textContent;
+      button.disabled = true;
+      button.textContent = action === "draft" ? "Drafting…" : "Building…";
+      try {
+        const result = await api(`${base}/${action}`, { method: "POST", body: { env: "dev", ...body } });
+        if (action === "draft") toast("Draft ready for review", "agent");
+        else toast(result.summary, result.status === "success" ? "success" : "error");
+        if (button.isConnected && state.workspaceId === workspaceId && state.env === env) {
+          await cb.refreshGraph();
+          await renderAgentsView(cb);
+        }
+      } catch (e) { toast(e.message, "error"); }
+      finally { button.disabled = false; button.textContent = label; }
+    }
+    draft.onclick = () => {
+      if (!input.value.trim()) return toast("Describe what to draft.", "warn");
+      const api_key = key.value;
+      key.value = "";
+      request(draft, "draft", { prompt: input.value, source_id: source.value, provider: provider.value, model: model.value, api_key });
+    };
+    build.onclick = () => request(build, "build", {
+      scope: target.value ? "upstream" : "all", target_node_id: target.value || undefined,
+      expected_assets: expectedAssets,
     });
-  });
-
-  el.querySelector("#ag-forge-submit")?.addEventListener("click", async () => {
-    const prompt = el.querySelector("#ag-forge-input").value.trim();
-    if (!prompt) return toast("Enter a pipeline brief for FORGE-04", "warn");
-    await cb.onForgePrompt(prompt);
-    await renderAgentsView(cb);
-  });
+  }
 
   el.querySelectorAll(".ag-auto-toggle").forEach((b) => {
     b.addEventListener("click", async () => {
@@ -1064,6 +1145,7 @@ export async function renderAgentsView(cb) {
       try {
         const res = await api(`/api/agent-actions/${b.dataset.id}/apply`, { method: "POST" });
         toast(res.action?.result_summary || "Patch applied!", "success");
+        if (res.nodes?.length) return cb.onShowAsset(res.nodes.at(-1).id);
         await cb.refreshGraph();
         await renderAgentsView(cb);
       } catch (e) { toast(e.message, "error"); }

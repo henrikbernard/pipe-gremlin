@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from .clickhouse import ClickHouse
 from .config import Settings
 from .db import MetaStore
 from .governance import scan_node_governance
@@ -86,6 +87,7 @@ class ExecutionEngine:
         self.store = store
         self.warehouse = warehouse
         self.bus = bus
+        self.clickhouse = ClickHouse()
         self._cancel_flags: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
         self.on_run_complete_hooks: list[Callable[[dict[str, Any]], None]] = []
@@ -149,11 +151,19 @@ class ExecutionEngine:
         scope: str = "all",
         params: dict[str, Any] | None = None,
         async_run: bool = False,
+        expected_assets: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Run a full or partial DAG synchronously or in a background thread."""
-        nodes = self.store.list_nodes(workspace_id, env)
-        edges = self.store.list_edges(workspace_id, env)
+        with self.store.tx() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            nodes = self.store.list_nodes(workspace_id, env)
+            edges = self.store.list_edges(workspace_id, env)
         subset = self.resolve_subset(nodes, edges, target_node_ids, mode=scope)
+        if expected_assets is not None:
+            actual = {node["id"]: node["updated_at"] for node in nodes if node["id"] in subset}
+            if not actual or actual != expected_assets:
+                raise ValueError("The build scope or assets changed. Reopen Agents to review the current design.")
         stages = topological_stages(nodes, edges, subset_ids=subset)
         run = self.store.create_run(
             workspace_id=workspace_id,
@@ -408,7 +418,7 @@ class ExecutionEngine:
                 cfg = node.get("config", {})
 
                 if ntype == "ingestion":
-                    raw_rows, ing_logs = run_ingestion_node(node, self.store, params=params)
+                    raw_rows, ing_logs = run_ingestion_node(node, self.store, params=params, clickhouse=self.clickhouse)
                     logs.extend(ing_logs)
                     load_mode = cfg.get("load_mode", "replace")
                     pk = cfg.get("primary_key", "")

@@ -29,8 +29,8 @@ export function isInspectorEditingCode() {
   return Boolean(
     host &&
     active &&
-    host.contains(active) &&
-    ["TEXTAREA", "INPUT", "SELECT"].includes(active.tagName)
+    (host.querySelector("[data-dirty]") ||
+      (host.contains(active) && ["TEXTAREA", "INPUT", "SELECT"].includes(active.tagName)))
   );
 }
 
@@ -55,87 +55,46 @@ export async function renderInspector(callbacks) {
 }
 
 function renderFactoryOverview(host, cb) {
-  const totalRows = state.nodes.reduce((s, n) => s + (n.last_row_count || 0), 0);
-  const failed = state.nodes.filter((n) => n.status === "failed" || n.status === "blocked");
-  const lastRun = state.recentRuns[0];
-
   host.innerHTML = `
     <div class="inspector-header">
       <div class="inspector-title-row">
-        <span class="inspector-title">FOUNDRY OVERVIEW // ${esc(state.env.toUpperCase())}</span>
-        ${statusBadge(lastRun ? lastRun.status : "idle")}
-      </div>
-      <div class="inspector-actions">
-        <button class="btn btn-primary btn-xs" id="ov-run-all">▶ Execute Factory</button>
-        <button class="btn btn-agent btn-xs" id="ov-sweep">◈ Swarm Sweep</button>
-        <button class="btn btn-ghost btn-xs" id="ov-export">⤓ Export JSON</button>
+        <span class="inspector-title">Pipeline</span>
+        <button class="btn btn-ghost btn-xs" id="ov-export">Export design</button>
       </div>
     </div>
     <div class="inspector-body">
-      <div class="kpi-grid" style="grid-template-columns:1fr 1fr">
-        <div class="kpi-card">
-          <span class="kpi-label">Machines</span>
-          <span class="kpi-value" style="font-size:18px">${state.nodes.length}</span>
-          <span class="kpi-sub">${failed.length ? `${failed.length} faulted` : "All nominal"}</span>
-        </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Materialized</span>
-          <span class="kpi-value" style="font-size:18px">${fmtNum(totalRows)}</span>
-          <span class="kpi-sub">${state.edges.length} active conduits</span>
-        </div>
-      </div>
-
-      <div class="card" style="border-color:rgba(167,139,250,0.35)">
-        <div class="card-title">
-          <span style="color:var(--violet)">◈ FORGE-04 // AI PIPELINE ARCHITECT</span>
-        </div>
-        <div style="font-size:11px;color:var(--text-1)">
-          Describe a new SQL model, Python transform, Quality Gate, or Export Sink — FORGE-04 inspects live schemas, wires nodes onto the floor, and executes them.
-        </div>
-        <textarea id="ov-forge-prompt" class="textarea" rows="3" placeholder="e.g. Build a channel revenue summary SQL mart from stg_orders_clean with a quality gate and CSV export"></textarea>
-        <button class="btn btn-agent btn-sm" id="ov-forge-btn">◈ Forge & Execute Pipeline</button>
-      </div>
-
-      <div class="card">
-        <div class="card-title"><span>RECENT RUNS</span><span class="mono" style="color:var(--text-2)">${state.recentRuns.length}</span></div>
-        ${state.recentRuns.length ? state.recentRuns.slice(0, 5).map((r) => `
-          <div style="display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid rgba(35,48,68,0.45);font-size:11px">
-            <div>
-              ${statusBadge(r.status)}
-              <span class="mono" style="margin-left:5px;color:var(--text-1)">${esc(r.trigger_type)}</span>
-            </div>
-            <div class="mono" style="color:var(--text-2)">${fmtNum(r.total_rows)} r · ${fmtMs(r.duration_ms)}</div>
-          </div>
-        `).join("") : `<div style="color:var(--text-2);font-size:11px">No executions recorded yet.</div>`}
-      </div>
-
-      <div class="card">
-        <div class="card-title"><span>AUTONOMOUS SWARM STATUS</span></div>
-        ${state.agents.map((ag) => `
-          <div style="padding:5px 0;border-bottom:1px solid rgba(35,48,68,0.45);font-size:11px">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <strong class="mono" style="color:var(--violet)">${esc(ag.name)}</strong>
-              <span>${ag.autopilot ? '<span class="badge badge-success">AUTO</span>' : '<span class="badge badge-muted">MANUAL</span>'}</span>
-            </div>
-            <div style="color:var(--text-2);margin-top:2px;font-size:10px">${esc(ag.last_thought)}</div>
-          </div>
-        `).join("")}
-      </div>
-
-      <div style="font-size:11px;color:var(--text-2);padding:4px 2px">
-        Tip: Click any machine to edit SQL/Python, inspect live warehouse previews & profiles, or click any conduit for a live Wire Tap.
-      </div>
+      ${state.nodes.length ? `
+        <div class="asset-list">
+          ${state.nodes.map(n => `
+            <button class="asset-row" data-id="${esc(n.id)}">
+              <span>${esc(n.name)}<small>${esc(assetLabel(n))} · ${fmtNum(n.last_row_count)} rows</small></span>
+              ${statusBadge(n.status)}
+            </button>`).join("")}
+        </div>` : `
+        <div class="start-guide">
+          <h3>Build your first pipeline</h3>
+          <ol>
+            <li><strong>Connect a database</strong>Place a Database on the floor, choose a table and run it to load the columns.</li>
+            <li><strong>Shape the data</strong>Keep the input selected and add a Transform to filter or rename columns.</li>
+            <li><strong>Create a mart</strong>Add a Mart and run the pipeline. Check the rows in Preview before deploying.</li>
+          </ol>
+        </div>`}
+      <button class="btn btn-agent" id="ov-agent">Draft or build with an agent</button>
+      ${state.recentRuns.length ? `<div class="card-title">Recent runs</div>
+        ${state.recentRuns.slice(0, 4).map(r => `
+          <div class="run-line">${statusBadge(r.status)} ${esc(r.trigger_type)} · ${fmtNum(r.total_rows)} rows · ${fmtAgo(r.started_at)}</div>
+        `).join("")}` : ""}
     </div>
   `;
+  host.querySelector("#ov-export").onclick = () => cb.onExportBlueprint();
+  host.querySelector("#ov-agent").onclick = () => cb.onForgePrompt();
+  host.querySelectorAll(".asset-row").forEach(b => b.onclick = () => cb.onSelectNode(b.dataset.id));
+}
 
-  host.querySelector("#ov-run-all")?.addEventListener("click", () => cb.onRunFactory("all"));
-  host.querySelector("#ov-sweep")?.addEventListener("click", () => cb.onSwarmSweep());
-  host.querySelector("#ov-export")?.addEventListener("click", () => cb.onExportBlueprint());
-  host.querySelector("#ov-forge-btn")?.addEventListener("click", async () => {
-    const prompt = host.querySelector("#ov-forge-prompt")?.value.trim();
-    if (!prompt) return toast("Enter a pipeline brief for FORGE-04.", "warn");
-    await cb.onForgePrompt(prompt);
-  });
+function assetLabel(node) {
+  if (node.node_type === "sql") return node.layer === "gold" ? "Mart" : "Transform";
+  if (node.node_type === "ingestion") return ["sqlite", "clickhouse"].includes(node.subtype) ? "Database" : node.subtype;
+  return node.node_type === "sink" ? "Export" : node.node_type;
 }
 
 async function renderEdgeWiretap(host, edge, cb, seq) {
@@ -159,14 +118,14 @@ async function renderEdgeWiretap(host, edge, cb, seq) {
   host.innerHTML = `
     <div class="inspector-header">
       <div class="inspector-title-row">
-        <span class="inspector-title">⚡ CONDUIT WIRE TAP</span>
+        <span class="inspector-title">Connection</span>
         ${statusBadge(edge.status || "flowing")}
       </div>
       <div class="mono" style="font-size:11px;color:var(--cyan)">
         ${esc(wt?.source?.name || edge.source_id)} ──▶ ${esc(wt?.target?.name || edge.target_id)}
       </div>
       <div class="inspector-actions">
-        <button class="btn btn-danger-soft btn-xs" id="wt-delete">✕ Disconnect Conduit</button>
+        <button class="btn btn-danger-soft btn-xs" id="wt-delete">✕ Disconnect</button>
       </div>
     </div>
     <div class="inspector-body">
@@ -183,7 +142,7 @@ async function renderEdgeWiretap(host, edge, cb, seq) {
 
       ${masked.length ? `<div class="banner-pii">🔒 RBAC Active (${esc(state.role)}): Masked PII columns [${esc(masked.join(", "))}]</div>` : ""}
 
-      <div class="card-title">LIVE WIRE TAP SAMPLE (${rows.length} of ${fmtNum(wt?.sample?.total_rows || 0)} rows)</div>
+      <div class="card-title">Sample (${rows.length} of ${fmtNum(wt?.sample?.total_rows || 0)} rows)</div>
       ${renderMiniTable(cols, rows, masked)}
     </div>
   `;
@@ -199,31 +158,33 @@ async function renderNodeInspector(host, node, cb, seq = ++renderSeq) {
       <div class="inspector-title-row">
         <span class="inspector-title">${esc(node.name)}</span>
         <div style="display:flex;gap:5px;align-items:center">
-          <span class="badge badge-cyan">${esc(node.node_type)}</span>
+          <span class="badge badge-cyan">${esc(assetLabel(node))}</span>
           ${statusBadge(node.status)}
+          <button id="close-asset" class="btn btn-ghost btn-xs" aria-label="Close asset">✕</button>
         </div>
       </div>
       <div class="mono" style="font-size:10px;color:var(--text-2)">
         table: ${esc(node.table_name)} · ${fmtNum(node.last_row_count)} rows · ${fmtMs(node.last_duration_ms)} · ${fmtAgo(node.last_run_at)}
       </div>
       <div class="inspector-actions">
-        <button class="btn btn-primary btn-xs" id="nd-run-single">▶ Run Node</button>
-        <button class="btn btn-cyan btn-xs" id="nd-run-down">⟱ Downstream</button>
-        <button class="btn btn-ghost btn-xs" id="nd-run-up">⟰ Upstream</button>
+        <button class="btn btn-primary btn-xs" id="nd-run-single">Run asset</button>
+        <button class="btn btn-cyan btn-xs" id="nd-run-down">Run downstream</button>
+        <button class="btn btn-ghost btn-xs" id="nd-run-up">Run with inputs</button>
         <button class="btn btn-danger-soft btn-xs" id="nd-delete" style="margin-left:auto">🗑</button>
       </div>
     </div>
     <div class="tabs">
-      <button class="tab-btn ${tab === "code" ? "active" : ""}" data-tab="code">Code & Config</button>
-      <button class="tab-btn ${tab === "preview" ? "active" : ""}" data-tab="preview">Data Preview</button>
-      <button class="tab-btn ${tab === "profile" ? "active" : ""}" data-tab="profile">Schema & Profile</button>
-      <button class="tab-btn ${tab === "runs" ? "active" : ""}" data-tab="runs">Logs & Runs</button>
+      <button class="tab-btn ${tab === "code" ? "active" : ""}" data-tab="code">Configure</button>
+      <button class="tab-btn ${tab === "preview" ? "active" : ""}" data-tab="preview">Preview</button>
+      <button class="tab-btn ${tab === "profile" ? "active" : ""}" data-tab="profile">Schema</button>
+      <button class="tab-btn ${tab === "runs" ? "active" : ""}" data-tab="runs">Runs</button>
     </div>
     <div class="inspector-body" id="inspector-tab-body">
       <div style="color:var(--text-2);font-size:11px">Loading...</div>
     </div>
   `;
 
+  host.querySelector("#close-asset").onclick = () => cb.onClearSelection();
   host.querySelector("#nd-run-single")?.addEventListener("click", () => cb.onRunFactory("single", [node.id]));
   host.querySelector("#nd-run-down")?.addEventListener("click", () => cb.onRunFactory("downstream", [node.id]));
   host.querySelector("#nd-run-up")?.addEventListener("click", () => cb.onRunFactory("upstream", [node.id]));
@@ -243,8 +204,69 @@ async function renderNodeInspector(host, node, cb, seq = ++renderSeq) {
   else if (tab === "runs") await renderRunsTab(body, node, seq);
 }
 
+function mappingEditor(input) {
+  if (!input) return '<div class="hint">Connect an input to generate SQL or enter a query below.</div>';
+  const columns = input.schema || [];
+  if (!columns.length) return `<div class="hint">Run ${esc(input.name)} to load columns for filtering and mapping.</div>`;
+  return `
+    <details class="mapping" open>
+      <summary>Filter and map · ${esc(input.name)}</summary>
+      <div class="map-fields">
+        ${columns.map((c, i) => `<div class="map-row">
+          <label><input type="checkbox" checked data-index="${i}"> ${esc(c.name)}</label>
+          <input class="input" aria-label="Rename ${esc(c.name)}" placeholder="Rename to…" />
+        </div>`).join("")}
+      </div>
+      <div class="filter-fields">
+        <select class="input" id="map-column" aria-label="Filter column"><option value="">No filter</option>
+          ${columns.map(c => `<option>${esc(c.name)}</option>`).join("")}
+        </select>
+        <select class="input" id="map-op" aria-label="Operator">
+          ${["=", "!=", ">", ">=", "<", "<=", "LIKE", "IS NULL", "IS NOT NULL"].map(op => `<option>${esc(op)}</option>`).join("")}
+        </select>
+        <input class="input" id="map-value" placeholder="Value" aria-label="Filter value" />
+      </div>
+      <button class="btn btn-cyan btn-xs" id="map-generate">Replace SQL with these rules</button>
+    </details>`;
+}
+
+function generateMapping(body, input) {
+  const quote = s => '"' + s.replaceAll('"', '""') + '"';
+  const fields = [];
+  const aliases = Object.create(null);
+  for (const row of body.querySelectorAll(".map-row")) {
+    const check = row.querySelector("[data-index]");
+    if (!check.checked) continue;
+    const alias = row.querySelector(".input").value.trim();
+    const name = input.schema[check.dataset.index].name;
+    aliases[name] = alias;
+    fields.push(quote(name) + (alias ? " AS " + quote(alias) : ""));
+  }
+  if (!fields.length) return toast("Select at least one column", "warn");
+  let sql = `SELECT ${fields.join(", ")}\nFROM {{ ref('${input.table_name}') }}`;
+  const column = body.querySelector("#map-column").value;
+  const op = body.querySelector("#map-op").value;
+  const value = body.querySelector("#map-value").value;
+  if (column) {
+    let rhs = "";
+    if (!op.endsWith("NULL")) {
+      const colMeta = (input.schema || []).find(c => c.name === column);
+      const colType = String(colMeta?.type || "").toUpperCase();
+      const isNumeric = /(INT|REAL|NUM|DEC|FLOAT|DOUB)/.test(colType);
+      const trimmed = value.trim();
+      rhs = isNumeric && op !== "LIKE" && /^-?\d+(\.\d+)?$/.test(trimmed)
+        ? ` ${trimmed}`
+        : ` '${value.replaceAll("'", "''")}'`;
+    }
+    sql += `\nWHERE ${quote(column)} ${op}${rhs}`;
+  }
+  body.querySelector("#ed-code").value = sql;
+  return { aliases, column, op, value, sql };
+}
+
 function renderCodeConfigTab(body, node, cb) {
   const cfg = node.config || {};
+  const inputs = state.edges.filter(e => e.target_id === node.id).map(e => state.nodes.find(n => n.id === e.source_id)).filter(Boolean);
   let typeSpecific = "";
 
   if (node.node_type === "sql") {
@@ -264,7 +286,8 @@ function renderCodeConfigTab(body, node, cb) {
         </div>
       </div>
       <div class="field">
-        <label>SQL Query (supports {{ ref('node_name') }})</label>
+        ${mappingEditor(inputs[0])}
+        <label>SQL query</label>
         <textarea id="ed-code" class="code-editor" spellcheck="false">${esc(node.code || "")}</textarea>
       </div>
     `;
@@ -288,6 +311,7 @@ function renderCodeConfigTab(body, node, cb) {
           <label>Connector Type</label>
           <select id="ed-subtype" class="input">
             <option value="file" ${subtype === "file" ? "selected" : ""}>Local / Uploaded File (CSV/TSV/JSON)</option>
+            <option value="clickhouse" ${subtype === "clickhouse" ? "selected" : ""}>ClickHouse · HTTPS</option>
             <option value="sqlite" ${subtype === "sqlite" ? "selected" : ""}>External SQLite Database (.db)</option>
             <option value="http" ${subtype === "http" ? "selected" : ""}>REST / HTTP JSON or CSV API</option>
             <option value="webhook" ${subtype === "webhook" ? "selected" : ""}>Live Webhook Receiver</option>
@@ -322,6 +346,23 @@ function renderCodeConfigTab(body, node, cb) {
           <div class="field"><label>Delimiter (optional)</label><input id="ed-delim" class="input mono" value="${esc(cfg.delimiter || "")}" placeholder="auto (, or tab)" /></div>
           <div class="field"><label>Primary Key (Upsert)</label><input id="ed-pk" class="input mono" value="${esc(cfg.primary_key || "")}" placeholder="e.g. id" /></div>
         </div>
+      ` : ""}
+
+      ${subtype === "clickhouse" ? `
+        <div class="field-row">
+          <div class="field"><label>Host or IPv4</label><input class="input" id="ed-host" value="${esc(cfg.host)}" placeholder="db.example.org" /></div>
+          <div class="field"><label>HTTPS port</label><input class="input" type="number" id="ed-port" value="${esc(cfg.port || 8443)}" /></div>
+          <div class="field"><label>Database</label><input class="input" id="ed-database" value="${esc(cfg.database || 'default')}" /></div>
+          <div class="field"><label>User</label><input class="input" id="ed-user" value="${esc(cfg.user || 'default')}" /></div>
+        </div>
+        <div class="field"><label>Password</label><input type="password" autocomplete="off" class="input" id="ed-password" placeholder="Kept in server memory until restart" /></div>
+        <button class="btn btn-cyan btn-sm" id="ed-discover-sqlite">Connect and discover tables</button>
+        <div class="hint">Connect before running. Reconnect after restarting the server.</div>
+        <div class="field-row">
+          <div class="field"><label>Source table</label><input id="ed-srctbl" class="input mono" value="${esc(cfg.source_table)}" /></div>
+          <div class="field"><label>Row limit (optional)</label><input id="ed-ch-limit" type="number" min="1" class="input mono" value="${esc(cfg.limit || "")}" placeholder="e.g. 50000" /></div>
+        </div>
+        <div id="ed-sqlite-tables" class="table-choices"></div>
       ` : ""}
 
       ${subtype === "sqlite" ? `
@@ -495,11 +536,11 @@ function renderCodeConfigTab(body, node, cb) {
   body.innerHTML = `
     <div class="field-row">
       <div class="field">
-        <label>Machine Name</label>
+        <label>Asset name</label>
         <input id="ed-name" class="input mono" value="${esc(node.name)}" />
       </div>
       <div class="field">
-        <label>Medallion Layer</label>
+        <label>Layer</label>
         <select id="ed-layer" class="input">
           <option value="bronze" ${node.layer === "bronze" ? "selected" : ""}>Bronze (Raw)</option>
           <option value="silver" ${node.layer === "silver" ? "selected" : ""}>Silver (Refined)</option>
@@ -508,6 +549,9 @@ function renderCodeConfigTab(body, node, cb) {
         </select>
       </div>
     </div>
+    ${inputs.length ? `<div class="hint">Inputs · ${inputs.map(n => esc(n.name)).join(", ")}</div>` : ""}
+    ${typeSpecific}
+    <details class="advanced"><summary>Advanced settings</summary>
     <div class="field-row">
       <div class="field">
         <label>Owner Team</label>
@@ -523,14 +567,42 @@ function renderCodeConfigTab(body, node, cb) {
       <input id="ed-desc" class="input" value="${esc(node.description || "")}" />
     </div>
 
-    ${typeSpecific}
-
-    <div style="display:flex;gap:8px;margin-top:4px">
-      <button class="btn btn-cyan" id="ed-save" style="flex:1">💾 Save Changes</button>
-      <button class="btn btn-primary" id="ed-save-run" style="flex:1">▶ Save & Run</button>
+    </details>
+    <div class="save-row">
+      <button class="btn btn-cyan" id="ed-save" style="flex:1">Save</button>
+      <button class="btn btn-primary" id="ed-save-run" style="flex:1">Save & run</button>
     </div>
   `;
 
+  body.oninput = () => { body.dataset.dirty = "true"; };
+  let mapping = cfg.mapping?.sql === node.code ? cfg.mapping : null;
+  const mapCol = body.querySelector("#map-column");
+  const mapOp = body.querySelector("#map-op");
+  const mapVal = body.querySelector("#map-value");
+  const syncFilterInputs = () => {
+    if (!mapCol || !mapOp || !mapVal) return;
+    mapVal.disabled = !mapCol.value || mapOp.value.endsWith("NULL");
+  };
+  if (mapping && mapCol) {
+    const savedAliases = mapping.aliases && typeof mapping.aliases === "object" ? mapping.aliases : null;
+    if (savedAliases) {
+      body.querySelectorAll(".map-row").forEach((row, i) => {
+        const name = inputs[0].schema[i].name;
+        row.querySelector("[data-index]").checked = Object.hasOwn(savedAliases, name);
+        row.querySelector(".input").value = savedAliases[name] || "";
+      });
+    }
+    mapCol.value = mapping.column || "";
+    mapOp.value = mapping.op || "=";
+    mapVal.value = mapping.value || "";
+  }
+  mapCol?.addEventListener("change", syncFilterInputs);
+  mapOp?.addEventListener("change", syncFilterInputs);
+  syncFilterInputs();
+  body.querySelector("#map-generate")?.addEventListener("click", () => {
+    mapping = generateMapping(body, inputs[0]) || mapping;
+    body.dataset.dirty = "true";
+  });
   // Quality Gate check list mutations (clone before mutating so failed PATCH doesn't corrupt local array)
   const baseChecks = JSON.parse(JSON.stringify(cfg.checks || []));
   body.querySelector("#qg-add-check")?.addEventListener("click", () => {
@@ -572,7 +644,8 @@ function renderCodeConfigTab(body, node, cb) {
 
   // Switch ingestion subtype or sink format immediately re-renders fields
   body.querySelector("#ed-subtype")?.addEventListener("change", async (e) => {
-    await cb.onUpdateNode(node.id, { subtype: e.target.value });
+    const name = body.querySelector("#ed-name").value;
+    renderCodeConfigTab(body, { ...node, name, subtype: e.target.value, code: "", config: {} }, cb);
   });
   body.querySelector("#ed-fmt")?.addEventListener("change", async (e) => {
     await cb.onUpdateNode(node.id, { subtype: e.target.value, config: { ...cfg, format: e.target.value } });
@@ -585,22 +658,34 @@ function renderCodeConfigTab(body, node, cb) {
   body.querySelector("#ed-upload-for-node")?.addEventListener("click", () => {
     cb.onUploadFileForNode?.(node.id);
   });
+  const connectionFields = () => ({
+    host: body.querySelector("#ed-host").value.trim(),
+    port: Number(body.querySelector("#ed-port").value) || 8443,
+    database: body.querySelector("#ed-database").value.trim(),
+    user: body.querySelector("#ed-user").value.trim(),
+  });
   body.querySelector("#ed-discover-sqlite")?.addEventListener("click", async () => {
-    const db_path = body.querySelector("#ed-dbpath")?.value.trim();
-    if (!db_path) return toast("Enter a local .db SQLite path first", "warn");
+    const remote = node.subtype === "clickhouse";
+    const password = body.querySelector("#ed-password");
+    const fields = remote ? { ...connectionFields(), password: password.value || undefined }
+      : { db_path: body.querySelector("#ed-dbpath").value.trim() };
+    if (!remote && !fields.db_path) return toast("Enter the SQLite path first", "warn");
     try {
-      const res = await api(`/api/workspaces/${state.workspaceId}/connectors/sqlite-tables`, {
-        method: "POST",
-        body: { db_path },
+      const res = await api(`/api/workspaces/${state.workspaceId}/connectors/${node.subtype}-tables`, {
+        method: "POST", body: fields,
       });
+      if (password) password.value = "";
       const hostTbls = body.querySelector("#ed-sqlite-tables");
       hostTbls.innerHTML = (res.tables || []).map((t) =>
         `<button class="btn btn-ghost btn-xs sq-pick" data-t="${esc(t.name)}">${esc(t.name)}</button>`
       ).join("") || `<span class="mono" style="font-size:10px;color:var(--text-2)">No tables found</span>`;
       hostTbls.querySelectorAll(".sq-pick").forEach((b) => {
-        b.addEventListener("click", () => { body.querySelector("#ed-srctbl").value = b.dataset.t; });
+        b.addEventListener("click", () => {
+          body.querySelector("#ed-srctbl").value = b.dataset.t;
+          body.dataset.dirty = "true";
+        });
       });
-      toast(`Found ${(res.tables || []).length} table(s) in SQLite DB`, "success");
+      toast(`Found ${(res.tables || []).length} tables`, "success");
     } catch (e) {
       toast(e.message, "error");
     }
@@ -630,10 +715,19 @@ function renderCodeConfigTab(body, node, cb) {
     const codeEl = body.querySelector("#ed-code");
     if (codeEl) patch.code = codeEl.value;
     if (node.node_type === "sql") {
+      if (mapping && mapping.sql === patch.code) nextCfg.mapping = mapping;
+      else delete nextCfg.mapping;
       nextCfg.materialization = body.querySelector("#ed-mat").value;
       nextCfg.unique_key = body.querySelector("#ed-ukey").value.trim();
     } else if (node.node_type === "ingestion") {
       patch.subtype = body.querySelector("#ed-subtype").value;
+      patch.code = codeEl?.value || "";
+      if (patch.subtype === "clickhouse") {
+        Object.assign(nextCfg, connectionFields());
+        const rawLim = body.querySelector("#ed-ch-limit")?.value.trim();
+        if (rawLim) nextCfg.limit = Number(rawLim);
+        else delete nextCfg.limit;
+      }
       nextCfg.load_mode = body.querySelector("#ed-loadmode").value;
       if (body.querySelector("#ed-filepath")) nextCfg.file_path = body.querySelector("#ed-filepath").value.trim();
       if (body.querySelector("#ed-delim")) nextCfg.delimiter = body.querySelector("#ed-delim").value;
@@ -657,16 +751,16 @@ function renderCodeConfigTab(body, node, cb) {
     return patch;
   };
 
-  body.querySelector("#ed-save")?.addEventListener("click", async () => {
+  async function save(run) {
+    if (body.querySelector("#ed-password")?.value) return toast("Connect and discover tables first", "warn");
     const patch = collectPatch();
     const ok = await cb.onUpdateNode(node.id, patch);
-    if (ok) toast(`Saved ${patch.name}`, "success");
-  });
-  body.querySelector("#ed-save-run")?.addEventListener("click", async () => {
-    const patch = collectPatch();
-    const ok = await cb.onUpdateNode(node.id, patch);
-    if (ok) await cb.onRunFactory("single", [node.id]);
-  });
+    if (!ok) return;
+    if (run) await cb.onRunFactory("single", [node.id]);
+    else toast(`Saved ${patch.name}`, "success");
+  }
+  body.querySelector("#ed-save").onclick = () => save(false);
+  body.querySelector("#ed-save-run").onclick = () => save(true);
 }
 
 async function renderPreviewTab(body, node, seq = ++renderSeq) {

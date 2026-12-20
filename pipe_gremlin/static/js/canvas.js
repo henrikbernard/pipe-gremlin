@@ -8,11 +8,12 @@ const PORT_R = 6;
 const GRID_STEP = 28;
 
 const TYPE_STYLE = {
-  ingestion: { accent: "#f59e0b", glyph: "⬇", label: "EXTRACTOR" },
-  sql:       { accent: "#22d3ee", glyph: "⚙", label: "SQL SMELTER" },
-  python:    { accent: "#a78bfa", glyph: "λ", label: "PY REFINERY" },
+  ingestion: { accent: "#f59e0b", glyph: "⬇", label: "SOURCE" },
+  mart:      { accent: "#68ddba", glyph: "▦", label: "MART" },
+  sql:       { accent: "#22d3ee", glyph: "⚙", label: "TRANSFORM" },
+  python:    { accent: "#a78bfa", glyph: "λ", label: "PYTHON" },
   quality:   { accent: "#10b981", glyph: "✓", label: "QUALITY GATE" },
-  sink:      { accent: "#fb923c", glyph: "⇪", label: "EXPORT SINK" },
+  sink:      { accent: "#fb923c", glyph: "⇪", label: "EXPORT" },
   agent:     { accent: "#c084fc", glyph: "◈", label: "AI NODE" },
 };
 
@@ -520,7 +521,7 @@ export class FactoryCanvas {
 
   _drawNodes(ctx) {
     for (const n of state.nodes) {
-      const style = TYPE_STYLE[n.node_type] || TYPE_STYLE.sql;
+      const style = TYPE_STYLE[n.subtype === "mart" ? "mart" : n.node_type] || TYPE_STYLE.sql;
       const isSelected = state.selectedNodeId === n.id;
       const isHover = this.hoverNodeId === n.id;
       const isRunning = n.status === "running" || state.runningNodes.has(n.id);
@@ -777,7 +778,7 @@ export class FactoryCanvas {
     }
 
     for (const n of nodes) {
-      const st = TYPE_STYLE[n.node_type] || TYPE_STYLE.sql;
+      const st = TYPE_STYLE[n.subtype === "mart" ? "mart" : n.node_type] || TYPE_STYLE.sql;
       ctx.fillStyle = n.status === "failed" ? "#ef4444" : st.accent;
       ctx.fillRect(ox + n.x * sc, oy + n.y * sc, Math.max(4, NODE_W * sc), Math.max(3, NODE_H * sc));
     }
