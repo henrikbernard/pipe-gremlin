@@ -1,8 +1,22 @@
 // Full Platform Views: Orchestrator, SQL Workbench, Lineage, Observability, Governance, Deployments, AI Agent Swarm
 
 import { api } from "./api.js";
-import { renderMiniTable } from "./inspector.js";
+import { invalidateInspectorCaches, renderMiniTable } from "./inspector.js";
 import { esc, fmtAgo, fmtMs, fmtNum, state, statusBadge, toast } from "./state.js";
+
+function csvCell(v) {
+  const s = String(v ?? "");
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+export function resetPanelCaches({ keepSqlText = false } = {}) {
+  selectedRunId = null;
+  lastSqlResult = null;
+  lineageFocus = { nodeId: null, column: null, blast: null };
+  if (!keepSqlText) {
+    sqlQueryText = `SELECT *\nFROM mart_executive_kpis\nLIMIT 50`;
+  }
+}
 
 // =========================================================================
 // 1. ORCHESTRATOR VIEW (Runs, Gantt Waterfall, Schedules, Backfills)
@@ -172,7 +186,7 @@ export async function renderOrchestratorView(cb) {
 function renderGantt(run) {
   const nrs = run.node_runs || [];
   if (!nrs.length) return `<div style="color:var(--text-2)">No node runs.</div>`;
-  const t0 = new Date(run.started_at).getTime();
+  const t0 = new Date(run.started_at || Date.now()).getTime();
   const totalSpan = Math.max(run.duration_ms || 1, 10);
 
   return `
@@ -181,7 +195,8 @@ function renderGantt(run) {
         <span>MACHINE</span><span>EXECUTION TIMELINE</span><span style="text-align:right">ROWS</span><span style="text-align:right">TIME</span>
       </div>
       ${nrs.map((nr) => {
-        const startOffset = Math.max(0, new Date(nr.started_at).getTime() - t0);
+        const nrTs = new Date(nr.started_at || run.started_at || Date.now()).getTime();
+        const startOffset = Number.isFinite(nrTs - t0) ? Math.max(0, nrTs - t0) : 0;
         const leftPct = Math.min(96, (startOffset / totalSpan) * 100);
         const widthPct = Math.max(2.5, Math.min(100 - leftPct, ((nr.duration_ms || 1) / totalSpan) * 100));
         return `
@@ -285,15 +300,17 @@ export async function renderSqlView() {
   el.querySelector("#sql-export-csv")?.addEventListener("click", () => {
     if (!lastSqlResult?.rows?.length) return;
     const cols = lastSqlResult.columns;
-    const lines = [cols.join(",")];
+    const lines = [cols.map(csvCell).join(",")];
     for (const r of lastSqlResult.rows) {
-      lines.push(cols.map((c) => JSON.stringify(r[c] ?? "")).join(","));
+      lines.push(cols.map((c) => csvCell(r[c])).join(","));
     }
-    const blob = new Blob([lines.join("\n")], { type: "text/csv" });
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `query_${state.env}.csv`;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 }
 
@@ -310,8 +327,8 @@ export async function renderLineageView() {
   const assets = data.assets || [];
   const colEdges = data.column_edges || [];
 
-  if (!lineageFocus.nodeId && assets.length) {
-    lineageFocus.nodeId = assets[0].id;
+  if (!assets.some((a) => a.id === lineageFocus.nodeId)) {
+    lineageFocus = { nodeId: assets[0]?.id || null, column: null, blast: null };
   }
   if (lineageFocus.nodeId) {
     const qs = new URLSearchParams({ env: state.env, node_id: lineageFocus.nodeId });
@@ -560,10 +577,12 @@ export async function renderObservabilityView(cb) {
   el.querySelector("#obs-refresh")?.addEventListener("click", () => renderObservabilityView(cb));
   el.querySelectorAll(".obs-resolve").forEach((b) => {
     b.addEventListener("click", async () => {
-      await api(`/api/alerts/${b.dataset.id}`, { method: "PATCH", body: { status: "resolved" } });
-      toast("Alert resolved", "success");
-      await cb.refreshGraph();
-      await renderObservabilityView(cb);
+      try {
+        await api(`/api/alerts/${b.dataset.id}`, { method: "PATCH", body: { status: "resolved" } });
+        toast("Alert resolved", "success");
+        await cb.refreshGraph();
+        await renderObservabilityView(cb);
+      } catch (e) { toast(e.message, "error"); }
     });
   });
   el.querySelectorAll(".obs-triage").forEach((b) => {
@@ -723,8 +742,14 @@ export async function renderGovernanceView(cb) {
           mask_strategy: maskEl.value,
         },
       });
+      invalidateInspectorCaches();
+      lastSqlResult = null;
       toast(`Policy saved for ${clsEl.dataset.tbl}.${clsEl.dataset.col}`, "success");
-    } catch (e) { toast(e.message, "error"); }
+      await renderGovernanceView(cb);
+    } catch (e) {
+      toast(e.message, "error");
+      await renderGovernanceView(cb);
+    }
   };
 
   el.querySelectorAll(".gov-cls, .gov-mask").forEach((sel) => {
@@ -801,7 +826,7 @@ export async function renderDeploymentsView(cb) {
               ${c.passed ? "✓" : "✕"} ${esc(c.name)}: ${esc(c.message)}
             </div>
           `).join("")}
-          <button class="btn btn-primary" id="dep-promote-btn" ${val.passed ? "" : "disabled"}>
+          <button class="btn btn-primary" id="dep-promote-btn" ${val.passed && depSource !== depTarget ? "" : "disabled"}>
             ⇪ Promote ${depSource.toUpperCase()} → ${depTarget.toUpperCase()} & Verify Run
           </button>
         </div>
@@ -839,7 +864,7 @@ export async function renderDeploymentsView(cb) {
                   <td>${esc(r.commit_message)}</td>
                   <td>${esc(r.author)}</td>
                   <td>${fmtAgo(r.deployed_at || r.created_at)}</td>
-                  <td><button class="btn btn-warn-soft btn-xs dep-rollback" data-id="${esc(r.id)}" data-ver="${esc(r.version)}">↶ Rollback</button></td>
+                  <td><button class="btn btn-warn-soft btn-xs dep-rollback" data-id="${esc(r.id)}" data-ver="${esc(r.version)}" data-env="${esc(r.target_env)}">↶ Rollback</button></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -849,8 +874,16 @@ export async function renderDeploymentsView(cb) {
     </div>
   `;
 
-  el.querySelector("#dep-src")?.addEventListener("change", (e) => { depSource = e.target.value; renderDeploymentsView(cb); });
-  el.querySelector("#dep-tgt")?.addEventListener("change", (e) => { depTarget = e.target.value; renderDeploymentsView(cb); });
+  el.querySelector("#dep-src")?.addEventListener("change", (e) => {
+    depSource = e.target.value;
+    if (depSource === depTarget) depTarget = depSource === "staging" ? "prod" : "staging";
+    renderDeploymentsView(cb);
+  });
+  el.querySelector("#dep-tgt")?.addEventListener("change", (e) => {
+    depTarget = e.target.value;
+    if (depSource === depTarget) depSource = depTarget === "staging" ? "dev" : "staging";
+    renderDeploymentsView(cb);
+  });
   el.querySelector("#dep-export")?.addEventListener("click", () => cb.onExportBlueprint());
   el.querySelector("#dep-import")?.addEventListener("click", () => cb.onImportBlueprintModal());
 
@@ -872,7 +905,7 @@ export async function renderDeploymentsView(cb) {
       try {
         const res = await api(`/api/workspaces/${state.workspaceId}/deployments/${b.dataset.id}/rollback`, {
           method: "POST",
-          body: { env: state.env, run_after_rollback: true },
+          body: { env: b.dataset.env || state.env, run_after_rollback: true },
         });
         toast(`Rolled back to ${b.dataset.ver} as ${res.release.version}`, "warn");
         await cb.refreshGraph();

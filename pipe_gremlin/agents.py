@@ -5,13 +5,14 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import threading
 import urllib.request
 from typing import Any
 
 from .config import Settings
 from .db import MetaStore
 from .engine import EventBus, ExecutionEngine, expand_sql_refs
-from .models import new_id, sanitize_table_name
+from .models import new_id, quote_ident, sanitize_table_name
 from .warehouse import WarehouseManager
 
 AGENT_ROSTER = [
@@ -74,6 +75,8 @@ class AgentSwarm:
         self.warehouse = warehouse
         self.engine = engine
         self.bus = bus
+        self._triage_lock = threading.Lock()
+        self._active_triage: set[tuple[str, str]] = set()
         self.engine.on_run_complete_hooks.append(self._on_run_completed)
 
     def ensure_agents(self, workspace_id: str) -> list[dict[str, Any]]:
@@ -117,9 +120,21 @@ class AgentSwarm:
         return updated
 
     def _on_run_completed(self, run: dict[str, Any]) -> None:
-        """Reactive autonomous triage when a run fails or encounters warnings."""
-        if run.get("nodes_failed", 0) > 0:
+        """Reactive autonomous triage when a run fails (guarded against autopilot recursion)."""
+        if run.get("nodes_failed", 0) <= 0:
+            return
+        if str(run.get("triggered_by") or "").startswith("PATCH-01"):
+            return
+        key = (run["workspace_id"], run["env"])
+        with self._triage_lock:
+            if key in self._active_triage:
+                return
+            self._active_triage.add(key)
+        try:
             self.run_triage_agent(run["workspace_id"], run["env"], run_id=run["id"])
+        finally:
+            with self._triage_lock:
+                self._active_triage.discard(key)
 
     # ---- 1. PATCH-01: Auto-Heal & Schema Drift Surgeon ----
 
@@ -308,12 +323,12 @@ class AgentSwarm:
             if full_scans and candidate_cols:
                 # Find which scanned table has one of those columns and lacks an index
                 for scan in full_scans:
-                    m_tbl = re.search(r"SCAN\s+([a-zA-Z0-9_]+)", scan, flags=re.I)
+                    m_tbl = re.search(r"SCAN\s+(?:TABLE\s+)?([a-zA-Z0-9_]+)", scan, flags=re.I)
                     if not m_tbl:
                         continue
                     tbl = m_tbl.group(1)
                     prof = self.warehouse.profile_table(workspace_id, env, tbl)
-                    if not prof.get("exists"):
+                    if not prof.get("exists") or prof.get("object_type") != "table":
                         continue
                     tbl_cols = {c["name"] for c in prof.get("columns", [])}
                     existing_idx = set(prof.get("indexes", []))
@@ -499,13 +514,18 @@ class AgentSwarm:
         schema = anchor.get("schema", []) if anchor else []
         num_cols = [c["name"] for c in schema if c.get("type", "").upper() in ("INTEGER", "REAL", "NUMERIC")]
         str_cols = [c["name"] for c in schema if c.get("type", "").upper() == "TEXT" and not c["name"].endswith("_at") and not c["name"].endswith("_id")]
-        group_col = str_cols[0] if str_cols else (schema[0]["name"] if schema else "id")
+        group_col = (str_cols[0] if str_cols else (schema[0]["name"] if schema else "id")) if anchor else "status"
         metric_col = num_cols[0] if num_cols else None
 
-        # Derive clean slug from prompt
+        # Derive clean unique slug from prompt
         words = [w for w in re.findall(r"[a-z0-9]+", p_low) if w not in ("add", "create", "build", "make", "a", "an", "the", "with", "and", "from", "to", "for", "of", "in", "by", "plus", "new")]
-        slug = "_".join(words[:3]) or "ai_model"
-        slug = sanitize_table_name(slug)
+        base_slug = sanitize_table_name("_".join(words[:3]) or "ai_model")
+        existing_names = {n["name"] for n in nodes}
+        slug = base_slug
+        suffix_i = 2
+        while any(f"{pfx}_{slug}" in existing_names for pfx in ("mart", "py", "qg", "sink")):
+            slug = f"{base_slug}_{suffix_i}"
+            suffix_i += 1
 
         created_nodes: list[dict[str, Any]] = []
         created_edges: list[dict[str, Any]] = []
@@ -650,21 +670,24 @@ class AgentSwarm:
         if not anchor:
             return "SELECT 'healthy' AS status, 1 AS signal_count"
         ref = "{{ ref('" + anchor["name"] + "') }}"
+        qg = quote_ident(group_col)
         if metric_col:
+            qm = quote_ident(metric_col)
+            m_alias = sanitize_table_name(metric_col)
             return (
                 f"SELECT\n"
-                f"  COALESCE(\"{group_col}\", 'UNKNOWN') AS \"{group_col}\",\n"
+                f"  COALESCE({qg}, 'UNKNOWN') AS {qg},\n"
                 f"  COUNT(*) AS record_count,\n"
-                f"  ROUND(SUM(COALESCE(\"{metric_col}\", 0)), 2) AS total_{metric_col},\n"
-                f"  ROUND(AVG(COALESCE(\"{metric_col}\", 0)), 2) AS avg_{metric_col},\n"
-                f"  ROUND(MAX(COALESCE(\"{metric_col}\", 0)), 2) AS max_{metric_col}\n"
+                f"  ROUND(SUM(COALESCE({qm}, 0)), 2) AS total_{m_alias},\n"
+                f"  ROUND(AVG(COALESCE({qm}, 0)), 2) AS avg_{m_alias},\n"
+                f"  ROUND(MAX(COALESCE({qm}, 0)), 2) AS max_{m_alias}\n"
                 f"FROM {ref}\n"
                 f"GROUP BY 1\n"
-                f"ORDER BY total_{metric_col} DESC"
+                f"ORDER BY total_{m_alias} DESC"
             )
         return (
             f"SELECT\n"
-            f"  COALESCE(\"{group_col}\", 'UNKNOWN') AS \"{group_col}\",\n"
+            f"  COALESCE({qg}, 'UNKNOWN') AS {qg},\n"
             f"  COUNT(*) AS record_count\n"
             f"FROM {ref}\n"
             f"GROUP BY 1\n"
@@ -672,30 +695,36 @@ class AgentSwarm:
         )
 
     def _synthesize_python(self, anchor: dict[str, Any] | None, metric_col: str | None, group_col: str) -> str:
-        src = anchor["name"] if anchor else ""
-        mcol = metric_col or "amount_usd"
+        src_lit = json.dumps(anchor["name"] if anchor else "")
+        mcol_lit = json.dumps(metric_col or "amount_usd")
         return (
-            f'def transform(ctx):\n'
-            f'    tbl = ctx.input("{src}")\n'
-            f'    vals = [float(r.get("{mcol}") or 0) for r in tbl if r.get("{mcol}") is not None]\n'
-            f'    mean = statistics.mean(vals) if vals else 0.0\n'
-            f'    stdev = statistics.pstdev(vals) if len(vals) > 1 else 1.0\n'
-            f'    stdev = stdev if stdev > 0 else 1.0\n'
-            f'    out = []\n'
-            f'    anomalies = 0\n'
-            f'    for r in tbl:\n'
-            f'        v = float(r.get("{mcol}") or 0)\n'
-            f'        z = round((v - mean) / stdev, 3)\n'
-            f'        is_anom = 1 if abs(z) >= 2.0 else 0\n'
-            f'        anomalies += is_anom\n'
-            f'        out.append({{**r, "z_score": z, "is_anomaly": is_anom}})\n'
-            f'    ctx.log(f"Scored {{len(out)}} rows on {mcol}: {{anomalies}} anomalies detected (mean={{mean:.2f}}).")\n'
-            f'    ctx.metric("anomalies_detected", anomalies)\n'
-            f'    return out\n'
+            f"def transform(ctx):\n"
+            f"    tbl = ctx.input({src_lit})\n"
+            f"    mcol = {mcol_lit}\n"
+            f"    vals = [float(r.get(mcol) or 0) for r in tbl if r.get(mcol) is not None]\n"
+            f"    mean = statistics.mean(vals) if vals else 0.0\n"
+            f"    stdev = statistics.pstdev(vals) if len(vals) > 1 else 1.0\n"
+            f"    stdev = stdev if stdev > 0 else 1.0\n"
+            f"    out = []\n"
+            f"    anomalies = 0\n"
+            f"    for r in tbl:\n"
+            f"        v = float(r.get(mcol) or 0)\n"
+            f"        z = round((v - mean) / stdev, 3)\n"
+            f"        is_anom = 1 if abs(z) >= 2.0 else 0\n"
+            f"        anomalies += is_anom\n"
+            f"        out.append({{**r, 'z_score': z, 'is_anomaly': is_anom}})\n"
+            f"    ctx.log(f'Scored {{len(out)}} rows on {{mcol}}: {{anomalies}} anomalies detected (mean={{mean:.2f}}).')\n"
+            f"    ctx.metric('anomalies_detected', anomalies)\n"
+            f"    return out\n"
         )
 
+    def _strip_code_fences(self, raw: str) -> str:
+        text = raw.strip()
+        m = re.match(r"^```[a-zA-Z0-9_+-]*\s*\n(.*?)\n?```$", text, flags=re.S)
+        return m.group(1).strip() if m else text
+
     def _try_llm_synthesis(self, prompt: str, anchor: dict[str, Any] | None, wants_python: bool) -> str | None:
-        """Optionally call configured Gemini or OpenAI API if keys are provided in env."""
+        """Optionally call configured OpenAI or Gemini API if keys are provided in env."""
         if not self.settings.openai_api_key and not self.settings.gemini_api_key:
             return None
         schema_str = json.dumps(anchor.get("schema", [])) if anchor else "[]"
@@ -721,7 +750,19 @@ class AgentSwarm:
                 )
                 with urllib.request.urlopen(req, timeout=12) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                return data["choices"][0]["message"]["content"].strip()
+                return self._strip_code_fences(data["choices"][0]["message"]["content"])
+            if self.settings.gemini_api_key:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={self.settings.gemini_api_key}"
+                body = json.dumps(
+                    {
+                        "contents": [{"parts": [{"text": f"{sys_msg}\n\nUser request: {prompt}"}]}],
+                        "generationConfig": {"temperature": 0.1},
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                return self._strip_code_fences(data["candidates"][0]["content"]["parts"][0]["text"])
         except Exception:
             return None
         return None
@@ -788,6 +829,8 @@ class AgentSwarm:
         act = self.store.get_agent_action(action_id)
         if not act:
             return {"ok": False, "error": "Action not found."}
+        if act["status"] != "proposed":
+            return {"ok": False, "error": f"Action '{action_id}' is already {act['status']}."}
         patch = act.get("proposed_patch", {})
         ptype = patch.get("type")
         ws_id = act["workspace_id"]
@@ -853,10 +896,11 @@ class AgentSwarm:
 
         elif ptype == "attach_contracts":
             node = self.store.get_node(patch["node_id"])
-            if node:
-                cfg = {**node.get("config", {}), "checks": patch["checks"]}
-                self.store.update_node(node["id"], {"config": cfg})
-                summary = f"Attached {len(patch['checks'])} data contract assertion(s) to {node['name']}."
+            if not node:
+                return {"ok": False, "error": "Target node no longer exists."}
+            cfg = {**node.get("config", {}), "checks": patch["checks"]}
+            self.store.update_node(node["id"], {"config": cfg})
+            summary = f"Attached {len(patch['checks'])} data contract assertion(s) to {node['name']}."
 
         elif ptype == "rerun_node":
             run_res = self.engine.execute_factory(

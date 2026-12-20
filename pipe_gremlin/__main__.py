@@ -21,8 +21,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd")
 
     p_serve = sub.add_parser("serve", help="Start the live Pipe Gremlin workstation server")
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--host", default=None)
+    p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--data-dir", default=None)
 
     p_run = sub.add_parser("run", help="Execute a factory DAG from the command line")
@@ -58,8 +58,9 @@ def main(argv: list[str] | None = None) -> int:
     app = PipeGremlinApp(settings=settings, bootstrap_default=True)
 
     if cmd == "serve":
-        host = getattr(args, "host", settings.host)
-        port = getattr(args, "port", settings.port)
+        host = getattr(args, "host", None) or settings.host
+        port = getattr(args, "port", None)
+        port = settings.port if port is None else port
         app.start_background_services()
         srv = create_http_server(app, host=host, port=port)
         print(f"[PIPE GREMLIN] Industrial Data Foundry online at http://{host}:{port}")

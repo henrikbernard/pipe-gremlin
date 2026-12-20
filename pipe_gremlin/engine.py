@@ -13,12 +13,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .config import Settings
 from .db import MetaStore
 from .governance import scan_node_governance
 from .ingestion import run_ingestion_node
-from .models import sanitize_table_name, topological_stages, utc_now
+from .models import quote_ident, sanitize_table_name, topological_stages, utc_now
 from .python_runner import run_python_transform
 from .quality import evaluate_quality_checks
 from .warehouse import WarehouseManager, diff_schemas
@@ -45,14 +46,16 @@ class EventBus:
     def publish(self, event_type: str, payload: dict[str, Any]) -> None:
         msg = {"type": event_type, "ts": utc_now(), "data": payload}
         with self._lock:
-            dead: list[queue.Queue[dict[str, Any]]] = []
-            for q in self._subscribers:
+            for q in list(self._subscribers):
                 try:
                     q.put_nowait(msg)
                 except queue.Full:
-                    dead.append(q)
-            for d in dead:
-                self._subscribers.remove(d)
+                    # Drop oldest queued event instead of permanently killing a live SSE client
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(msg)
+                    except (queue.Empty, queue.Full):
+                        pass
 
 
 def expand_sql_refs(sql: str, nodes: list[dict[str, Any]]) -> str:
@@ -256,8 +259,9 @@ class ExecutionEngine:
             else:
                 status = "failed"
 
+            planned_total = sum(len(s) for s in stages)
             summary = (
-                f"{len(succeeded_nodes)}/{len(succeeded_nodes) + len(failed_nodes)} nodes succeeded, "
+                f"{len(succeeded_nodes)}/{planned_total} nodes succeeded, "
                 f"{total_rows} rows materialized in {duration_ms:.0f}ms."
             )
             finished = self.store.finish_run(
@@ -291,6 +295,22 @@ class ExecutionEngine:
                     except Exception:
                         pass
             return finished  # type: ignore[return-value]
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            self.store.finish_run(
+                run_id=run_id,
+                status="failed",
+                duration_ms=duration_ms,
+                total_rows=total_rows,
+                nodes_succeeded=len(succeeded_nodes),
+                nodes_failed=max(1, len(failed_nodes)),
+                summary=f"Orchestrator fault: {exc}",
+            )
+            self.bus.publish(
+                "run_completed",
+                {"run_id": run_id, "workspace_id": workspace_id, "env": env, "status": "failed", "duration_ms": duration_ms},
+            )
+            raise
         finally:
             with self._lock:
                 self._cancel_flags.pop(run_id, None)
@@ -336,7 +356,10 @@ class ExecutionEngine:
     ) -> tuple[bool, int]:
         ws_id = node["workspace_id"]
         env = node["env"]
-        retries = max(0, int(node.get("config", {}).get("retries", 0)))
+        try:
+            retries = max(0, min(5, int(node.get("config", {}).get("retries", 0) or 0)))
+        except (TypeError, ValueError):
+            retries = 0
         started_at = utc_now()
         t0 = time.perf_counter()
 
@@ -377,6 +400,9 @@ class ExecutionEngine:
 
         while attempt <= retries:
             attempt += 1
+            custom_metrics = {}
+            quality_report = {}
+            schema_diff = {}
             try:
                 ntype = node["node_type"]
                 cfg = node.get("config", {})
@@ -485,7 +511,13 @@ class ExecutionEngine:
                     fmt = cfg.get("format", "json").lower()
                     rows = self.warehouse.read_all_rows(ws_id, env, src["table_name"])
                     if fmt == "sqlite":
-                        target_db = Path(cfg.get("target_db_path") or (self.settings.exports_dir / f"{ws_id}_{env}_export.db"))
+                        target_db = Path(cfg.get("target_db_path") or (self.settings.exports_dir / f"{ws_id}_{env}_export.db")).resolve()
+                        protected_meta = self.settings.meta_db_path.resolve()
+                        if target_db == protected_meta or (
+                            target_db.parent == self.settings.data_dir.resolve()
+                            and target_db.name.startswith("warehouse_")
+                        ):
+                            raise ValueError("SQLite sink cannot overwrite internal Pipe Gremlin metadata or warehouse databases.")
                         target_tbl = sanitize_table_name(cfg.get("target_table") or node["table_name"])
                         bytes_written = self._write_sink_sqlite(target_db, target_tbl, rows)
                         logs.append(f"[SINK:sqlite] Materialized {len(rows)} rows into '{target_db.name}' table '{target_tbl}'.")
@@ -493,6 +525,9 @@ class ExecutionEngine:
                         url = (cfg.get("webhook_url") or "").strip()
                         if not url:
                             raise ValueError("Webhook sink requires config.webhook_url")
+                        scheme = urlparse(url).scheme.lower()
+                        if scheme not in ("http", "https"):
+                            raise ValueError(f"Webhook sink only supports http:// and https:// URLs (got '{scheme}').")
                         payload = json.dumps({"table": src["table_name"], "rows": rows}, default=str).encode("utf-8")
                         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
                         with urllib.request.urlopen(req, timeout=12) as resp:
@@ -524,14 +559,34 @@ class ExecutionEngine:
                 # Inline node-level data contracts (if attached to any SQL/Python/Ingestion node)
                 inline_checks = cfg.get("checks", []) if ntype != "quality" else []
                 if inline_checks:
+                    last_up_at = upstream_nodes[0].get("last_run_at") if upstream_nodes else None
                     quality_report = evaluate_quality_checks(
                         warehouse=self.warehouse,
                         workspace_id=ws_id,
                         env=env,
                         target_table=node["table_name"],
                         checks=inline_checks,
+                        last_upstream_run_at=last_up_at,
                         quarantine_table=f"{node['table_name']}__quarantine",
                     )
+                    logs.append(
+                        f"[CONTRACT] Checked '{node['table_name']}': {quality_report['passed_checks']}/{quality_report['total_checks']} passed."
+                    )
+                    for cr in quality_report["results"]:
+                        logs.append(f"  - [{'PASS' if cr['passed'] else 'FAIL'}] {cr['name']}: {cr['message']}")
+                    if not quality_report["passed"]:
+                        self.store.create_alert(
+                            workspace_id=ws_id,
+                            env=env,
+                            severity="critical" if quality_report["blocked"] else "warning",
+                            category="quality",
+                            node_id=node["id"],
+                            node_name=node["name"],
+                            title=f"Inline contract breach on {node['name']}",
+                            message=f"{quality_report['failed_checks']} of {quality_report['total_checks']} contract checks failed.",
+                            assigned_agent="AEGIS-03",
+                            meta=quality_report,
+                        )
                     if quality_report["blocked"]:
                         raise RuntimeError(f"Inline contract failed on '{node['name']}'.")
 
@@ -568,12 +623,13 @@ class ExecutionEngine:
                         assigned_agent="AEGIS-03",
                     )
 
-                # Automatic governance PII scan
-                if ntype in ("ingestion", "sql", "python"):
+                # Automatic governance PII scan (covers passthrough quality/sink/agent views too!)
+                if ntype in ("ingestion", "sql", "python", "quality", "sink", "agent"):
                     gov_cols = scan_node_governance(self.store, self.warehouse, node)
                     pii_count = sum(1 for g in gov_cols if g["classification"] == "PII_HIGH")
                     custom_metrics["pii_columns"] = float(pii_count)
 
+                finished_at = utc_now()
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 throughput = round((rows_out / max(duration_ms / 1000.0, 0.001)), 1)
                 custom_metrics["throughput_rps"] = throughput
@@ -591,7 +647,7 @@ class ExecutionEngine:
                         "status": node_status,
                         "attempt": attempt,
                         "started_at": started_at,
-                        "finished_at": utc_now(),
+                        "finished_at": finished_at,
                         "duration_ms": duration_ms,
                         "rows_in": rows_in,
                         "rows_out": rows_out,
@@ -607,13 +663,18 @@ class ExecutionEngine:
                     {
                         "status": node_status,
                         "last_run_id": run_id,
-                        "last_run_at": utc_now(),
+                        "last_run_at": finished_at,
                         "last_duration_ms": duration_ms,
                         "last_row_count": rows_out,
                         "schema": new_schema,
                         "metrics": custom_metrics,
                     },
                 )
+                # Refresh in-memory stage snapshot so downstream stages see fresh rows_in, schema & freshness timestamps
+                node["last_row_count"] = rows_out
+                node["last_run_at"] = finished_at
+                node["schema"] = new_schema
+                node["status"] = node_status
                 for mname, mval in custom_metrics.items():
                     self.store.record_metric(ws_id, env, mname, mval, node_id=node["id"], run_id=run_id)
 
@@ -735,14 +796,15 @@ class ExecutionEngine:
         conn = sqlite3.connect(str(db_path), timeout=20.0)
         try:
             cols = list(rows[0].keys()) if rows else ["_empty"]
-            conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
-            col_defs = ", ".join(f'"{c}" TEXT' for c in cols)
-            conn.execute(f'CREATE TABLE "{table_name}" ({col_defs})')
+            qtbl = quote_ident(table_name)
+            conn.execute(f"DROP TABLE IF EXISTS {qtbl}")
+            col_defs = ", ".join(f"{quote_ident(c)} TEXT" for c in cols)
+            conn.execute(f"CREATE TABLE {qtbl} ({col_defs})")
             if rows:
-                col_list = ", ".join(f'"{c}"' for c in cols)
+                col_list = ", ".join(quote_ident(c) for c in cols)
                 ph = ", ".join("?" for _ in cols)
                 conn.executemany(
-                    f'INSERT INTO "{table_name}" ({col_list}) VALUES ({ph})',
+                    f"INSERT INTO {qtbl} ({col_list}) VALUES ({ph})",
                     [tuple(r.get(c) for c in cols) for r in rows],
                 )
             conn.commit()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import mimetypes
 import queue
@@ -24,6 +25,8 @@ from .blueprints import BLUEPRINTS, load_blueprint_into_env
 from .config import Settings, load_settings
 from .db import MetaStore
 from .deployment import (
+    _clone_snapshot_for_env,
+    _restore_governance,
     compute_graph_diff,
     promote_environment,
     rollback_release,
@@ -31,7 +34,7 @@ from .deployment import (
     validate_snapshot,
 )
 from .engine import EventBus, ExecutionEngine
-from .governance import apply_dynamic_masking, scan_node_governance
+from .governance import apply_dynamic_masking, mask_profile_stats, scan_node_governance
 from .lineage import build_lineage_graph, compute_blast_radius
 from .models import ENVIRONMENTS, detect_cycle, has_permission, new_id, utc_now
 from .scheduler import FactoryScheduler
@@ -141,15 +144,31 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                 return None
             return role, actor
 
-        def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0:
+        def _is_safe_segment(self, seg: str) -> bool:
+            return bool(seg) and seg not in (".", "..") and "/" not in seg and "\\" not in seg
+
+        def _parse_int(self, val: Any, default: int, lo: int, hi: int) -> int:
+            try:
+                num = int(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Expected integer parameter, got {val!r}.") from exc
+            return max(lo, min(num, hi))
+
+        def _read_json(self) -> Any:
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length header.") from exc
+            if length < 0:
+                raise ValueError("Negative Content-Length header.")
+            if length == 0:
                 return {}
             raw = self.rfile.read(length)
             try:
                 return json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError:
-                return {}
+            except json.JSONDecodeError as exc:
+                raise ValueError("Malformed JSON request body.") from exc
 
         def _send_json(self, data: Any, status: int = 200) -> None:
             body = json.dumps(data, default=str).encode("utf-8")
@@ -195,7 +214,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                 if path.startswith("/static/"):
                     rel = path[len("/static/"):]
                     target = (app.static_dir / rel).resolve()
-                    if str(target).startswith(str(app.static_dir.resolve())):
+                    if target.is_relative_to(app.static_dir.resolve()):
                         self._send_file(target)
                     else:
                         self._send_json({"error": "Forbidden"}, status=403)
@@ -254,12 +273,20 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                 # /api/workspaces/<ws>/...
                 if len(parts) >= 4 and parts[0] == "api" and parts[1] == "workspaces":
                     ws_id = parts[2]
+                    if not self._is_safe_segment(ws_id):
+                        self._send_json({"error": "Invalid workspace identifier."}, status=400)
+                        return
                     sub = parts[3]
                     env = qs.get("env", "dev")
                     if env not in ENVIRONMENTS:
-                        env = "dev"
+                        self._send_json({"error": f"Invalid environment '{env}'."}, status=400)
+                        return
 
                     if sub == "graph":
+                        ws = app.store.get_workspace(ws_id)
+                        if not ws:
+                            self._send_json({"error": "Workspace not found"}, status=404)
+                            return
                         nodes = app.store.list_nodes(ws_id, env)
                         edges = app.store.list_edges(ws_id, env)
                         agents = app.swarm.ensure_agents(ws_id)
@@ -269,7 +296,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         schedules = app.store.list_schedules(ws_id, env)
                         self._send_json(
                             {
-                                "workspace": app.store.get_workspace(ws_id),
+                                "workspace": ws,
                                 "env": env,
                                 "nodes": nodes,
                                 "edges": edges,
@@ -282,7 +309,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         return
 
                     if sub == "runs":
-                        limit = int(qs.get("limit", "40"))
+                        limit = self._parse_int(qs.get("limit", "40"), 40, 1, 200)
                         self._send_json({"runs": app.store.list_runs(ws_id, env, limit=limit)})
                         return
 
@@ -402,6 +429,9 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                     if sub == "deployments":
                         src_env = qs.get("source_env", "dev")
                         tgt_env = qs.get("target_env", "staging")
+                        if src_env not in ENVIRONMENTS or tgt_env not in ENVIRONMENTS:
+                            self._send_json({"error": "Invalid source_env or target_env."}, status=400)
+                            return
                         src_snap = snapshot_env(app.store, ws_id, src_env)
                         tgt_snap = snapshot_env(app.store, ws_id, tgt_env)
                         self._send_json(
@@ -419,6 +449,9 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         return
 
                     if sub == "agents":
+                        if not app.store.get_workspace(ws_id):
+                            self._send_json({"error": "Workspace not found"}, status=404)
+                            return
                         self._send_json(
                             {
                                 "agents": app.swarm.ensure_agents(ws_id),
@@ -434,9 +467,12 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         return
 
                     if sub == "files":
-                        ws_files_dir = app.settings.files_dir / ws_id
+                        ws_files_dir = (app.settings.files_dir / ws_id).resolve()
+                        if not ws_files_dir.is_relative_to(app.settings.files_dir.resolve()):
+                            self._send_json({"error": "Forbidden workspace path"}, status=403)
+                            return
                         files = []
-                        if ws_files_dir.exists():
+                        if ws_files_dir.exists() and ws_files_dir.is_dir():
                             for p in sorted(ws_files_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
                                 if p.is_file():
                                     files.append(
@@ -460,18 +496,23 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         return
                     if sub == "preview":
                         role, _ = self._role_actor()
-                        limit = min(int(qs.get("limit", "100")), 500)
-                        offset = int(qs.get("offset", "0"))
+                        limit = self._parse_int(qs.get("limit", "100"), 100, 1, 500)
+                        offset = self._parse_int(qs.get("offset", "0"), 0, 0, 1000000)
                         search = qs.get("search", "")
                         sort_by = qs.get("sort_by", "")
                         sort_dir = qs.get("sort_dir", "asc")
-                        tbl = qs.get("table") or node["table_name"]
+                        allowed_tables = {node["table_name"], f"{node['table_name']}__quarantine"}
+                        req_tbl = qs.get("table") or node["table_name"]
+                        if req_tbl not in allowed_tables:
+                            self._send_json({"error": f"Table '{req_tbl}' is not owned by node '{node['name']}'."}, status=403)
+                            return
                         data = app.warehouse.read_table(
-                            node["workspace_id"], node["env"], tbl,
+                            node["workspace_id"], node["env"], req_tbl,
                             limit=limit, offset=offset, search=search, sort_by=sort_by, sort_dir=sort_dir,
                         )
+                        mask_node_id = node["id"] if req_tbl == node["table_name"] else None
                         masked_rows, masked_cols = apply_dynamic_masking(
-                            app.store, node["workspace_id"], node["env"], role, data["columns"], data["rows"], node_id=node["id"]
+                            app.store, node["workspace_id"], node["env"], role, data["columns"], data["rows"], node_id=mask_node_id
                         )
                         data["rows"] = masked_rows
                         data["masked_columns"] = masked_cols
@@ -479,7 +520,11 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         self._send_json(data)
                         return
                     if sub == "profile":
-                        self._send_json(app.warehouse.profile_table(node["workspace_id"], node["env"], node["table_name"]))
+                        role, _ = self._role_actor()
+                        prof = app.warehouse.profile_table(node["workspace_id"], node["env"], node["table_name"])
+                        self._send_json(
+                            mask_profile_stats(app.store, node["workspace_id"], node["env"], role, prof, node_id=node["id"])
+                        )
                         return
                     if sub == "runs":
                         self._send_json({"node_runs": app.store.list_node_runs_for_node(nid, limit=25)})
@@ -523,6 +568,8 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                     return
 
                 self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
 
@@ -530,11 +577,12 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-            body = self._read_json()
             parts = [p for p in path.strip("/").split("/") if p]
 
             try:
-                # Webhook ingestion endpoint (public push)
+                body = self._read_json()
+
+                # Webhook ingestion endpoint (accepts JSON object or array)
                 if len(parts) == 3 and parts[0] == "api" and parts[1] == "webhooks":
                     nid = parts[2]
                     node = app.store.get_node(nid)
@@ -543,12 +591,19 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         return
                     rec = app.store.enqueue_webhook(node["workspace_id"], node["env"], nid, body)
                     run_res = None
-                    if qs.get("trigger") in ("1", "true", "yes") or body.get("_trigger"):
+                    trigger_flag = qs.get("trigger") in ("1", "true", "yes") or (
+                        isinstance(body, dict) and bool(body.get("_trigger"))
+                    )
+                    if trigger_flag:
                         run_res = app.engine.execute_factory(
                             node["workspace_id"], node["env"], trigger_type="webhook",
                             triggered_by=f"webhook:{node['name']}", target_node_ids=[nid], scope="downstream", async_run=False,
                         )
                     self._send_json({"accepted": True, "webhook": rec, "run": run_res}, status=202)
+                    return
+
+                if not isinstance(body, dict):
+                    self._send_json({"error": "Request body must be a JSON object."}, status=400)
                     return
 
                 if path == "/api/workspaces":
@@ -568,8 +623,14 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                 # /api/workspaces/<ws>/...
                 if len(parts) >= 4 and parts[0] == "api" and parts[1] == "workspaces":
                     ws_id = parts[2]
+                    if not self._is_safe_segment(ws_id):
+                        self._send_json({"error": "Invalid workspace identifier."}, status=400)
+                        return
                     sub = parts[3]
                     env = body.get("env") or qs.get("env") or "dev"
+                    if env not in ENVIRONMENTS:
+                        self._send_json({"error": f"Invalid environment '{env}'."}, status=400)
+                        return
 
                     if sub == "nodes":
                         auth = self._require("edit")
@@ -585,12 +646,21 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         auth = self._require("edit")
                         if not auth:
                             return
+                        src_id = body.get("source_id")
+                        tgt_id = body.get("target_id")
+                        if not src_id or not tgt_id:
+                            self._send_json({"error": "Both 'source_id' and 'target_id' are required."}, status=400)
+                            return
                         nodes = app.store.list_nodes(ws_id, env)
+                        node_ids = {n["id"] for n in nodes}
+                        if src_id not in node_ids or tgt_id not in node_ids:
+                            self._send_json({"error": "Source and target nodes must exist in this workspace environment."}, status=400)
+                            return
                         edges = app.store.list_edges(ws_id, env)
-                        if body.get("source_id") == body.get("target_id"):
+                        if src_id == tgt_id:
                             self._send_json({"error": "Cannot connect a node to itself."}, status=400)
                             return
-                        test_edges = edges + [{"source_id": body["source_id"], "target_id": body["target_id"]}]
+                        test_edges = edges + [{"source_id": src_id, "target_id": tgt_id}]
                         cyc = detect_cycle(nodes, test_edges)
                         if cyc:
                             self._send_json({"error": f"Connection would create a cycle: {' -> '.join(cyc)}"}, status=400)
@@ -658,17 +728,18 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                             return
                         role, actor = auth
                         sql = body.get("sql", "")
-                        limit = min(int(body.get("limit", 200)), 1000)
+                        limit = self._parse_int(body.get("limit", 200), 200, 1, 1000)
+                        captured_masked: list[str] = []
 
                         def _mask(cols: list[str], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                            masked, _ = apply_dynamic_masking(app.store, ws_id, env, role, cols, rows)
+                            masked, mcols = apply_dynamic_masking(app.store, ws_id, env, role, cols, rows)
+                            captured_masked[:] = mcols
                             return masked
 
                         res = app.warehouse.execute_query(
                             ws_id, env, sql, limit=limit, allow_write=has_permission(role, "edit"), mask_fn=_mask
                         )
-                        _, masked_cols = apply_dynamic_masking(app.store, ws_id, env, role, res["columns"], [])
-                        res["masked_columns"] = masked_cols
+                        res["masked_columns"] = captured_masked
                         res["role"] = role
                         self._send_json(res)
                         return
@@ -680,7 +751,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         nodes = app.store.list_nodes(ws_id, env)
                         total = 0
                         for n in nodes:
-                            if n["node_type"] in ("ingestion", "sql", "python"):
+                            if n["node_type"] in ("ingestion", "sql", "python", "quality", "sink", "agent"):
                                 total += len(scan_node_governance(app.store, app.warehouse, n))
                         self._send_json({"scanned_columns": total})
                         return
@@ -703,14 +774,27 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         auth = self._require("edit")
                         if not auth:
                             return
-                        fname = Path(body.get("filename") or "dataset.csv").name
+                        fname = Path(str(body.get("filename") or "dataset.csv")).name
                         safe_fname = "".join(c if c.isalnum() or c in (".", "-", "_") else "_" for c in fname) or "dataset.csv"
-                        ws_files_dir = app.settings.files_dir / ws_id
+                        if safe_fname in (".", "..") or safe_fname.startswith("."):
+                            safe_fname = f"upload_{safe_fname.lstrip('.') or 'dataset.csv'}"
+                        ws_files_dir = (app.settings.files_dir / ws_id).resolve()
+                        if not ws_files_dir.is_relative_to(app.settings.files_dir.resolve()):
+                            self._send_json({"error": "Forbidden workspace path"}, status=403)
+                            return
                         ws_files_dir.mkdir(parents=True, exist_ok=True)
-                        dest = ws_files_dir / safe_fname
+                        dest = (ws_files_dir / safe_fname).resolve()
+                        if not dest.is_relative_to(ws_files_dir):
+                            self._send_json({"error": "Invalid filename"}, status=400)
+                            return
 
                         if body.get("content_base64"):
-                            dest.write_bytes(base64.b64decode(body["content_base64"]))
+                            try:
+                                raw_bytes = base64.b64decode(body["content_base64"], validate=True)
+                            except (binascii.Error, ValueError) as exc:
+                                self._send_json({"error": f"Invalid base64 payload: {exc}"}, status=400)
+                                return
+                            dest.write_bytes(raw_bytes)
                         else:
                             dest.write_text(str(body.get("content_text") or ""), encoding="utf-8")
 
@@ -727,7 +811,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                                     workspace_id=ws_id,
                                     env=env,
                                     snapshot=parsed_json,
-                                    max_tables=int(body.get("max_tables", 12)),
+                                    max_tables=self._parse_int(body.get("max_tables", 12), 12, 1, 50),
                                     auto_run=bool(body.get("auto_run", True)),
                                     actor=auth[1],
                                     role=auth[0],
@@ -753,7 +837,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                             subtype = "sqlite" if is_sqlite else "file"
                             if is_sqlite:
                                 node_cfg["db_path"] = str(dest.resolve())
-                                conn = sqlite3.connect(f"file:{dest}?mode=ro", uri=True)
+                                conn = sqlite3.connect(f"{dest.resolve().as_uri()}?mode=ro", uri=True)
                                 try:
                                     trow = conn.execute(
                                         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
@@ -803,14 +887,14 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         return
 
                     if sub == "connectors" and len(parts) == 5 and parts[4] == "sqlite-tables":
-                        auth = self._require("read")
+                        auth = self._require("edit")
                         if not auth:
                             return
                         db_path = Path((body.get("db_path") or "").strip())
                         if not db_path.exists() or not db_path.is_file():
                             self._send_json({"error": f"SQLite file not found: {db_path}"}, status=404)
                             return
-                        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
                         try:
                             rows = conn.execute(
                                 "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -848,7 +932,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                             workspace_id=target_ws_id,
                             env=env,
                             snapshot=snap,
-                            max_tables=int(body.get("max_tables", 12)),
+                            max_tables=self._parse_int(body.get("max_tables", 12), 12, 1, 50),
                             auto_run=bool(body.get("auto_run", True)),
                             actor=auth[1],
                             role=auth[0],
@@ -867,9 +951,14 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         if cyc:
                             self._send_json({"error": f"Imported blueprint contains cycle: {' -> '.join(cyc)}"}, status=400)
                             return
-                        app.store.replace_env_graph(ws_id, env, nodes, edges)
+                        cloned_nodes, cloned_edges, cloned_gov = _clone_snapshot_for_env(
+                            {"nodes": nodes, "edges": edges, "governance_columns": body.get("governance_columns") or []},
+                            env,
+                        )
+                        app.store.replace_env_graph(ws_id, env, cloned_nodes, cloned_edges)
+                        _restore_governance(app.store, ws_id, env, cloned_gov)
                         app.bus.publish("graph_updated", {"workspace_id": ws_id, "env": env})
-                        self._send_json({"imported_nodes": len(nodes), "imported_edges": len(edges)})
+                        self._send_json({"imported_nodes": len(cloned_nodes), "imported_edges": len(cloned_edges)})
                         return
 
                     if sub == "deployments":
@@ -877,19 +966,25 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                             auth = self._require("promote")
                             if not auth:
                                 return
+                            src_env = body.get("source_env", "dev")
+                            tgt_env = body.get("target_env", "staging")
+                            if src_env not in ENVIRONMENTS or tgt_env not in ENVIRONMENTS:
+                                self._send_json({"error": "Invalid source_env or target_env."}, status=400)
+                                return
                             res = promote_environment(
                                 app.store,
                                 app.engine,
                                 ws_id,
-                                source_env=body.get("source_env", "dev"),
-                                target_env=body.get("target_env", "staging"),
+                                source_env=src_env,
+                                target_env=tgt_env,
                                 commit_message=body.get("commit_message", ""),
                                 author=auth[1],
                                 role=auth[0],
                                 run_after_deploy=bool(body.get("run_after_deploy", True)),
                                 version=body.get("version"),
                             )
-                            app.bus.publish("graph_updated", {"workspace_id": ws_id, "env": body.get("target_env", "staging")})
+                            if res.get("ok"):
+                                app.bus.publish("graph_updated", {"workspace_id": ws_id, "env": tgt_env})
                             self._send_json(res, status=200 if res.get("ok") else 400)
                             return
                         if len(parts) == 6 and parts[5] == "rollback":
@@ -901,7 +996,8 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                                 author=auth[1], role=auth[0],
                                 run_after_rollback=bool(body.get("run_after_rollback", True)),
                             )
-                            app.bus.publish("graph_updated", {"workspace_id": ws_id, "env": env})
+                            if res.get("ok") and res.get("release"):
+                                app.bus.publish("graph_updated", {"workspace_id": ws_id, "env": res["release"]["target_env"]})
                             self._send_json(res, status=200 if res.get("ok") else 400)
                             return
 
@@ -943,6 +1039,9 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
 
                 # /api/runs/<id>/cancel
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" and parts[3] == "cancel":
+                    auth = self._require("run")
+                    if not auth:
+                        return
                     self._send_json({"cancelled": app.engine.cancel_run(parts[2])})
                     return
 
@@ -953,7 +1052,7 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         return
                     if parts[3] == "apply":
                         res = app.swarm.apply_action(parts[2], actor=auth[1], role=auth[0])
-                        self._send_json(res, status=200 if res.get("ok") else 404)
+                        self._send_json(res, status=200 if res.get("ok") else 400)
                         return
                     if parts[3] == "reject":
                         res = app.swarm.reject_action(parts[2], actor=auth[1], role=auth[0])
@@ -963,16 +1062,21 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"error": f"Unknown POST endpoint: {path}"}, status=404)
             except PermissionError as exc:
                 self._send_json({"error": str(exc)}, status=403)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
 
         def do_PATCH(self) -> None:
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
-            body = self._read_json()
             parts = [p for p in path.strip("/").split("/") if p]
 
             try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    self._send_json({"error": "Request body must be a JSON object."}, status=400)
+                    return
                 if len(parts) == 3 and parts[0] == "api" and parts[1] == "nodes":
                     auth = self._require("edit")
                     if not auth:
@@ -1017,9 +1121,17 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                     auth = self._require("edit")
                     if not auth:
                         return
+                    for req_k in ("workspace_id", "node_id", "table_name", "column_name"):
+                        if not body.get(req_k):
+                            self._send_json({"error": f"Missing required field '{req_k}'."}, status=400)
+                            return
+                    gov_env = body.get("env", "dev")
+                    if gov_env not in ENVIRONMENTS:
+                        self._send_json({"error": f"Invalid environment '{gov_env}'."}, status=400)
+                        return
                     rec = app.store.upsert_governance_column(
                         workspace_id=body["workspace_id"],
-                        env=body.get("env", "dev"),
+                        env=gov_env,
                         node_id=body["node_id"],
                         table_name=body["table_name"],
                         column_name=body["column_name"],
@@ -1028,9 +1140,10 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         pii_type=body.get("pii_type", ""),
                         mask_strategy=body.get("mask_strategy", "none"),
                         description=body.get("description", ""),
+                        manual_override=True,
                     )
                     app.store.add_audit(
-                        body["workspace_id"], body.get("env", "dev"), auth[1], auth[0],
+                        body["workspace_id"], gov_env, auth[1], auth[0],
                         "governance.policy", "column", f"{body['table_name']}.{body['column_name']}",
                         f"Set classification={rec['classification']} mask={rec['mask_strategy']} on {body['table_name']}.{body['column_name']}",
                     )
@@ -1038,6 +1151,8 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                     return
 
                 self._send_json({"error": f"Unknown PATCH endpoint: {path}"}, status=404)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
 

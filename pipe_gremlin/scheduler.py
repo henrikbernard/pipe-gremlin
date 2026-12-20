@@ -10,7 +10,7 @@ from .db import MetaStore
 from .engine import ExecutionEngine
 
 
-def _cron_field_matches(field: str, value: int) -> bool:
+def _cron_field_matches(field: str, value: int, is_dow: bool = False) -> bool:
     field = field.strip()
     if field == "*":
         return True
@@ -23,14 +23,25 @@ def _cron_field_matches(field: str, value: int) -> bool:
                     return True
             elif "-" in base:
                 lo, hi = [int(x) for x in base.split("-", 1)]
+                if is_dow and hi == 7 and value == 0:
+                    return True
                 if lo <= value <= hi and (value - lo) % step == 0:
+                    return True
+            else:
+                lo = int(base)
+                if value >= lo and (value - lo) % step == 0:
                     return True
         elif "-" in part:
             lo, hi = [int(x) for x in part.split("-", 1)]
+            if is_dow and hi == 7 and value == 0:
+                return True
             if lo <= value <= hi:
                 return True
         else:
-            if int(part) == value:
+            v = int(part)
+            if is_dow and v == 7:
+                v = 0
+            if v == value:
                 return True
     return False
 
@@ -46,7 +57,7 @@ def cron_matches(expr: str, dt: datetime) -> bool:
             and _cron_field_matches(parts[1], dt.hour)
             and _cron_field_matches(parts[2], dt.day)
             and _cron_field_matches(parts[3], dt.month)
-            and _cron_field_matches(parts[4], (dt.weekday() + 1) % 7)
+            and _cron_field_matches(parts[4], (dt.weekday() + 1) % 7, is_dow=True)
         )
     except ValueError:
         return False
@@ -88,38 +99,41 @@ class FactoryScheduler:
         now = datetime.now(timezone.utc)
         triggered: list[str] = []
         for sch in self.store.list_all_enabled_schedules():
-            should_run = False
-            next_at: str | None = None
+            try:
+                should_run = False
+                next_at: str | None = None
 
-            if sch["cron_expr"]:
-                min_key = now.strftime("%Y-%m-%d %H:%M")
-                if cron_matches(sch["cron_expr"], now) and self._last_cron_minute.get(sch["id"]) != min_key:
-                    self._last_cron_minute[sch["id"]] = min_key
-                    should_run = True
-                    next_at = (now + timedelta(minutes=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
-            elif sch["interval_seconds"] and sch["interval_seconds"] >= 5:
-                last_s = sch.get("last_run_at")
-                if not last_s:
-                    should_run = True
-                else:
-                    last_dt = datetime.fromisoformat(last_s.replace("Z", "+00:00"))
-                    if (now - last_dt).total_seconds() >= sch["interval_seconds"]:
+                if sch["cron_expr"]:
+                    min_key = now.strftime("%Y-%m-%d %H:%M")
+                    if cron_matches(sch["cron_expr"], now) and self._last_cron_minute.get(sch["id"]) != min_key:
+                        self._last_cron_minute[sch["id"]] = min_key
                         should_run = True
-                next_at = (now + timedelta(seconds=sch["interval_seconds"])).isoformat(timespec="seconds").replace("+00:00", "Z")
+                        next_at = (now + timedelta(minutes=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
+                elif sch["interval_seconds"] and sch["interval_seconds"] >= 5:
+                    last_s = sch.get("last_run_at")
+                    if not last_s:
+                        should_run = True
+                    else:
+                        last_dt = datetime.fromisoformat(last_s.replace("Z", "+00:00"))
+                        if (now - last_dt).total_seconds() >= sch["interval_seconds"]:
+                            should_run = True
+                    next_at = (now + timedelta(seconds=sch["interval_seconds"])).isoformat(timespec="seconds").replace("+00:00", "Z")
 
-            if should_run:
-                triggered.append(sch["id"])
-                now_iso = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                self.store.update_schedule(sch["id"], {"last_run_at": now_iso, "next_run_at": next_at})
-                targets = sch.get("target_node_ids") or None
-                scope = "both" if targets else "all"
-                self.engine.execute_factory(
-                    workspace_id=sch["workspace_id"],
-                    env=sch["env"],
-                    trigger_type="schedule",
-                    triggered_by=f"schedule:{sch['name']}",
-                    target_node_ids=targets,
-                    scope=scope,
-                    async_run=True,
-                )
+                if should_run:
+                    triggered.append(sch["id"])
+                    now_iso = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    self.store.update_schedule(sch["id"], {"last_run_at": now_iso, "next_run_at": next_at})
+                    targets = sch.get("target_node_ids") or None
+                    scope = "both" if targets else "all"
+                    self.engine.execute_factory(
+                        workspace_id=sch["workspace_id"],
+                        env=sch["env"],
+                        trigger_type="schedule",
+                        triggered_by=f"schedule:{sch['name']}",
+                        target_node_ids=targets,
+                        scope=scope,
+                        async_run=True,
+                    )
+            except Exception:
+                continue
         return triggered

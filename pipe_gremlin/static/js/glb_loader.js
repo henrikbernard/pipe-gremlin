@@ -39,6 +39,9 @@ function readAccessor(gltf, binBuffer, accIdx) {
       for (let c = 0; c < numComps; c++) {
         const off = rowOff + c * elemSize;
         if (acc.componentType === 5126) out[i * numComps + c] = dv.getFloat32(off, true);
+        else if (acc.componentType === 5120) out[i * numComps + c] = dv.getInt8(off);
+        else if (acc.componentType === 5121) out[i * numComps + c] = dv.getUint8(off);
+        else if (acc.componentType === 5122) out[i * numComps + c] = dv.getInt16(off, true);
         else if (acc.componentType === 5123) out[i * numComps + c] = dv.getUint16(off, true);
         else if (acc.componentType === 5125) out[i * numComps + c] = dv.getUint32(off, true);
       }
@@ -75,9 +78,18 @@ function buildMaterial(THREE, matDef) {
 export async function loadGLBModel(url) {
   const THREE = window.THREE;
   if (!THREE) throw new Error("THREE global not loaded.");
-  if (modelCache.has(url)) {
-    return cloneWithUniqueMaterials(modelCache.get(url));
+  if (!modelCache.has(url)) {
+    const promise = _fetchAndParseGLB(THREE, url).catch((err) => {
+      modelCache.delete(url);
+      throw err;
+    });
+    modelCache.set(url, promise);
   }
+  const proto = await modelCache.get(url);
+  return cloneWithUniqueMaterials(proto);
+}
+
+async function _fetchAndParseGLB(THREE, url) {
 
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Failed to fetch GLB ${url}: HTTP ${res.status}`);
@@ -134,19 +146,19 @@ export async function loadGLBModel(url) {
           const pos = readAccessor(gltf, binBuffer, prim.attributes.POSITION);
           geom.setAttribute("position", new THREE.BufferAttribute(pos.array, pos.itemSize));
         }
+        if (prim.indices !== undefined) {
+          const idx = readAccessor(gltf, binBuffer, prim.indices);
+          geom.setIndex(new THREE.BufferAttribute(idx.array, 1));
+        }
         if (prim.attributes.NORMAL !== undefined) {
           const nrm = readAccessor(gltf, binBuffer, prim.attributes.NORMAL);
           geom.setAttribute("normal", new THREE.BufferAttribute(nrm.array, nrm.itemSize));
         } else {
           geom.computeVertexNormals();
         }
-        if (prim.indices !== undefined) {
-          const idx = readAccessor(gltf, binBuffer, prim.indices);
-          geom.setIndex(new THREE.BufferAttribute(idx.array, 1));
-        }
         const mat = prim.material !== undefined ? materials[prim.material] : buildMaterial(THREE, null);
         const mesh = new THREE.Mesh(geom, mat);
-        mesh.name = nd.name || meshDef.name || "";
+        mesh.name = meshDef.name || "";
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         group.add(mesh);
@@ -166,8 +178,7 @@ export async function loadGLBModel(url) {
     root.add(buildNode(rIdx));
   }
 
-  modelCache.set(url, root);
-  return cloneWithUniqueMaterials(root);
+  return root;
 }
 
 function cloneWithUniqueMaterials(proto) {

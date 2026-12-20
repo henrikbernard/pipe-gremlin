@@ -24,7 +24,7 @@ from typing import Any
 
 from .db import MetaStore
 from .engine import ExecutionEngine
-from .models import new_id, sanitize_table_name
+from .models import new_id, quote_ident, sanitize_table_name
 
 
 def is_tick_snapshot(payload: Any) -> bool:
@@ -171,59 +171,85 @@ def _safe_num(val: Any, default: float) -> float:
         return default
 
 
+def _col_alias_map(table: dict[str, Any]) -> dict[str, str]:
+    cols = table.get("columns") or []
+    raw_names = {c["name"] for c in cols}
+    mapping: dict[str, str] = {}
+    used: set[str] = set()
+    for c in cols:
+        cname = c["name"]
+        sem = c.get("semantic_name")
+        cand = sanitize_table_name(sem) if sem else ""
+        if cand and cand not in used and (cand == cname or cand not in raw_names):
+            al = cand
+        else:
+            al = cname
+        used.add(al)
+        mapping[cname] = al
+    return mapping
+
+
 def _build_silver_sql(table: dict[str, Any], bronze_name: str) -> str:
     """Generate an executable SQLite Silver SQL Smelter using tick's discovered intelligence."""
     cols = table.get("columns") or []
+    col_names = {c["name"] for c in cols}
     recs = table.get("recommendations") or {}
     pk_cols = table.get("primary_key") or recs.get("primary_key_candidates") or []
     watermarks = recs.get("watermark_candidates") or []
     telemetry = table.get("telemetry_profile")
+    alias_map = _col_alias_map(table)
 
     projections: list[str] = []
-    seen_aliases: set[str] = set()
+    ordered_aliases: list[str] = []
     for col in cols:
         cname = col["name"]
         prof = col.get("profile") or {}
         legacy = prof.get("legacy_date")
-        sem = col.get("semantic_name")
-        target_alias = sanitize_table_name(sem) if sem and sanitize_table_name(sem) not in seen_aliases else cname
-        seen_aliases.add(target_alias)
+        target_alias = alias_map.get(cname, cname)
+        ordered_aliases.append(target_alias)
 
+        qc = quote_ident(cname)
+        qa = quote_ident(target_alias)
         if legacy and legacy.get("encoding") in ("yyyymmdd_int", "yyyymmdd_str"):
             expr = (
-                f"CASE WHEN LENGTH(CAST(\"{cname}\" AS TEXT)) = 8 "
-                f"THEN SUBSTR(CAST(\"{cname}\" AS TEXT), 1, 4) || '-' || "
-                f"SUBSTR(CAST(\"{cname}\" AS TEXT), 5, 2) || '-' || "
-                f"SUBSTR(CAST(\"{cname}\" AS TEXT), 7, 2) "
-                f"ELSE CAST(\"{cname}\" AS TEXT) END AS \"{target_alias}\""
+                f"CASE WHEN LENGTH(CAST({qc} AS TEXT)) = 8 "
+                f"THEN SUBSTR(CAST({qc} AS TEXT), 1, 4) || '-' || "
+                f"SUBSTR(CAST({qc} AS TEXT), 5, 2) || '-' || "
+                f"SUBSTR(CAST({qc} AS TEXT), 7, 2) "
+                f"ELSE CAST({qc} AS TEXT) END AS {qa}"
             )
         elif target_alias != cname:
-            expr = f'"{cname}" AS "{target_alias}"'
+            expr = f"{qc} AS {qa}"
         else:
-            expr = f'"{cname}"'
+            expr = qc
         projections.append(expr)
 
     if not projections:
         projections = ["*"]
 
     where_clauses: list[str] = []
-    if telemetry and telemetry.get("quality_column"):
-        qcol = telemetry["quality_column"]
-        where_clauses.append(f'("{qcol}" IS NULL OR CAST("{qcol}" AS TEXT) NOT IN (\'BAD\', \'0\', \'64\'))')
+    if telemetry and telemetry.get("quality_column") and telemetry["quality_column"] in col_names:
+        qq = quote_ident(telemetry["quality_column"])
+        where_clauses.append(f"({qq} IS NULL OR CAST({qq} AS TEXT) NOT IN ('BAD', '0', '64'))")
 
     where_sql = f"\nWHERE {' AND '.join(where_clauses)}" if where_clauses else ""
     ref = "{{ ref('" + bronze_name + "') }}"
 
     # Deduplicate when PK exists
-    if pk_cols and all(any(c["name"] == pk for c in cols) for pk in pk_cols):
-        part_by = ", ".join(f'"{c}"' for c in pk_cols)
-        order_col = watermarks[0]["column"] if watermarks else pk_cols[0]
+    if pk_cols and all(pk in col_names for pk in pk_cols):
+        part_by = ", ".join(quote_ident(c) for c in pk_cols)
+        wm_col = None
+        if watermarks and isinstance(watermarks[0], dict):
+            cand = watermarks[0].get("column")
+            if cand in col_names:
+                wm_col = cand
+        order_col = wm_col or pk_cols[0]
         sel_list = ",\n    ".join(projections)
-        outer_cols = ",\n  ".join(f'"{a}"' for a in seen_aliases) if seen_aliases else "*"
+        outer_cols = ",\n  ".join(quote_ident(a) for a in ordered_aliases) if ordered_aliases else "*"
         return (
             f"WITH deduped AS (\n"
             f"  SELECT\n    {sel_list},\n"
-            f"    ROW_NUMBER() OVER (PARTITION BY {part_by} ORDER BY \"{order_col}\" DESC) AS __rn\n"
+            f"    ROW_NUMBER() OVER (PARTITION BY {part_by} ORDER BY {quote_ident(order_col)} DESC) AS __rn\n"
             f"  FROM {ref}{where_sql}\n"
             f")\n"
             f"SELECT\n  {outer_cols}\n"
@@ -240,13 +266,7 @@ def _build_quality_checks(table: dict[str, Any]) -> list[dict[str, Any]]:
         {"name": "non_empty_table", "type": "row_count", "min": 1, "severity": "block"}
     ]
     cols = table.get("columns") or []
-    col_alias = {}
-    seen: set[str] = set()
-    for c in cols:
-        sem = c.get("semantic_name")
-        al = sanitize_table_name(sem) if sem and sanitize_table_name(sem) not in seen else c["name"]
-        seen.add(al)
-        col_alias[c["name"]] = al
+    col_alias = _col_alias_map(table)
 
     recs = table.get("recommendations") or {}
     pks = table.get("primary_key") or recs.get("primary_key_candidates") or []
@@ -266,17 +286,6 @@ def _build_quality_checks(table: dict[str, Any]) -> list[dict[str, Any]]:
             al = col_alias.get(c["name"], c["name"])
             checks.append({"name": f"not_null_{al}", "type": "not_null", "column": al, "severity": "warn"})
     return checks
-
-
-def _col_alias_map(table: dict[str, Any]) -> dict[str, str]:
-    mapping: dict[str, str] = {}
-    seen: set[str] = set()
-    for c in table.get("columns") or []:
-        sem = c.get("semantic_name")
-        al = sanitize_table_name(sem) if sem and sanitize_table_name(sem) not in seen else c["name"]
-        seen.add(al)
-        mapping[c["name"]] = al
-    return mapping
 
 
 def import_tick_snapshot(
@@ -323,7 +332,15 @@ def import_tick_snapshot(
                 prof = c.get("profile") or {}
                 top_v = [tv["value"] for tv in (prof.get("top_values") or []) if tv.get("value") is not None]
                 if top_v:
-                    vals = [int(float(v)) if ctype == "integer" else v for v in top_v]
+                    vals = []
+                    for idx_v, v in enumerate(top_v):
+                        if ctype == "integer":
+                            try:
+                                vals.append(int(float(v)))
+                            except (TypeError, ValueError):
+                                vals.append(1000 + idx_v + 1)
+                        else:
+                            vals.append(v)
                 elif ctype in ("integer", "decimal", "float"):
                     vals = [1000 + i + 1 for i in range(24)]
                 else:
@@ -349,19 +366,35 @@ def import_tick_snapshot(
 
     y_step = 165
     y_start = 110
+    used_slugs: set[str] = set()
 
     # ---- STAGE 1 & 2: Bronze Extractor Drills + Silver SQL Smelters ----
     for idx, t in enumerate(base_tables):
-        t_name = sanitize_table_name(t["name"])
+        base_slug = sanitize_table_name(t["name"])
+        if base_slug in used_slugs:
+            schema_pfx = sanitize_table_name(t.get("schema_name") or f"s{idx}")
+            base_slug = sanitize_table_name(f"{schema_pfx}_{base_slug}")
+        t_name = base_slug
+        dup_i = 2
+        while t_name in used_slugs:
+            t_name = f"{base_slug}_{dup_i}"
+            dup_i += 1
+        used_slugs.add(t_name)
         t_full = t.get("full_name", t["name"])
         recs = t.get("recommendations") or {}
         entity_role = recs.get("entity_role", "unknown")
         y_pos = y_start + idx * y_step
 
-        # Determine real source connector vs profile-seeded local preview
+        # Determine real source connector vs profile-seeded local preview (never bind internal meta DB)
         fsrc = t.get("file_source")
         fsrc_path = Path(fsrc["path"]) if fsrc and fsrc.get("path") else None
-        supported_file = fsrc_path and fsrc_path.exists() and fsrc.get("file_format") in ("csv", "tsv", "json", "jsonl")
+        supported_file = (
+            fsrc_path
+            and fsrc_path.exists()
+            and fsrc_path.is_file()
+            and fsrc.get("file_format") in ("csv", "tsv", "json", "jsonl")
+        )
+        safe_local_sqlite = local_sqlite if (local_sqlite and local_sqlite.resolve() != store.db_path.resolve()) else None
 
         bronze_id = new_id(f"nd_{env[:1]}")
         bronze_name = f"raw_{t_name}"
@@ -383,11 +416,11 @@ def import_tick_snapshot(
             cfg = {**common_cfg, "file_path": str(fsrc_path.resolve()), "delimiter": fsrc.get("delimiter") or ""}
             code = ""
             src_desc = f"[tick:{fsrc['file_format']}] Live local file source: {fsrc_path.name}"
-        elif local_sqlite:
+        elif safe_local_sqlite:
             subtype = "sqlite"
-            cfg = {**common_cfg, "db_path": str(local_sqlite.resolve()), "source_table": t["name"]}
+            cfg = {**common_cfg, "db_path": str(safe_local_sqlite.resolve()), "source_table": t["name"]}
             code = ""
-            src_desc = f"[tick:sqlite] Live SQLite table '{t['name']}' from {local_sqlite.name}"
+            src_desc = f"[tick:sqlite] Live SQLite table '{t['name']}' from {safe_local_sqlite.name}"
         else:
             subtype = "json"
             cfg = {**common_cfg, "tick_profile_seeded": True}
@@ -537,11 +570,16 @@ def import_tick_snapshot(
             al = f"d{j_idx}"
             joins.append(f'LEFT JOIN {{{{ ref(\'{dim_ref_name}\') }}}} {al} ON f."{fcol}" = {al}."{dcol}"')
 
-            # Pull 2 descriptive columns from dimension
+            # Pull up to 2 descriptive columns from dimension without colliding with fact columns
+            fact_out_cols = set(src_aliases.values())
             dim_cols = [c for c in (dim_tbl.get("columns") or []) if not c.get("is_primary_key")][:2]
             for dc in dim_cols:
                 dal = dim_aliases.get(dc["name"], dc["name"])
-                extra_cols.append(f'{al}."{dal}" AS "{sanitize_table_name(dim_tbl["name"])}_{dal}"')
+                out_alias = f"{sanitize_table_name(dim_tbl['name'])}_{dal}"
+                if out_alias in fact_out_cols:
+                    out_alias = f"dim{j_idx}_{out_alias}"
+                fact_out_cols.add(out_alias)
+                extra_cols.append(f"{al}.{quote_ident(dal)} AS {quote_ident(out_alias)}")
 
         select_parts = ["f.*"] + extra_cols
         mart_sql = (
@@ -575,12 +613,14 @@ def import_tick_snapshot(
     # Recursive BOM / Hierarchy Gold Marts
     for t in base_tables:
         hier = t.get("hierarchy")
-        if not hier:
+        if not isinstance(hier, dict) or not hier.get("parent_column") or not hier.get("child_column"):
             continue
         t_key = t.get("full_name", t["name"])
         amap = _col_alias_map(t)
-        pcol = amap.get(hier["parent_column"], hier["parent_column"])
-        ccol = amap.get(hier["child_column"], hier["child_column"])
+        if hier["parent_column"] not in amap or hier["child_column"] not in amap:
+            continue
+        pcol = amap[hier["parent_column"]]
+        ccol = amap[hier["child_column"]]
         src_id = qg_ids.get(t_key) or silver_ids[t_key]
         src_name = qg_names.get(t_key) or silver_names[t_key]
         bom_id = new_id(f"nd_{env[:1]}")

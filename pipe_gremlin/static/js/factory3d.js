@@ -87,9 +87,24 @@ export class Factory3D {
     this.dragState = null;          // { kind: 'pan'|'orbit'|'node', ... }
     this.keysDown = new Set();
     this.modelsReady = false;
+    this._syncing = false;
+    this._syncQueued = false;
+    this._buildModeSeq = 0;
     this._t = 0;
     this._lastFrame = performance.now();
     this._raf = null;
+
+    // Shared immutable geometries/materials reused across conveyor belts & sockets to prevent GPU leaks
+    this._sharedPylonGeo = new this.THREE.BoxGeometry(0.18, 0.54, 0.44);
+    this._sharedPylonMat = new this.THREE.MeshStandardMaterial({ color: 0x161f2d, metalness: 0.8, roughness: 0.5 });
+    this._sharedCrateGeo = new this.THREE.BoxGeometry(0.28, 0.18, 0.28);
+    this._sharedRingGeo = new this.THREE.RingGeometry(1.36, 1.54, 32);
+    this._sharedSockGeo = new this.THREE.SphereGeometry(0.18, 12, 12);
+    this._sharedBeamGeo = new this.THREE.ConeGeometry(0.95, 2.8, 16, 1, true);
+    this._sharedGeoSet = new Set([
+      this._sharedPylonGeo, this._sharedCrateGeo, this._sharedRingGeo, this._sharedSockGeo, this._sharedBeamGeo,
+    ]);
+    this._sharedMatSet = new Set([this._sharedPylonMat]);
 
     this._initScene();
     this._bindEvents();
@@ -234,25 +249,48 @@ export class Factory3D {
     );
   }
 
+  _disposeGroup(group, { disposeGeometries = false } = {}) {
+    if (!group) return;
+    group.traverse((obj) => {
+      if (!obj.isMesh) return;
+      if (disposeGeometries && obj.geometry && !this._sharedGeoSet.has(obj.geometry)) {
+        obj.geometry.dispose();
+      }
+      if (obj.material) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (m && !this._sharedMatSet.has(m)) m.dispose();
+        }
+      }
+    });
+  }
+
   // ---- BUILD / WIRE / CAMERA PUBLIC API ----
 
   async setBuildMode(nodeType) {
+    const seq = ++this._buildModeSeq;
     this.buildMode = nodeType || null;
     if (this.buildMode) {
       this.setWireMode(false);
     }
     if (this.ghostGroup) {
       this.fxGroup.remove(this.ghostGroup);
+      this._disposeGroup(this.ghostGroup, { disposeGeometries: false });
       this.ghostGroup = null;
     }
     if (this.buildMode) {
       const url = MODEL_URLS[this.buildMode] || MODEL_URLS.sql;
       try {
         const g = await loadGLBModel(url);
+        if (seq !== this._buildModeSeq || !this.buildMode) {
+          this._disposeGroup(g, { disposeGeometries: false });
+          return;
+        }
         const col = TYPE_COLOR[this.buildMode] || 0x22d3ee;
         g.traverse((o) => {
           if (o.isMesh) {
             o.castShadow = false;
+            if (o.material) o.material.dispose();
             o.material = new this.THREE.MeshStandardMaterial({
               color: col,
               emissive: col,
@@ -263,10 +301,8 @@ export class Factory3D {
             });
           }
         });
-        // Add ground placement reticle ring under ghost
-        const ringGeo = new this.THREE.RingGeometry(1.35, 1.52, 32);
         const ringMat = new this.THREE.MeshBasicMaterial({ color: col, side: this.THREE.DoubleSide, transparent: true, opacity: 0.8 });
-        const ring = new this.THREE.Mesh(ringGeo, ringMat);
+        const ring = new this.THREE.Mesh(this._sharedRingGeo, ringMat);
         ring.rotation.x = -Math.PI / 2;
         ring.position.y = 0.04;
         g.add(ring);
@@ -364,23 +400,36 @@ export class Factory3D {
     if (el) el.textContent = `${Math.round((26 / this.distance) * 100)}%`;
   }
 
-  // ---- SYNC LIVE GRAPH STATE TO 3D SCENE ----
+  // ---- SYNC LIVE GRAPH STATE TO 3D SCENE (SERIALIZED TO PREVENT DUPLICATES) ----
 
   async syncGraph() {
     if (!this.modelsReady) return;
-    await this._syncNodes();
-    this._syncEdges();
-    await this._syncDrones();
+    if (this._syncing) {
+      this._syncQueued = true;
+      return;
+    }
+    this._syncing = true;
+    try {
+      do {
+        this._syncQueued = false;
+        await this._syncNodes();
+        this._syncEdges();
+        await this._syncDrones();
+      } while (this._syncQueued);
+    } finally {
+      this._syncing = false;
+    }
   }
 
   async _syncNodes() {
     const THREE = this.THREE;
     const activeIds = new Set(state.nodes.map((n) => n.id));
 
-    // Remove deleted nodes
+    // Remove deleted nodes & dispose cloned materials
     for (const [nid, entry] of this.nodeEntries.entries()) {
       if (!activeIds.has(nid)) {
         this.machinesGroup.remove(entry.group);
+        this._disposeGroup(entry.group, { disposeGeometries: false });
         entry.labelEl?.remove();
         this.nodeEntries.delete(nid);
       }
@@ -393,48 +442,56 @@ export class Factory3D {
       if (!entry || entry.nodeType !== n.node_type) {
         if (entry) {
           this.machinesGroup.remove(entry.group);
+          this._disposeGroup(entry.group, { disposeGeometries: false });
           entry.labelEl?.remove();
+          this.nodeEntries.delete(n.id);
         }
+        const url = MODEL_URLS[n.node_type] || MODEL_URLS.sql;
+        const model = await loadGLBModel(url);
+        // Re-check node still exists after async await
+        if (!state.nodes.some((x) => x.id === n.id)) {
+          this._disposeGroup(model, { disposeGeometries: false });
+          continue;
+        }
+
         const group = new THREE.Group();
         group.userData = { kind: "node", nodeId: n.id };
 
-        const url = MODEL_URLS[n.node_type] || MODEL_URLS.sql;
-        const model = await loadGLBModel(url);
         let rotor = null;
         const cores = [];
         model.traverse((obj) => {
           obj.userData = { kind: "node", nodeId: n.id };
-          if (obj.name === "part_rotor") rotor = obj;
-          if (obj.name === "part_core" && obj.isMesh) cores.push(obj);
-          if (obj.parent?.name === "part_core" && obj.isMesh) cores.push(obj);
+          if (obj.name === "part_rotor" && !rotor) rotor = obj;
+          if (obj.isMesh && (obj.name === "part_core" || obj.parent?.name === "part_core")) {
+            obj.userData.baseEmissive = obj.material?.emissive ? obj.material.emissive.getHex() : 0x22d3ee;
+            cores.push(obj);
+          }
         });
         group.add(model);
 
         // Status beacon ring on factory floor under machine
-        const ringGeo = new THREE.RingGeometry(1.36, 1.54, 32);
         const ringMat = new THREE.MeshBasicMaterial({
           color: STATUS_HEX[n.status] || 0x22d3ee,
           side: THREE.DoubleSide,
           transparent: true,
           opacity: 0.55,
         });
-        const ring = new THREE.Mesh(ringGeo, ringMat);
+        const ring = new THREE.Mesh(this._sharedRingGeo, ringMat);
         ring.rotation.x = -Math.PI / 2;
         ring.position.y = 0.03;
         ring.userData = { kind: "node", nodeId: n.id };
         group.add(ring);
 
         // 3D Input (-X) & Output (+X) Conveyor Manifold Sockets
-        const sockGeo = new THREE.SphereGeometry(0.18, 12, 12);
         const inSock = new THREE.Mesh(
-          sockGeo,
+          this._sharedSockGeo,
           new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x22d3ee, emissiveIntensity: 0.7 })
         );
         inSock.position.set(-1.32, 0.56, 0);
         inSock.userData = { kind: "port", side: "in", nodeId: n.id };
 
         const outSock = new THREE.Mesh(
-          sockGeo,
+          this._sharedSockGeo,
           new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xf59e0b, emissiveIntensity: 1.2 })
         );
         outSock.position.set(1.32, 0.56, 0);
@@ -462,7 +519,6 @@ export class Factory3D {
         };
         this.nodeEntries.set(n.id, entry);
       } else {
-        // Update position unless currently dragging this node
         if (!(this.dragState?.kind === "node" && this.dragState.nodeId === n.id)) {
           entry.group.position.set(pos3.x, 0, pos3.z);
         }
@@ -488,9 +544,10 @@ export class Factory3D {
 
   _syncEdges() {
     const THREE = this.THREE;
-    // Rebuild 3D conveyor belts cleanly
+    // Properly dispose old conveyor geometries & materials to prevent GPU leaks
     for (const [, entry] of this.edgeEntries.entries()) {
       this.conveyorsGroup.remove(entry.group);
+      this._disposeGroup(entry.group, { disposeGeometries: true });
     }
     this.edgeEntries.clear();
 
@@ -513,7 +570,6 @@ export class Factory3D {
       const isSelected = state.selectedEdgeId === e.id;
       const isErr = e.status === "error" || src.status === "failed" || tgt.status === "blocked";
 
-      // Heavy industrial dark steel conveyor track bed
       const bedGeo = new THREE.TubeGeometry(curve, 32, 0.22, 6, false);
       const bedMat = new THREE.MeshStandardMaterial({
         color: isSelected ? 0x164e63 : 0x1b2433,
@@ -528,34 +584,29 @@ export class Factory3D {
       bedMesh.userData = { kind: "edge", edgeId: e.id };
       group.add(bedMesh);
 
-      // Luminous center telemetry guide rail
       const railGeo = new THREE.TubeGeometry(curve, 32, 0.055, 6, false);
-      const railCol = isErr ? 0xef4444 : isSelected ? 0x67e8f9 : e.last_rows > 0 ? 0x22d3ee : 0x3b4d68;
+      const baseRailCol = isErr ? 0xef4444 : isSelected ? 0x67e8f9 : e.last_rows > 0 ? 0x22d3ee : 0x3b4d68;
+      const baseRailIntensity = isSelected ? 2.2 : e.last_rows > 0 ? 1.2 : 0.25;
       const railMat = new THREE.MeshStandardMaterial({
-        color: railCol,
-        emissive: railCol,
-        emissiveIntensity: isSelected ? 2.2 : e.last_rows > 0 ? 1.2 : 0.2,
+        color: baseRailCol,
+        emissive: baseRailCol,
+        emissiveIntensity: baseRailIntensity,
       });
       const railMesh = new THREE.Mesh(railGeo, railMat);
       railMesh.userData = { kind: "edge", edgeId: e.id };
       group.add(railMesh);
 
-      // Conveyor support stanchions along the belt
-      const pylonMat = new THREE.MeshStandardMaterial({ color: 0x161f2d, metalness: 0.8, roughness: 0.5 });
-      const pylonGeo = new THREE.BoxGeometry(0.18, 0.54, 0.44);
       for (const frac of [0.25, 0.5, 0.75]) {
         const pt = curve.getPoint(frac);
         const tan = curve.getTangent(frac);
-        const pylon = new THREE.Mesh(pylonGeo, pylonMat);
+        const pylon = new THREE.Mesh(this._sharedPylonGeo, this._sharedPylonMat);
         pylon.position.set(pt.x, 0.27, pt.z);
         pylon.rotation.y = Math.atan2(tan.x, tan.z);
         pylon.castShadow = true;
         group.add(pylon);
       }
 
-      // 3D Glowing Data Cargo Crates riding along the conveyor belt!
       const pktCount = isErr ? 0 : Math.max(2, Math.min(8, Math.ceil(Math.log10((e.last_rows || 10) + 10) * 2.0)));
-      const crateGeo = new THREE.BoxGeometry(0.28, 0.18, 0.28);
       const packets = [];
       for (let i = 0; i < pktCount; i++) {
         const crateMat = new THREE.MeshStandardMaterial({
@@ -565,7 +616,7 @@ export class Factory3D {
           metalness: 0.3,
           roughness: 0.25,
         });
-        const crate = new THREE.Mesh(crateGeo, crateMat);
+        const crate = new THREE.Mesh(this._sharedCrateGeo, crateMat);
         crate.castShadow = true;
         crate.userData = { kind: "edge", edgeId: e.id };
         group.add(crate);
@@ -573,7 +624,9 @@ export class Factory3D {
       }
 
       this.conveyorsGroup.add(group);
-      this.edgeEntries.set(e.id, { group, curve, railMat, packets, rows: e.last_rows || 0, isErr });
+      this.edgeEntries.set(e.id, {
+        group, curve, railMat, packets, rows: e.last_rows || 0, isErr, isSelected, baseRailCol, baseRailIntensity,
+      });
     }
   }
 
@@ -583,6 +636,7 @@ export class Factory3D {
     for (const [aid, entry] of this.droneEntries.entries()) {
       if (!active.has(aid)) {
         this.dronesGroup.remove(entry.group);
+        this._disposeGroup(entry.group, { disposeGeometries: false });
         entry.labelEl?.remove();
         this.droneEntries.delete(aid);
       }
@@ -592,21 +646,22 @@ export class Factory3D {
       const ag = state.agents[idx];
       let entry = this.droneEntries.get(ag.agent_id);
       if (!entry) {
+        const model = await loadGLBModel(MODEL_URLS.agent);
+        if (!state.agents.some((a) => a.agent_id === ag.agent_id)) {
+          this._disposeGroup(model, { disposeGeometries: false });
+          continue;
+        }
         const group = new THREE.Group();
         group.userData = { kind: "agent", agentId: ag.agent_id };
-        const model = await loadGLBModel(MODEL_URLS.agent);
         let rotor = null;
         let core = null;
         model.traverse((obj) => {
           obj.userData = { kind: "agent", agentId: ag.agent_id };
-          if (obj.name === "part_rotor") rotor = obj;
-          if (obj.name === "part_core" && obj.isMesh) core = obj;
-          if (obj.parent?.name === "part_core" && obj.isMesh) core = obj;
+          if (obj.name === "part_rotor" && !rotor) rotor = obj;
+          if (obj.isMesh && (obj.name === "part_core" || obj.parent?.name === "part_core")) core = obj;
         });
         group.add(model);
 
-        // Translucent volumetric scan beam downward
-        const beamGeo = new THREE.ConeGeometry(0.95, 2.8, 16, 1, true);
         const col = ag.agent_id === "GREMLIN-05" ? 0xfb923c : 0xa78bfa;
         const beamMat = new THREE.MeshBasicMaterial({
           color: col,
@@ -615,7 +670,7 @@ export class Factory3D {
           side: THREE.DoubleSide,
           depthWrite: false,
         });
-        const beam = new THREE.Mesh(beamGeo, beamMat);
+        const beam = new THREE.Mesh(this._sharedBeamGeo, beamMat);
         beam.position.y = -1.5;
         group.add(beam);
 
@@ -640,19 +695,21 @@ export class Factory3D {
 
   _setMouseNDC(e) {
     const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return false;
     this.mouseNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.mouseNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    return true;
   }
 
   _floorPoint(e) {
-    this._setMouseNDC(e);
+    if (!this._setMouseNDC(e)) return null;
     this.raycaster.setFromCamera(this.mouseNDC, this.camera);
     const out = new this.THREE.Vector3();
     return this.raycaster.ray.intersectPlane(this.floorPlane, out) ? out : null;
   }
 
   _pickObject(e) {
-    this._setMouseNDC(e);
+    if (!this._setMouseNDC(e)) return null;
     this.raycaster.setFromCamera(this.mouseNDC, this.camera);
     const hits = this.raycaster.intersectObjects(
       [this.machinesGroup, this.dronesGroup, this.conveyorsGroup],
@@ -691,6 +748,7 @@ export class Factory3D {
     if (this.wirePreviewLine) {
       this.fxGroup.remove(this.wirePreviewLine);
       this.wirePreviewLine.geometry.dispose();
+      this.wirePreviewLine.material.dispose();
       this.wirePreviewLine = null;
     }
   }
@@ -724,8 +782,8 @@ export class Factory3D {
 
       const hit = this._pickObject(e);
 
-      // 2. Wire Mode or clicking Output Port socket
-      if (this.wireMode || (hit?.kind === "port" && hit.side === "out")) {
+      // 2. Wire Mode, active wireSourceId, or clicking Output Port socket
+      if (this.wireMode || this.wireSourceId || (hit?.kind === "port" && hit.side === "out")) {
         if (hit && (hit.kind === "node" || hit.kind === "port")) {
           if (!this.wireSourceId) {
             this.wireSourceId = hit.nodeId;
@@ -736,6 +794,7 @@ export class Factory3D {
             this.wireSourceId = null;
             this._clearWirePreview();
             if (!e.shiftKey) this.setWireMode(false);
+            else this.cb.onModeChanged?.({ buildMode: this.buildMode, wireMode: this.wireMode });
             this.cb.onConnectNodes?.(srcId, hit.nodeId);
           }
           return;
@@ -751,10 +810,13 @@ export class Factory3D {
       // 4. Node select & 3D floor drag
       if (hit && (hit.kind === "node" || hit.kind === "port")) {
         const entry = this.nodeEntries.get(hit.nodeId);
+        if (!entry) return;
         const fp = this._floorPoint(e);
         this.dragState = {
           kind: "node",
           nodeId: hit.nodeId,
+          sx: e.clientX,
+          sy: e.clientY,
           offsetX: fp ? entry.group.position.x - fp.x : 0,
           offsetZ: fp ? entry.group.position.z - fp.z : 0,
           moved: false,
@@ -775,6 +837,7 @@ export class Factory3D {
     });
 
     window.addEventListener("mousemove", (e) => {
+      if (state.activeView !== "factory" || !state.viewMode3D) return;
       if (this.buildMode && this.ghostGroup) {
         const fp = this._floorPoint(e);
         if (fp) {
@@ -850,25 +913,24 @@ export class Factory3D {
     }, { passive: false });
 
     // Drag & drop machine palette cards OR real CSV/JSON/SQLite files straight onto the 3D floor!
+    const dropHost = this.container.parentElement || this.container;
     dom.addEventListener("dragover", (e) => {
       e.preventDefault();
-      this.container.classList.add("file-drop-hot");
+      dropHost.classList.add("file-drop-hot");
     });
     dom.addEventListener("dragleave", () => {
-      this.container.classList.remove("file-drop-hot");
+      dropHost.classList.remove("file-drop-hot");
     });
     dom.addEventListener("drop", (e) => {
       e.preventDefault();
-      this.container.classList.remove("file-drop-hot");
+      dropHost.classList.remove("file-drop-hot");
       const fp = this._floorPoint(e) || new this.THREE.Vector3(0, 0, 0);
       const p2 = worldToNode2D(snapFloor(fp.x), snapFloor(fp.z));
 
-      // Real OS file drop (.csv, .tsv, .json, .ndjson, .db)
       if (e.dataTransfer?.files?.length) {
         this.cb.onDropRealFiles?.(Array.from(e.dataTransfer.files), p2.x, p2.y);
         return;
       }
-      // Palette machine drop
       const ntype = e.dataTransfer?.getData("text/pg-node-type");
       if (ntype) {
         this.cb.onDropNewNode?.(ntype, p2.x, p2.y);
@@ -878,6 +940,8 @@ export class Factory3D {
     // WASD / Q / E smooth camera navigation when not typing
     window.addEventListener("keydown", (e) => {
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (state.activeView !== "factory" || !state.viewMode3D) return;
       this.keysDown.add(e.key.toLowerCase());
       if (e.key === "Escape") {
         if (this.buildMode) this.setBuildMode(null);
@@ -885,6 +949,7 @@ export class Factory3D {
       }
     });
     window.addEventListener("keyup", (e) => this.keysDown.delete(e.key.toLowerCase()));
+    window.addEventListener("blur", () => this.keysDown.clear());
   }
 
   // ---- 60FPS ANIMATION LOOP ----
@@ -953,7 +1018,11 @@ export class Factory3D {
       for (const c of entry.cores) {
         if (c.material) {
           c.material.emissiveIntensity = pulse;
-          if (isFault) c.material.emissive.setHex(0xef4444);
+          if (isFault) {
+            c.material.emissive.setHex(0xef4444);
+          } else if (c.userData?.baseEmissive !== undefined) {
+            c.material.emissive.setHex(c.userData.baseEmissive);
+          }
         }
       }
     }
@@ -968,8 +1037,8 @@ export class Factory3D {
       const speed = pulsing ? 0.58 : 0.16 + Math.min(0.24, entry.rows / 1000);
 
       if (entry.railMat && !entry.isErr) {
-        entry.railMat.emissive.setHex(pulsing ? 0xf59e0b : 0x22d3ee);
-        entry.railMat.emissiveIntensity = pulsing ? 2.4 : 1.1;
+        entry.railMat.emissive.setHex(pulsing ? 0xf59e0b : entry.baseRailCol);
+        entry.railMat.emissiveIntensity = pulsing ? 2.4 : entry.baseRailIntensity;
       }
 
       for (const p of entry.packets) {

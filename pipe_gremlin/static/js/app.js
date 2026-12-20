@@ -3,7 +3,7 @@
 import { api, connectSSE, setAuthContext } from "./api.js";
 import { FactoryCanvas } from "./canvas.js";
 import { Factory3D } from "./factory3d.js";
-import { invalidateInspectorCaches, renderInspector } from "./inspector.js";
+import { invalidateInspectorCaches, isInspectorEditingCode, renderInspector } from "./inspector.js";
 import {
   renderAgentsView,
   renderDeploymentsView,
@@ -12,6 +12,7 @@ import {
   renderObservabilityView,
   renderOrchestratorView,
   renderSqlView,
+  resetPanelCaches,
 } from "./panels.js";
 import { esc, fmtAgo, fmtNum, state, toast } from "./state.js";
 
@@ -149,10 +150,12 @@ async function handleRealFileUploads(files, x = 220, y = 240, targetNodeId = nul
       if (targetNodeId) {
         const node = state.nodes.find((n) => n.id === targetNodeId);
         const nextCfg = { ...(node?.config || {}), file_path: res.file.path };
+        const patch = { config: nextCfg };
         if ([".db", ".sqlite", ".sqlite3"].includes(res.file.ext)) {
           nextCfg.db_path = res.file.path;
+          patch.subtype = "sqlite";
         }
-        await api(`/api/nodes/${targetNodeId}`, { method: "PATCH", body: { config: nextCfg } });
+        await api(`/api/nodes/${targetNodeId}`, { method: "PATCH", body: patch });
         toast(`Bound '${res.file.name}' to ${node?.name || "extractor"}`, "success");
         await loadGraph();
       } else if (res.node) {
@@ -280,8 +283,10 @@ const callbacks = {
     try {
       await api(`/api/nodes/${nodeId}`, { method: "PATCH", body: patch });
       await loadGraph();
+      return true;
     } catch (e) {
       toast(e.message, "error");
+      return false;
     }
   },
 
@@ -354,10 +359,13 @@ const callbacks = {
         method: "POST",
         body: { env: state.env, prompt, auto_execute: true },
       });
-      toast(`FORGE-04 built ${res.nodes.map((n) => n.name).join(" → ")}!`, "success");
+      const createdNodes = res.nodes || [];
+      toast(`FORGE-04 built ${createdNodes.map((n) => n.name).join(" → ")}!`, "success");
       await loadGraph();
-      if (res.nodes?.[0]) {
-        state.selectedNodeId = res.nodes[0].id;
+      if (createdNodes[0]) {
+        state.selectedNodeId = createdNodes[0].id;
+        state.selectedEdgeId = null;
+        await foundry3D?.syncGraph();
         await renderInspector(callbacks);
       }
       fitActiveView();
@@ -384,10 +392,12 @@ const callbacks = {
     try {
       const snap = await api(`/api/workspaces/${state.workspaceId}/export?env=${state.env}`);
       const blob = new Blob([JSON.stringify(snap, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = `pipe_gremlin_${state.workspaceId}_${state.env}.json`;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast("Exported blueprint JSON", "success");
     } catch (e) {
       toast(e.message, "error");
@@ -431,6 +441,10 @@ function fitActiveView() {
 
 function setRenderMode(is3D) {
   state.viewMode3D = !!is3D;
+  if (!state.viewMode3D && foundry3D) {
+    foundry3D.setBuildMode(null);
+    foundry3D.setWireMode(false);
+  }
   const wrap3d = document.getElementById("factory-3d-wrap");
   const c2d = document.getElementById("factory-canvas");
   wrap3d?.classList.toggle("hidden", !state.viewMode3D);
@@ -446,6 +460,19 @@ function setRenderMode(is3D) {
   }
 }
 
+function resetContextState({ keepSqlText = false } = {}) {
+  state.selectedNodeId = null;
+  state.selectedEdgeId = null;
+  state.runningNodes.clear();
+  state.activeEdgePulses.clear();
+  invalidateInspectorCaches(true);
+  resetPanelCaches({ keepSqlText });
+  if (foundry3D) {
+    foundry3D.setBuildMode(null);
+    foundry3D.setWireMode(false);
+  }
+}
+
 async function loadWorkspaceFiles() {
   if (!state.workspaceId) return;
   try {
@@ -456,7 +483,7 @@ async function loadWorkspaceFiles() {
   }
 }
 
-async function loadGraph() {
+async function loadGraph({ preserveEditor = false } = {}) {
   if (!state.workspaceId) return;
   const [data] = await Promise.all([
     api(`/api/workspaces/${state.workspaceId}/graph?env=${state.env}`),
@@ -471,7 +498,9 @@ async function loadGraph() {
 
   updateHud();
   await foundry3D?.syncGraph();
-  await renderInspector(callbacks);
+  if (!(preserveEditor && isInspectorEditingCode())) {
+    await renderInspector(callbacks);
+  }
 }
 
 function updateHud() {
@@ -526,18 +555,29 @@ async function autoLayoutNodes() {
     cols.get(d).push(n);
   }
   const updates = [];
+  const planned = [];
   for (const [d, list] of cols.entries()) {
     list.sort((a, b) => a.y - b.y);
     list.forEach((n, idx) => {
-      n.x = 120 + d * 280;
-      n.y = 140 + idx * 175;
-      updates.push(api(`/api/nodes/${n.id}`, { method: "PATCH", body: { x: n.x, y: n.y } }));
+      const nx = 120 + d * 280;
+      const ny = 140 + idx * 175;
+      planned.push([n, nx, ny]);
+      updates.push(api(`/api/nodes/${n.id}`, { method: "PATCH", body: { x: nx, y: ny } }));
     });
   }
-  await Promise.all(updates);
-  await foundry3D?.syncGraph();
-  fitActiveView();
-  toast("Factory floor auto-aligned", "success");
+  try {
+    await Promise.all(updates);
+    for (const [n, nx, ny] of planned) {
+      n.x = nx;
+      n.y = ny;
+    }
+    await foundry3D?.syncGraph();
+    fitActiveView();
+    toast("Factory floor auto-aligned", "success");
+  } catch (e) {
+    toast(e.message, "error");
+    await loadGraph();
+  }
 }
 
 // ---- VIEW NAVIGATION ----
@@ -553,24 +593,28 @@ async function switchView(viewName) {
 }
 
 async function refreshActiveModuleView() {
-  if (state.activeView === "factory") {
-    if (state.viewMode3D) foundry3D?.resize();
-    else canvas2D?._resize();
-    await renderInspector(callbacks);
-  } else if (state.activeView === "orchestrator") {
-    await renderOrchestratorView(callbacks);
-  } else if (state.activeView === "sql") {
-    await renderSqlView();
-  } else if (state.activeView === "lineage") {
-    await renderLineageView();
-  } else if (state.activeView === "observability") {
-    await renderObservabilityView(callbacks);
-  } else if (state.activeView === "governance") {
-    await renderGovernanceView(callbacks);
-  } else if (state.activeView === "deployments") {
-    await renderDeploymentsView(callbacks);
-  } else if (state.activeView === "agents") {
-    await renderAgentsView(callbacks);
+  try {
+    if (state.activeView === "factory") {
+      if (state.viewMode3D) foundry3D?.resize();
+      else canvas2D?._resize();
+      await renderInspector(callbacks);
+    } else if (state.activeView === "orchestrator") {
+      await renderOrchestratorView(callbacks);
+    } else if (state.activeView === "sql") {
+      await renderSqlView();
+    } else if (state.activeView === "lineage") {
+      await renderLineageView();
+    } else if (state.activeView === "observability") {
+      await renderObservabilityView(callbacks);
+    } else if (state.activeView === "governance") {
+      await renderGovernanceView(callbacks);
+    } else if (state.activeView === "deployments") {
+      await renderDeploymentsView(callbacks);
+    } else if (state.activeView === "agents") {
+      await renderAgentsView(callbacks);
+    }
+  } catch (e) {
+    toast(`Failed to load ${state.activeView} view: ${e.message}`, "error");
   }
 }
 
@@ -694,7 +738,13 @@ function openNewBlankFactoryModal() {
 }
 
 async function openBlueprintModal() {
-  const res = await api("/api/blueprints");
+  let res;
+  try {
+    res = await api("/api/blueprints");
+  } catch (e) {
+    toast(e.message, "error");
+    return;
+  }
   state.blueprints = res.blueprints || [];
   openModal(`
     <div style="display:flex;justify-content:space-between;align-items:center">
@@ -745,6 +795,8 @@ async function openBlueprintModal() {
           method: "POST",
           body: { name: b.dataset.name, blueprint_id: b.dataset.id, run: true },
         });
+        state.env = "dev";
+        document.querySelectorAll(".env-btn").forEach((x) => x.classList.toggle("active", x.dataset.env === "dev"));
         await loadWorkspaces(ws.id);
         toast(`Switched to "${ws.name}"`, "success");
       } catch (e) { toast(e.message, "error"); }
@@ -828,8 +880,10 @@ async function loadWorkspaces(selectId = null) {
   sel.innerHTML = state.workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("");
   state.workspaceId = selectId || state.workspaceId || state.workspaces[0]?.id;
   sel.value = state.workspaceId;
+  resetContextState();
   await loadGraph();
   fitActiveView();
+  if (state.activeView !== "factory") await refreshActiveModuleView();
 }
 
 function handleSSE(ev) {
@@ -866,7 +920,7 @@ function handleSSE(ev) {
     foundry3D?.syncGraph();
   } else if (ev.type === "run_completed" || ev.type === "graph_updated") {
     invalidateInspectorCaches();
-    loadGraph();
+    loadGraph({ preserveEditor: true });
   }
 }
 
@@ -894,8 +948,7 @@ async function boot() {
   // Topbar controls
   document.getElementById("workspace-select")?.addEventListener("change", async (e) => {
     state.workspaceId = e.target.value;
-    state.selectedNodeId = null;
-    state.selectedEdgeId = null;
+    resetContextState();
     await loadGraph();
     fitActiveView();
     if (state.activeView !== "factory") await refreshActiveModuleView();
@@ -905,9 +958,7 @@ async function boot() {
     b.addEventListener("click", async () => {
       state.env = b.dataset.env;
       document.querySelectorAll(".env-btn").forEach((x) => x.classList.toggle("active", x === b));
-      state.selectedNodeId = null;
-      state.selectedEdgeId = null;
-      invalidateInspectorCaches();
+      resetContextState();
       await loadGraph();
       fitActiveView();
       if (state.activeView !== "factory") await refreshActiveModuleView();
@@ -919,6 +970,7 @@ async function boot() {
     state.role = e.target.value;
     setAuthContext(state.role);
     invalidateInspectorCaches();
+    resetPanelCaches({ keepSqlText: true });
     toast(`Active RBAC role: ${state.role.toUpperCase()}`, "info");
     await refreshActiveModuleView();
   });
@@ -997,6 +1049,7 @@ async function boot() {
 
   // Construction & Floor controls
   document.getElementById("btn-wire-mode")?.addEventListener("click", () => {
+    if (!state.viewMode3D) return toast("In 2D Map mode, drag directly from output port ● to input port ○ to wire conduits.", "info");
     if (foundry3D) foundry3D.setWireMode(!foundry3D.wireMode);
   });
   document.getElementById("btn-mode-3d")?.addEventListener("click", () => setRenderMode(true));
@@ -1050,11 +1103,11 @@ async function boot() {
     } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !typing) {
       e.preventDefault();
       callbacks.onRunFactory("all");
-    } else if (!typing && state.activeView === "factory" && state.viewMode3D && foundry3D) {
+    } else if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && state.activeView === "factory" && state.viewMode3D && foundry3D) {
       if (STAMP_KEYS[e.key]) {
         const nt = STAMP_KEYS[e.key];
         foundry3D.setBuildMode(foundry3D.buildMode === nt ? null : nt);
-      } else if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === "c") {
         foundry3D.setWireMode(!foundry3D.wireMode);
       }
     }

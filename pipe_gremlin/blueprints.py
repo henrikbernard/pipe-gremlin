@@ -407,7 +407,7 @@ ORDER BY r.total_revenue_usd DESC""",
   vibration_mm_s,
   power_kw,
   rpm,
-  ROUND(power_kw / MAX(temperature_c, 1.0), 3) AS kw_per_deg_c,
+  ROUND(power_kw / MAX(COALESCE(temperature_c, 74.0), 1.0), 3) AS kw_per_deg_c,
   recorded_at
 FROM {{ ref('raw_turbine_sensors') }}""",
                 "x": 400,

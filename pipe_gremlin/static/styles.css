@@ -317,6 +317,13 @@ html, body {
   background: rgba(34, 211, 238, 0.25);
 }
 
+.btn-cyan.active {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: var(--amber);
+  color: #fde68a;
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.3);
+}
+
 .btn-emerald {
   background: rgba(16, 185, 129, 0.16);
   border-color: rgba(16, 185, 129, 0.45);
@@ -625,6 +632,7 @@ html, body {
   display: flex;
   gap: 8px;
   pointer-events: none;
+  z-index: 12;
 }
 
 .hud-chip {
@@ -663,6 +671,7 @@ html, body {
   border-radius: var(--radius-sm);
   padding: 3px 6px;
   font-size: 11px;
+  z-index: 12;
 }
 
 /* ---- RIGHT INSPECTOR ---- */

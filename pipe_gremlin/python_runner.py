@@ -81,9 +81,15 @@ class ExecutionContext:
         self._metrics = {}
         self._emitted = None
 
-    def input(self, name=None):
-        conn = sqlite3.connect(self.warehouse_path)
+    def _ro_connect(self):
+        conn = sqlite3.connect(self.warehouse_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+
+    def input(self, name=None):
+        conn = self._ro_connect()
         try:
             if name is None:
                 if not self.upstream_map:
@@ -91,14 +97,14 @@ class ExecutionContext:
                 table_name = next(iter(self.upstream_map.values()))
             else:
                 table_name = self.upstream_map.get(name, name)
-            rows = conn.execute(f'SELECT * FROM "{table_name}"').fetchall()
+            qname = '"' + str(table_name).replace('"', '""') + '"'
+            rows = conn.execute(f"SELECT * FROM {qname}").fetchall()
             return Table([dict(r) for r in rows])
         finally:
             conn.close()
 
     def sql(self, query):
-        conn = sqlite3.connect(self.warehouse_path)
-        conn.row_factory = sqlite3.Row
+        conn = self._ro_connect()
         try:
             rows = conn.execute(query).fetchall()
             return Table([dict(r) for r in rows])

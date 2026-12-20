@@ -121,6 +121,7 @@ export class FactoryCanvas {
     window.addEventListener("resize", () => this._resize());
 
     this.canvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
       const rect = this.canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -167,6 +168,7 @@ export class FactoryCanvas {
     });
 
     window.addEventListener("mousemove", (e) => {
+      if (state.activeView !== "factory" || state.viewMode3D) return;
       const rect = this.canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -217,6 +219,7 @@ export class FactoryCanvas {
     });
 
     window.addEventListener("mouseup", () => {
+      if (state.activeView !== "factory" || state.viewMode3D) return;
       if (this.wiring) {
         const targetPort = this._hitPort(this.wiring.x, this.wiring.y);
         const targetNode = targetPort ? { id: targetPort.nodeId } : this._hitNode(this.wiring.x, this.wiring.y);
@@ -250,14 +253,27 @@ export class FactoryCanvas {
     }, { passive: false });
 
     // Support drag-and-drop from Machine Foundry Palette
-    this.canvas.addEventListener("dragover", (e) => e.preventDefault());
+    this.canvas.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      this.canvas.parentElement?.classList.add("file-drop-hot");
+    });
+    this.canvas.addEventListener("dragleave", () => {
+      this.canvas.parentElement?.classList.remove("file-drop-hot");
+    });
     this.canvas.addEventListener("drop", (e) => {
       e.preventDefault();
-      const ntype = e.dataTransfer?.getData("text/pg-node-type");
-      if (!ntype) return;
+      this.canvas.parentElement?.classList.remove("file-drop-hot");
       const rect = this.canvas.getBoundingClientRect();
       const w = this.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-      this.cb.onDropNewNode?.(ntype, Math.round((w.x - NODE_W / 2) / 14) * 14, Math.round((w.y - NODE_H / 2) / 14) * 14);
+      const gx = Math.round((w.x - NODE_W / 2) / 14) * 14;
+      const gy = Math.round((w.y - NODE_H / 2) / 14) * 14;
+      if (e.dataTransfer?.files?.length) {
+        this.cb.onDropRealFiles?.(Array.from(e.dataTransfer.files), gx, gy);
+        return;
+      }
+      const ntype = e.dataTransfer?.getData("text/pg-node-type");
+      if (!ntype) return;
+      this.cb.onDropNewNode?.(ntype, gx, gy);
     });
   }
 
@@ -331,7 +347,7 @@ export class FactoryCanvas {
   _startLoop() {
     const step = (ts) => {
       this._t = ts * 0.001;
-      if (state.activeView === "factory") {
+      if (state.activeView === "factory" && !state.viewMode3D) {
         this._render();
       }
       this._raf = requestAnimationFrame(step);
@@ -766,17 +782,16 @@ export class FactoryCanvas {
       ctx.fillRect(ox + n.x * sc, oy + n.y * sc, Math.max(4, NODE_W * sc), Math.max(3, NODE_H * sc));
     }
 
-    // Current viewport box
+    // Current viewport box clamped cleanly inside minimap border
     const tl = this.screenToWorld(0, 0);
     const br = this.screenToWorld(W, H);
+    const vx1 = Math.max(mx + 2, Math.min(mx + mw - 2, ox + tl.x * sc));
+    const vy1 = Math.max(my + 2, Math.min(my + mh - 2, oy + tl.y * sc));
+    const vx2 = Math.max(vx1, Math.min(mx + mw - 2, ox + br.x * sc));
+    const vy2 = Math.max(vy1, Math.min(my + mh - 2, oy + br.y * sc));
     ctx.strokeStyle = "rgba(245, 158, 11, 0.7)";
     ctx.lineWidth = 1;
-    ctx.strokeRect(
-      Math.max(mx + 2, ox + tl.x * sc),
-      Math.max(my + 2, oy + tl.y * sc),
-      Math.min(mw - 4, (br.x - tl.x) * sc),
-      Math.min(mh - 4, (br.y - tl.y) * sc)
-    );
+    ctx.strokeRect(vx1, vy1, Math.max(2, vx2 - vx1), Math.max(2, vy2 - vy1));
     ctx.restore();
   }
 

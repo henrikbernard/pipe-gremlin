@@ -81,7 +81,8 @@ class MeshBuilder:
         def pt(rad: float, ang: float, h: float) -> Vec3:
             ca, sa = math.cos(ang), math.sin(ang)
             if axis == "y":
-                return (cx + rad * ca, cy + h, cz + rad * sa)
+                # Negate sin(ang) on Z so increasing angle sweeps CCW around +Y (outward normals)
+                return (cx + rad * ca, cy + h, cz - rad * sa)
             if axis == "x":
                 return (cx + h, cy + rad * ca, cz + rad * sa)
             return (cx + rad * ca, cy + rad * sa, cz + h)
@@ -153,6 +154,7 @@ class GLBScene:
         self.mat_index: dict[str, int] = {}
         # node_name -> list of (material_name, MeshBuilder)
         self.parts: dict[str, list[tuple[str, MeshBuilder]]] = {}
+        self.part_translations: dict[str, Vec3] = {}
 
     def define_material(
         self,
@@ -177,9 +179,11 @@ class GLBScene:
             mat["emissiveFactor"] = list(emissive)
         self.materials.append(mat)
 
-    def part(self, node_name: str, mat_name: str) -> MeshBuilder:
+    def part(self, node_name: str, mat_name: str, translation: Vec3 | None = None) -> MeshBuilder:
         mb = MeshBuilder()
         self.parts.setdefault(node_name, []).append((mat_name, mb))
+        if translation is not None:
+            self.part_translations[node_name] = translation
         return mb
 
     def write_glb(self, out_path: Path) -> int:
@@ -266,7 +270,10 @@ class GLBScene:
             mesh_idx = len(meshes)
             meshes.append({"name": f"{node_name}_mesh", "primitives": primitives})
             node_idx = len(nodes)
-            nodes.append({"name": node_name, "mesh": mesh_idx})
+            node_def: dict[str, Any] = {"name": node_name, "mesh": mesh_idx}
+            if node_name in self.part_translations:
+                node_def["translation"] = list(self.part_translations[node_name])
+            nodes.append(node_def)
             root_children.append(node_idx)
 
         root_idx = len(nodes)
@@ -345,9 +352,9 @@ def build_extractor_drill() -> GLBScene:
     pipes.add_cylinder(0.25, 1.15, 0.65, 0.08, 0.08, 1.1, segs=10, axis="x")
     pipes.add_cylinder(0.25, 1.15, -0.65, 0.08, 0.08, 1.1, segs=10, axis="x")
 
-    rotor = s.part("part_rotor", "steel_light")
-    rotor.add_cylinder(0.15, 0.72, 0, 0.14, 0.36, 0.96, segs=12)  # drill augur cone
-    rotor.add_gear(0.15, 1.18, 0, 0.44, 0.14, teeth=10)
+    rotor = s.part("part_rotor", "steel_light", translation=(0.15, 0.0, 0.0))
+    rotor.add_cylinder(0.0, 0.72, 0.0, 0.14, 0.36, 0.96, segs=12)  # drill augur cone centered on shaft
+    rotor.add_gear(0.0, 1.18, 0.0, 0.44, 0.14, teeth=10)
 
     core = s.part("part_core", "glow_amber")
     core.add_cylinder(-0.55, 1.66, 0, 0.18, 0.18, 0.22, segs=12)  # beacon light
@@ -382,8 +389,8 @@ def build_sql_smelter() -> GLBScene:
     accent.add_cylinder(0.48, 2.38, -0.35, 0.22, 0.22, 0.12, segs=14)
     accent.add_box(0, 1.68, 0.65, 1.48, 0.08, 0.10)
 
-    rotor = s.part("part_rotor", "steel_light")
-    rotor.add_gear(0.0, 1.72, 0.22, 0.42, 0.12, teeth=12)
+    rotor = s.part("part_rotor", "steel_light", translation=(0.0, 0.0, 0.22))
+    rotor.add_gear(0.0, 1.72, 0.0, 0.42, 0.12, teeth=12)
 
     core = s.part("part_core", "glow_cyan")
     core.add_box(0, 0.84, 0.86, 1.12, 0.46, 0.09)  # plasma smelting window
@@ -418,9 +425,9 @@ def build_python_refinery() -> GLBScene:
     pipes = s.part("chassis_pipes", "copper_pipe")
     pipes.add_cylinder(0, 1.72, -0.38, 0.07, 0.07, 0.9, segs=10, axis="x")
 
-    rotor = s.part("part_rotor", "steel_light")
-    rotor.add_gear(0.0, 1.06, 0.12, 0.56, 0.14, teeth=12)
-    rotor.add_gear(0.0, 1.24, 0.12, 0.30, 0.12, teeth=8)
+    rotor = s.part("part_rotor", "steel_light", translation=(0.0, 0.0, 0.12))
+    rotor.add_gear(0.0, 1.06, 0.0, 0.56, 0.14, teeth=12)
+    rotor.add_gear(0.0, 1.24, 0.0, 0.30, 0.12, teeth=8)
 
     core = s.part("part_core", "glow_violet")
     core.add_cylinder(-0.45, 1.32, -0.38, 0.22, 0.22, 0.92, segs=14)
@@ -486,8 +493,8 @@ def build_export_silo() -> GLBScene:
     accent.add_box(0, 0.31, 1.04, 2.32, 0.09, 0.09)
     accent.add_box(0, 0.31, -1.04, 2.32, 0.09, 0.09)
 
-    rotor = s.part("part_rotor", "steel_light")
-    rotor.add_ring(0.10, 2.26, 0, 0.56, 0.06, segs=12)
+    rotor = s.part("part_rotor", "steel_light", translation=(0.10, 0.0, 0.0))
+    rotor.add_ring(0.0, 2.26, 0.0, 0.56, 0.06, segs=12)
 
     core = s.part("part_core", "glow_coral")
     core.add_cylinder(0.10, 2.44, 0, 0.24, 0.16, 0.24, segs=14)

@@ -305,6 +305,9 @@ class MetaStore:
     def _init_schema(self) -> None:
         with self.tx() as conn:
             conn.executescript(SCHEMA_SQL)
+            gcols = {r["name"] for r in conn.execute("PRAGMA table_info(governance_columns)").fetchall()}
+            if "manual_override" not in gcols:
+                conn.execute("ALTER TABLE governance_columns ADD COLUMN manual_override INTEGER NOT NULL DEFAULT 0")
 
     # ---- Workspaces ----
 
@@ -332,21 +335,23 @@ class MetaStore:
         return self.get_workspace(wid)  # type: ignore[return-value]
 
     def update_workspace(self, workspace_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
-        ws = self.get_workspace(workspace_id)
-        if not ws:
-            return None
-        name = patch.get("name", ws["name"])
-        description = patch.get("description", ws["description"])
-        active_env = patch.get("active_env", ws["active_env"])
-        settings = patch.get("settings", ws["settings"])
         now = utc_now()
         with self.tx() as conn:
+            row = conn.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+            if not row:
+                return None
+            ws = self._row_workspace(row)
+            name = patch.get("name", ws["name"])
+            description = patch.get("description", ws["description"])
+            active_env = patch.get("active_env", ws["active_env"])
+            settings = patch.get("settings", ws["settings"])
             conn.execute(
                 """UPDATE workspaces SET name=?, description=?, active_env=?, settings_json=?, updated_at=?
                    WHERE id=?""",
                 (name, description, active_env, _jdump(settings), now, workspace_id),
             )
-        return self.get_workspace(workspace_id)
+            row2 = conn.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+            return self._row_workspace(row2) if row2 else None
 
     def _row_workspace(self, r: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -417,16 +422,17 @@ class MetaStore:
         return self.get_node(nid)  # type: ignore[return-value]
 
     def update_node(self, node_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
-        node = self.get_node(node_id)
-        if not node:
-            return None
-        merged = {**node, **patch}
-        if "table_name" in patch and patch["table_name"]:
-            merged["table_name"] = sanitize_table_name(patch["table_name"])
-        elif "name" in patch and "table_name" not in patch and node["table_name"] == sanitize_table_name(node["name"]):
-            merged["table_name"] = sanitize_table_name(patch["name"])
         now = utc_now()
         with self.tx() as conn:
+            row = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not row:
+                return None
+            node = self._row_node(row)
+            merged = {**node, **patch}
+            if "table_name" in patch and patch["table_name"]:
+                merged["table_name"] = sanitize_table_name(patch["table_name"])
+            elif "name" in patch and "table_name" not in patch and node["table_name"] == sanitize_table_name(node["name"]):
+                merged["table_name"] = sanitize_table_name(patch["name"])
             conn.execute(
                 """UPDATE nodes SET
                     name=?, node_type=?, subtype=?, table_name=?, description=?, owner=?, layer=?,
@@ -459,7 +465,8 @@ class MetaStore:
                     node_id,
                 ),
             )
-        return self.get_node(node_id)
+            row2 = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            return self._row_node(row2) if row2 else None
 
     def delete_node(self, node_id: str) -> bool:
         with self.tx() as conn:
@@ -972,15 +979,17 @@ class MetaStore:
         pii_type: str = "",
         mask_strategy: str = "none",
         description: str = "",
+        manual_override: bool = False,
     ) -> dict[str, Any]:
         cid = new_id("gcol")
         now = utc_now()
+        override_int = 1 if manual_override else 0
         with self.tx() as conn:
             conn.execute(
                 """INSERT INTO governance_columns(
                     id, workspace_id, env, node_id, table_name, column_name, data_type,
-                    classification, pii_type, mask_strategy, description, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    classification, pii_type, mask_strategy, description, manual_override, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(workspace_id, env, node_id, column_name) DO UPDATE SET
                     table_name=excluded.table_name,
                     data_type=excluded.data_type,
@@ -988,10 +997,11 @@ class MetaStore:
                     pii_type=excluded.pii_type,
                     mask_strategy=excluded.mask_strategy,
                     description=CASE WHEN excluded.description != '' THEN excluded.description ELSE governance_columns.description END,
+                    manual_override=CASE WHEN excluded.manual_override = 1 THEN 1 ELSE governance_columns.manual_override END,
                     updated_at=excluded.updated_at""",
                 (
                     cid, workspace_id, env, node_id, table_name, column_name, data_type,
-                    classification, pii_type, mask_strategy, description, now,
+                    classification, pii_type, mask_strategy, description, override_int, now,
                 ),
             )
             row = conn.execute(
@@ -1284,8 +1294,10 @@ class MetaStore:
             ).fetchall()
             if rows:
                 ids = [r["id"] for r in rows]
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(f"UPDATE webhook_inbox SET consumed=1 WHERE id IN ({placeholders})", ids)
+                for i in range(0, len(ids), 400):
+                    batch = ids[i : i + 400]
+                    placeholders = ",".join("?" for _ in batch)
+                    conn.execute(f"UPDATE webhook_inbox SET consumed=1 WHERE id IN ({placeholders})", batch)
             out = []
             for r in rows:
                 payload = _jload(r["payload_json"], None)
@@ -1300,11 +1312,69 @@ class MetaStore:
     def replace_env_graph(
         self, workspace_id: str, env: str, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
     ) -> None:
+        now = utc_now()
         with self.tx() as conn:
             conn.execute("DELETE FROM edges WHERE workspace_id=? AND env=?", (workspace_id, env))
             conn.execute("DELETE FROM nodes WHERE workspace_id=? AND env=?", (workspace_id, env))
             conn.execute("DELETE FROM governance_columns WHERE workspace_id=? AND env=?", (workspace_id, env))
-        for n in nodes:
-            self.create_node(workspace_id, env, n)
-        for e in edges:
-            self.create_edge(workspace_id, env, e)
+            for data in nodes:
+                nid = data.get("id") or new_id("nd")
+                name = data.get("name") or f"node_{nid[-4:]}"
+                table_name = sanitize_table_name(data.get("table_name") or name)
+                conn.execute(
+                    """INSERT INTO nodes(
+                        id, workspace_id, env, name, node_type, subtype, table_name, description,
+                        owner, layer, tags_json, config_json, code, x, y, enabled, status,
+                        last_run_id, last_run_at, last_duration_ms, last_row_count, schema_json,
+                        metrics_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        nid,
+                        workspace_id,
+                        env,
+                        name,
+                        data.get("node_type", "sql"),
+                        data.get("subtype", ""),
+                        table_name,
+                        data.get("description", ""),
+                        data.get("owner", "data-platform"),
+                        data.get("layer", "silver"),
+                        _jdump(data.get("tags", [])),
+                        _jdump(data.get("config", {})),
+                        data.get("code", ""),
+                        float(data.get("x", 160)),
+                        float(data.get("y", 160)),
+                        1 if data.get("enabled", True) else 0,
+                        data.get("status", "idle"),
+                        data.get("last_run_id"),
+                        data.get("last_run_at"),
+                        float(data.get("last_duration_ms", 0)),
+                        int(data.get("last_row_count", 0)),
+                        _jdump(data.get("schema", [])),
+                        _jdump(data.get("metrics", {})),
+                        now,
+                    ),
+                )
+            seen_edges: set[tuple[str, str]] = set()
+            for data in edges:
+                pair = (data["source_id"], data["target_id"])
+                if pair in seen_edges:
+                    continue
+                seen_edges.add(pair)
+                eid = data.get("id") or new_id("ed")
+                conn.execute(
+                    """INSERT INTO edges(id, workspace_id, env, source_id, target_id, label, config_json, last_rows, last_latency_ms, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        eid,
+                        workspace_id,
+                        env,
+                        data["source_id"],
+                        data["target_id"],
+                        data.get("label", ""),
+                        _jdump(data.get("config", {})),
+                        int(data.get("last_rows", 0)),
+                        float(data.get("last_latency_ms", 0)),
+                        data.get("status", "idle"),
+                    ),
+                )

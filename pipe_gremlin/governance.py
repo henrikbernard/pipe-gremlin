@@ -17,15 +17,17 @@ IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 CARD_RE = re.compile(r"^(?:\d{4}|\*{4})[-\s]?(?:\d{4}|\*{4})[-\s]?(?:\d{4}|\*{4})[-\s]?\d{4}$")
 
 NAME_PATTERNS: list[tuple[re.Pattern[str], str, str, str]] = [
-    (re.compile(r"email|e_mail", re.I), "PII_HIGH", "email", "email_mask"),
-    (re.compile(r"ssn|social_sec|tax_id", re.I), "PII_HIGH", "ssn", "redact"),
-    (re.compile(r"phone|mobile|tel", re.I), "PII_HIGH", "phone", "partial"),
-    (re.compile(r"card|pan|credit_card|iban", re.I), "PII_HIGH", "financial_card", "partial"),
-    (re.compile(r"ip_addr|ip_address|client_ip", re.I), "CONFIDENTIAL", "ip_address", "hash"),
-    (re.compile(r"full_name|first_name|last_name|customer_name", re.I), "PII_HIGH", "person_name", "partial"),
-    (re.compile(r"password|secret|token|api_key", re.I), "PII_HIGH", "credential", "redact"),
-    (re.compile(r"amount|revenue|salary|balance|price|ltv", re.I), "CONFIDENTIAL", "financial", "none"),
+    (re.compile(r"(?:^|_)(?:email|e_mail)(?:$|_)", re.I), "PII_HIGH", "email", "email_mask"),
+    (re.compile(r"(?:^|_)(?:ssn|social_sec|tax_id)(?:$|_)", re.I), "PII_HIGH", "ssn", "redact"),
+    (re.compile(r"(?:^|_)(?:phone|mobile|tel|telephone)(?:$|_)", re.I), "PII_HIGH", "phone", "partial"),
+    (re.compile(r"(?:^|_)(?:card|pan|credit_card|iban)(?:$|_)", re.I), "PII_HIGH", "financial_card", "partial"),
+    (re.compile(r"(?:^|_)(?:ip_addr|ip_address|client_ip)(?:$|_)", re.I), "CONFIDENTIAL", "ip_address", "hash"),
+    (re.compile(r"(?:^|_)(?:full_name|first_name|last_name|customer_name)(?:$|_)", re.I), "PII_HIGH", "person_name", "partial"),
+    (re.compile(r"(?:^|_)(?:password|secret|token|api_key)(?:$|_)", re.I), "PII_HIGH", "credential", "redact"),
+    (re.compile(r"(?:^|_)(?:amount|revenue|salary|balance|price|ltv)(?:$|_)", re.I), "CONFIDENTIAL", "financial", "none"),
 ]
+
+MASK_STRICTNESS = {"none": 0, "": 0, "hash": 1, "email_mask": 2, "partial": 2, "redact": 3}
 
 
 def detect_column_pii(col_name: str, sample_values: list[Any]) -> tuple[str, str, str]:
@@ -94,13 +96,12 @@ def scan_node_governance(
         ctype = col["type"]
         samples = [r.get(cname) for r in rows]
         cls, ptype, mask = detect_column_pii(cname, samples)
-        # Preserve explicit manual overrides if user already set one
-        if cname in existing and existing[cname]["classification"] in ("PUBLIC", "PII_HIGH", "CONFIDENTIAL"):
-            prev = existing[cname]
-            if prev["mask_strategy"] != "none" or prev["description"]:
-                cls = prev["classification"]
-                ptype = prev["pii_type"] or ptype
-                mask = prev["mask_strategy"]
+        prev = existing.get(cname)
+        # Preserve explicit manual overrides (including unmasking a false positive!)
+        if prev and (prev.get("manual_override") or prev.get("description") or prev.get("mask_strategy") not in ("none", "")):
+            cls = prev["classification"]
+            ptype = prev["pii_type"] or ptype
+            mask = prev["mask_strategy"]
         rec = store.upsert_governance_column(
             workspace_id=node["workspace_id"],
             env=node["env"],
@@ -111,6 +112,7 @@ def scan_node_governance(
             classification=cls,
             pii_type=ptype,
             mask_strategy=mask,
+            manual_override=bool(prev and prev.get("manual_override")),
         )
         updated.append(rec)
     return updated
@@ -130,12 +132,31 @@ def apply_dynamic_masking(
         return rows, []
 
     gov_cols = store.list_governance_columns(workspace_id, env, node_id=node_id)
+    if node_id is not None and not gov_cols:
+        # Fallback to environment-wide policies if a node hasn't been individually cataloged yet
+        gov_cols = store.list_governance_columns(workspace_id, env, node_id=None)
+
     mask_map: dict[str, str] = {}
     for g in gov_cols:
-        if g["mask_strategy"] and g["mask_strategy"] != "none":
-            mask_map[g["column_name"]] = g["mask_strategy"]
+        strat = g.get("mask_strategy") or "none"
+        if strat != "none":
+            key = g["column_name"].lower()
+            prev = mask_map.get(key, "none")
+            if MASK_STRICTNESS.get(strat, 1) >= MASK_STRICTNESS.get(prev, 0):
+                mask_map[key] = strat
 
-    masked_cols = [c for c in columns if c in mask_map]
+    # Resolve per-result-column strategy (case-insensitive + live value-based PII fallback for SQL aliases)
+    col_strategies: dict[str, str] = {}
+    for c in columns:
+        strat = mask_map.get(c.lower())
+        if not strat and rows:
+            _, _, detected_mask = detect_column_pii(c, [r.get(c) for r in rows[:30]])
+            if detected_mask != "none":
+                strat = detected_mask
+        if strat and strat != "none":
+            col_strategies[c] = strat
+
+    masked_cols = [c for c in columns if c in col_strategies]
     if not masked_cols:
         return rows, []
 
@@ -144,6 +165,50 @@ def apply_dynamic_masking(
         nr = dict(r)
         for c in masked_cols:
             if c in nr:
-                nr[c] = mask_value(nr[c], mask_map[c])
+                nr[c] = mask_value(nr[c], col_strategies[c])
         out_rows.append(nr)
     return out_rows, masked_cols
+
+
+def mask_profile_stats(
+    store: MetaStore,
+    workspace_id: str,
+    env: str,
+    role: str,
+    profile: dict[str, Any],
+    node_id: str | None = None,
+) -> dict[str, Any]:
+    """Mask min, max, and top_values in table column profiles for non-privileged roles."""
+    if has_permission(role, "unmask_pii") or not profile.get("exists"):
+        return profile
+
+    gov_cols = store.list_governance_columns(workspace_id, env, node_id=node_id)
+    if node_id is not None and not gov_cols:
+        gov_cols = store.list_governance_columns(workspace_id, env, node_id=None)
+    mask_map: dict[str, str] = {}
+    for g in gov_cols:
+        strat = g.get("mask_strategy") or "none"
+        if strat != "none":
+            key = g["column_name"].lower()
+            if MASK_STRICTNESS.get(strat, 1) >= MASK_STRICTNESS.get(mask_map.get(key, "none"), 0):
+                mask_map[key] = strat
+
+    masked_columns = []
+    for col in profile.get("columns", []):
+        c_copy = dict(col)
+        strat = mask_map.get(col["name"].lower())
+        if not strat:
+            samples = [tv.get("value") for tv in col.get("top_values", [])]
+            _, _, det_mask = detect_column_pii(col["name"], samples)
+            if det_mask != "none":
+                strat = det_mask
+        if strat and strat != "none":
+            c_copy["min"] = mask_value(c_copy.get("min"), strat)
+            c_copy["max"] = mask_value(c_copy.get("max"), strat)
+            c_copy["top_values"] = [
+                {"value": mask_value(tv.get("value"), strat), "count": tv.get("count")}
+                for tv in col.get("top_values", [])
+            ]
+            c_copy["masked"] = True
+        masked_columns.append(c_copy)
+    return {**profile, "columns": masked_columns}

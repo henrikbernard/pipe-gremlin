@@ -52,8 +52,10 @@ def make_material(
     bsdf.inputs["Metallic"].default_value = metallic
     bsdf.inputs["Roughness"].default_value = roughness
     if emission:
-        bsdf.inputs["Emission Color"].default_value = (*emission, 1.0)
-        bsdf.inputs["Emission Strength"].default_value = emission_strength
+        em_key = "Emission Color" if "Emission Color" in bsdf.inputs else "Emission"
+        bsdf.inputs[em_key].default_value = (*emission, 1.0)
+        if "Emission Strength" in bsdf.inputs:
+            bsdf.inputs["Emission Strength"].default_value = emission_strength
     return mat
 
 
@@ -67,6 +69,7 @@ def add_box(name: str, loc, size, mat, bevel: float = 0.03):
         mod = obj.modifiers.new("Bevel", "BEVEL")
         mod.width = bevel
         mod.segments = 2
+        bpy.ops.object.modifier_apply(modifier=mod.name)
     obj.data.materials.append(mat)
     return obj
 
@@ -231,6 +234,19 @@ def build_agent_drone() -> None:
     export_asset("agent_drone")
 
 
+def build_conveyor_pylon() -> None:
+    reset_scene()
+    m = palette()
+    chassis = [
+        add_box("base", (0, 0, 0.08), (0.52, 0.72, 0.16), m["iron"]),
+        add_box("post_f", (0, 0.26, 0.28), (0.16, 0.10, 0.36), m["iron"]),
+        add_box("post_b", (0, -0.26, 0.28), (0.16, 0.10, 0.36), m["iron"]),
+        add_box("trim", (0, 0, 0.44), (0.24, 0.64, 0.08), m["amber"]),
+    ]
+    join_objects(chassis, "chassis")
+    export_asset("conveyor_pylon")
+
+
 if __name__ == "__main__":
     for fn in (
         build_extractor_drill,
@@ -239,6 +255,7 @@ if __name__ == "__main__":
         build_quality_scanner,
         build_export_silo,
         build_agent_drone,
+        build_conveyor_pylon,
     ):
         fn()
     print(f"[BLENDER] Exported Factorio 3D assets (.blend + .glb) to {GLB_OUT}")

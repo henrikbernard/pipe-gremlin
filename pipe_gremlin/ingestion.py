@@ -12,8 +12,10 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .db import MetaStore
+from .models import quote_ident
 
 REGIONS = ["NA-EAST", "NA-WEST", "EU-CENTRAL", "APAC-SG", "LATAM-BR"]
 TIERS = ["enterprise", "growth", "starter", "self_serve"]
@@ -250,7 +252,7 @@ def _extract_json_path(data: Any, path_expr: str) -> Any:
 
 def _load_file_rows(path: Path, delimiter: str = "") -> list[dict[str, Any]]:
     ext = path.suffix.lower()
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
     if ext in (".json", ".ndjson", ".jsonl"):
         return parse_json_payload(text)
     if ext == ".tsv" or delimiter == "\t":
@@ -277,13 +279,17 @@ def run_ingestion_node(
         if not file_path:
             raise ValueError("File extractor requires config.file_path (upload a file or specify a local path/glob).")
         delimiter = cfg.get("delimiter", "")
-        matched = sorted(glob.glob(file_path)) if any(ch in file_path for ch in "*?[]") else [file_path]
+        matched = (
+            sorted(mp for mp in glob.glob(file_path) if Path(mp).is_file())
+            if any(ch in file_path for ch in "*?[]")
+            else [file_path]
+        )
         if not matched:
             raise FileNotFoundError(f"No files matched path/glob: {file_path}")
         rows: list[dict[str, Any]] = []
         for mp in matched:
             p = Path(mp)
-            if not p.exists():
+            if not p.exists() or not p.is_file():
                 raise FileNotFoundError(f"Source file not found: {p}")
             file_rows = _load_file_rows(p, delimiter=delimiter)
             if len(matched) > 1:
@@ -305,9 +311,10 @@ def run_ingestion_node(
         if not query:
             if not source_table:
                 raise ValueError("SQLite connector requires either a SQL query or config.source_table.")
-            query = f'SELECT * FROM "{source_table}"'
-        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=15.0)
+            query = f"SELECT * FROM {quote_ident(source_table)}"
+        conn = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
         try:
             fetched = conn.execute(query).fetchall()
             rows = [dict(r) for r in fetched]
@@ -359,6 +366,9 @@ def run_ingestion_node(
         url = cfg.get("url", "").strip()
         if not url:
             raise ValueError("HTTP ingestion node requires config.url")
+        scheme = urlparse(url).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"HTTP ingestion node only supports http:// and https:// URLs (got '{scheme}').")
         method = (cfg.get("method") or "GET").upper()
         headers = {"User-Agent": "PipeGremlin/1.0", **(cfg.get("headers") or {})}
         payload_bytes = None
@@ -370,10 +380,11 @@ def run_ingestion_node(
             body = resp.read().decode("utf-8", errors="replace")
         json_root = (cfg.get("json_path") or "").strip()
         if body.lstrip().startswith(("{", "[")):
-            parsed = json.loads(body)
             if json_root:
-                parsed = _extract_json_path(parsed, json_root)
-            rows = parse_json_payload(json.dumps(parsed))
+                parsed = _extract_json_path(json.loads(body), json_root)
+                rows = parse_json_payload(json.dumps(parsed))
+            else:
+                rows = parse_json_payload(body)
         else:
             rows = parse_csv_payload(body)
         logs.append(f"[INGEST:http] {method} {url} -> fetched {len(rows)} rows.")

@@ -49,6 +49,11 @@ def sanitize_table_name(name: str) -> str:
     return cleaned[:64]
 
 
+def quote_ident(name: str) -> str:
+    """Safely double-quote a SQLite identifier, escaping embedded double quotes."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
 def has_permission(role: str, permission: str) -> bool:
     return permission in ROLE_PERMISSIONS.get(role.lower(), ROLE_PERMISSIONS["viewer"])
 
@@ -66,6 +71,8 @@ def detect_cycle(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> li
     def dfs(u: str) -> list[str] | None:
         state[u] = 1
         for v in adj[u]:
+            if v == u:
+                return [u, u]
             if state[v] == 1:
                 cycle = [v, u]
                 cur = parent.get(u)

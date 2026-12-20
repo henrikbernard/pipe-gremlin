@@ -3,29 +3,52 @@
 import { api } from "./api.js";
 import { esc, fmtAgo, fmtMs, fmtNum, state, statusBadge, toast } from "./state.js";
 
-let previewCache = { key: "", data: null, search: "", sortBy: "", sortDir: "asc", tableOverride: "" };
+let previewCache = { key: "", nodeId: "", data: null, search: "", sortBy: "", sortDir: "asc", tableOverride: "" };
 let profileCache = { nodeId: "", data: null };
 let nodeRunsCache = { nodeId: "", data: null };
 let wiretapCache = { edgeId: "", data: null };
+let renderSeq = 0;
 
-export function invalidateInspectorCaches() {
+export function invalidateInspectorCaches(resetFilters = false) {
   previewCache.key = "";
+  if (resetFilters) {
+    previewCache.nodeId = "";
+    previewCache.search = "";
+    previewCache.sortBy = "";
+    previewCache.sortDir = "asc";
+    previewCache.tableOverride = "";
+  }
   profileCache.nodeId = "";
   nodeRunsCache.nodeId = "";
   wiretapCache.edgeId = "";
 }
 
+export function isInspectorEditingCode() {
+  const host = document.getElementById("inspector-panel");
+  const active = document.activeElement;
+  return Boolean(
+    host &&
+    active &&
+    host.contains(active) &&
+    ["TEXTAREA", "INPUT", "SELECT"].includes(active.tagName)
+  );
+}
+
 export async function renderInspector(callbacks) {
   const host = document.getElementById("inspector-panel");
   if (!host) return;
+  const seq = ++renderSeq;
 
   const node = state.nodes.find((n) => n.id === state.selectedNodeId);
   const edge = !node ? state.edges.find((e) => e.id === state.selectedEdgeId) : null;
 
   if (node) {
-    await renderNodeInspector(host, node, callbacks);
+    if (previewCache.nodeId !== node.id) {
+      previewCache = { key: "", nodeId: node.id, data: null, search: "", sortBy: "", sortDir: "asc", tableOverride: "" };
+    }
+    await renderNodeInspector(host, node, callbacks, seq);
   } else if (edge) {
-    await renderEdgeWiretap(host, edge, callbacks);
+    await renderEdgeWiretap(host, edge, callbacks, seq);
   } else {
     renderFactoryOverview(host, callbacks);
   }
@@ -115,16 +138,19 @@ function renderFactoryOverview(host, cb) {
   });
 }
 
-async function renderEdgeWiretap(host, edge, cb) {
+async function renderEdgeWiretap(host, edge, cb, seq) {
   if (wiretapCache.edgeId !== edge.id) {
     try {
-      wiretapCache.data = await api(`/api/edges/${edge.id}/wiretap`);
+      const wtData = await api(`/api/edges/${edge.id}/wiretap`);
+      if (seq !== renderSeq || state.selectedEdgeId !== edge.id) return;
+      wiretapCache.data = wtData;
       wiretapCache.edgeId = edge.id;
     } catch (e) {
-      toast(e.message, "error");
+      if (seq === renderSeq) toast(e.message, "error");
       return;
     }
   }
+  if (seq !== renderSeq || state.selectedEdgeId !== edge.id) return;
   const wt = wiretapCache.data;
   const cols = wt?.sample?.columns || [];
   const rows = wt?.sample?.rows || [];
@@ -165,7 +191,7 @@ async function renderEdgeWiretap(host, edge, cb) {
   host.querySelector("#wt-delete")?.addEventListener("click", () => cb.onDeleteEdge(edge.id));
 }
 
-async function renderNodeInspector(host, node, cb) {
+async function renderNodeInspector(host, node, cb, seq = ++renderSeq) {
   const tab = state.inspectorTab || "code";
 
   host.innerHTML = `
@@ -212,9 +238,9 @@ async function renderNodeInspector(host, node, cb) {
 
   const body = host.querySelector("#inspector-tab-body");
   if (tab === "code") renderCodeConfigTab(body, node, cb);
-  else if (tab === "preview") await renderPreviewTab(body, node);
-  else if (tab === "profile") await renderProfileTab(body, node);
-  else if (tab === "runs") await renderRunsTab(body, node);
+  else if (tab === "preview") await renderPreviewTab(body, node, seq);
+  else if (tab === "profile") await renderProfileTab(body, node, seq);
+  else if (tab === "runs") await renderRunsTab(body, node, seq);
 }
 
 function renderCodeConfigTab(body, node, cb) {
@@ -402,7 +428,7 @@ function renderCodeConfigTab(body, node, cb) {
               </div>
             </div>
             <div class="mono" style="font-size:10px;color:var(--text-2)">
-              type=${esc(c.type)} ${c.column ? `· col=${esc(c.column)}` : ""} ${c.min !== undefined ? `· min=${c.min}` : ""} ${c.max !== undefined ? `· max=${c.max}` : ""} ${c.values ? `· values=[${esc(c.values.join(","))}]` : ""}
+              type=${esc(c.type)} ${c.column ? `· col=${esc(c.column)}` : ""} ${c.min !== undefined && c.min !== null ? `· min=${esc(c.min)}` : ""} ${c.max !== undefined && c.max !== null ? `· max=${esc(c.max)}` : ""} ${c.values ? `· values=[${esc(c.values.join(","))}]` : ""}
             </div>
           </div>
         `).join("")}
@@ -505,15 +531,15 @@ function renderCodeConfigTab(body, node, cb) {
     </div>
   `;
 
-  // Quality Gate check list mutations
-  let workingChecks = JSON.parse(JSON.stringify(cfg.checks || []));
+  // Quality Gate check list mutations (clone before mutating so failed PATCH doesn't corrupt local array)
+  const baseChecks = JSON.parse(JSON.stringify(cfg.checks || []));
   body.querySelector("#qg-add-check")?.addEventListener("click", () => {
     body.querySelector("#qg-new-form")?.classList.toggle("hidden");
   });
   body.querySelectorAll(".qg-del-check").forEach((b) => {
     b.addEventListener("click", async () => {
-      workingChecks.splice(Number(b.dataset.idx), 1);
-      await cb.onUpdateNode(node.id, { config: { ...cfg, checks: workingChecks } });
+      const nextChecks = baseChecks.filter((_, idx) => idx !== Number(b.dataset.idx));
+      await cb.onUpdateNode(node.id, { config: { ...cfg, checks: nextChecks } });
     });
   });
   body.querySelector("#qg-confirm-add")?.addEventListener("click", async () => {
@@ -523,16 +549,25 @@ function renderCodeConfigTab(body, node, cb) {
     const rawVal = body.querySelector("#new-chk-val").value.trim();
     const item = { name: `${ctype}_${col || "tbl"}`, type: ctype, column: col, severity: sev };
     if (ctype === "range" || ctype === "row_count") {
-      const parts = rawVal.split(",").map((s) => s.trim()).filter(Boolean);
-      if (parts[0] !== undefined) item.min = Number(parts[0]);
-      if (parts[1] !== undefined) item.max = Number(parts[1]);
+      const parts = rawVal.split(",").map((s) => s.trim());
+      if (parts[0] !== "" && parts[0] !== undefined) {
+        const n0 = Number(parts[0]);
+        if (!Number.isFinite(n0)) return toast("Invalid numeric min bound.", "warn");
+        item.min = n0;
+      }
+      if (parts[1] !== "" && parts[1] !== undefined) {
+        const n1 = Number(parts[1]);
+        if (!Number.isFinite(n1)) return toast("Invalid numeric max bound.", "warn");
+        item.max = n1;
+      }
     } else if (ctype === "accepted_values") {
       item.values = rawVal.split(",").map((s) => s.trim()).filter(Boolean);
     } else if (ctype === "freshness") {
-      item.max_age_seconds = Number(rawVal) || 3600;
+      const sec = Number(rawVal);
+      item.max_age_seconds = Number.isFinite(sec) && sec > 0 ? sec : 3600;
     }
-    workingChecks.push(item);
-    await cb.onUpdateNode(node.id, { config: { ...cfg, checks: workingChecks } });
+    const nextChecks = [...baseChecks, item];
+    await cb.onUpdateNode(node.id, { config: { ...cfg, checks: nextChecks } });
   });
 
   // Switch ingestion subtype or sink format immediately re-renders fields
@@ -623,16 +658,18 @@ function renderCodeConfigTab(body, node, cb) {
   };
 
   body.querySelector("#ed-save")?.addEventListener("click", async () => {
-    await cb.onUpdateNode(node.id, collectPatch());
-    toast(`Saved ${node.name}`, "success");
+    const patch = collectPatch();
+    const ok = await cb.onUpdateNode(node.id, patch);
+    if (ok) toast(`Saved ${patch.name}`, "success");
   });
   body.querySelector("#ed-save-run")?.addEventListener("click", async () => {
-    await cb.onUpdateNode(node.id, collectPatch());
-    await cb.onRunFactory("single", [node.id]);
+    const patch = collectPatch();
+    const ok = await cb.onUpdateNode(node.id, patch);
+    if (ok) await cb.onRunFactory("single", [node.id]);
   });
 }
 
-async function renderPreviewTab(body, node) {
+async function renderPreviewTab(body, node, seq = ++renderSeq) {
   const key = `${node.id}:${state.role}:${previewCache.search}:${previewCache.sortBy}:${previewCache.sortDir}:${previewCache.tableOverride}`;
   if (previewCache.key !== key) {
     try {
@@ -643,13 +680,16 @@ async function renderPreviewTab(body, node) {
         sort_dir: previewCache.sortDir,
       });
       if (previewCache.tableOverride) qs.set("table", previewCache.tableOverride);
-      previewCache.data = await api(`/api/nodes/${node.id}/preview?${qs}`);
+      const data = await api(`/api/nodes/${node.id}/preview?${qs}`);
+      if (seq !== renderSeq || state.selectedNodeId !== node.id) return;
+      previewCache.data = data;
       previewCache.key = key;
     } catch (e) {
-      body.innerHTML = `<div class="badge badge-failed">${esc(e.message)}</div>`;
+      if (seq === renderSeq) body.innerHTML = `<div class="badge badge-failed">${esc(e.message)}</div>`;
       return;
     }
   }
+  if (seq !== renderSeq || state.selectedNodeId !== node.id) return;
 
   const d = previewCache.data;
   const masked = d.masked_columns || [];
@@ -674,38 +714,42 @@ async function renderPreviewTab(body, node) {
   body.querySelector("#prev-search")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       previewCache.search = e.target.value.trim();
-      renderPreviewTab(body, node);
+      renderPreviewTab(body, node, ++renderSeq);
     }
   });
   body.querySelector("#prev-refresh")?.addEventListener("click", () => {
     previewCache.key = "";
-    renderPreviewTab(body, node);
+    renderPreviewTab(body, node, ++renderSeq);
   });
   body.querySelector("#prev-toggle-q")?.addEventListener("click", () => {
     previewCache.tableOverride = previewCache.tableOverride ? "" : `${node.table_name}__quarantine`;
     previewCache.key = "";
-    renderPreviewTab(body, node);
+    renderPreviewTab(body, node, ++renderSeq);
   });
   body.querySelectorAll("th[data-col]").forEach((th) => {
     th.addEventListener("click", () => {
       const col = th.dataset.col;
       if (previewCache.sortBy === col) previewCache.sortDir = previewCache.sortDir === "asc" ? "desc" : "asc";
       else { previewCache.sortBy = col; previewCache.sortDir = "asc"; }
-      renderPreviewTab(body, node);
+      renderPreviewTab(body, node, ++renderSeq);
     });
   });
 }
 
-async function renderProfileTab(body, node) {
-  if (profileCache.nodeId !== node.id) {
+async function renderProfileTab(body, node, seq = ++renderSeq) {
+  const profKey = `${node.id}:${state.role}`;
+  if (profileCache.nodeId !== profKey) {
     try {
-      profileCache.data = await api(`/api/nodes/${node.id}/profile`);
-      profileCache.nodeId = node.id;
+      const profData = await api(`/api/nodes/${node.id}/profile`);
+      if (seq !== renderSeq || state.selectedNodeId !== node.id) return;
+      profileCache.data = profData;
+      profileCache.nodeId = profKey;
     } catch (e) {
-      body.innerHTML = `<div class="badge badge-failed">${esc(e.message)}</div>`;
+      if (seq === renderSeq) body.innerHTML = `<div class="badge badge-failed">${esc(e.message)}</div>`;
       return;
     }
   }
+  if (seq !== renderSeq || state.selectedNodeId !== node.id) return;
   const p = profileCache.data;
   if (!p?.exists) {
     body.innerHTML = `<div style="color:var(--text-2)">Run this node to compute statistical column profiles.</div>`;
@@ -721,13 +765,13 @@ async function renderProfileTab(body, node) {
       ${p.columns.map((c) => `
         <div class="card" style="padding:9px;gap:5px">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong class="mono" style="font-size:12px">${esc(c.name)}</strong>
+            <strong class="mono" style="font-size:12px">${esc(c.name)}${c.masked ? " 🔒" : ""}</strong>
             <span class="badge badge-muted">${esc(c.type)}</span>
           </div>
           <div class="mono" style="font-size:10px;color:var(--text-1);display:flex;gap:10px;flex-wrap:wrap">
             <span>Nulls: <strong style="color:${c.null_pct > 0 ? "var(--amber)" : "var(--emerald)"}">${c.null_pct}%</strong></span>
             <span>Distinct: <strong>${fmtNum(c.distinct_count)}</strong></span>
-            ${c.avg !== null ? `<span>Avg: <strong>${c.avg}</strong></span>` : ""}
+            ${c.avg != null ? `<span>Avg: <strong>${esc(c.avg)}</strong></span>` : ""}
           </div>
           <div class="mono" style="font-size:10px;color:var(--text-2)">
             min=${esc(c.min ?? "—")} · max=${esc(c.max ?? "—")}
@@ -738,16 +782,19 @@ async function renderProfileTab(body, node) {
   `;
 }
 
-async function renderRunsTab(body, node) {
+async function renderRunsTab(body, node, seq = ++renderSeq) {
   if (nodeRunsCache.nodeId !== node.id) {
     try {
-      nodeRunsCache.data = await api(`/api/nodes/${node.id}/runs`);
+      const rdata = await api(`/api/nodes/${node.id}/runs`);
+      if (seq !== renderSeq || state.selectedNodeId !== node.id) return;
+      nodeRunsCache.data = rdata;
       nodeRunsCache.nodeId = node.id;
     } catch (e) {
-      body.innerHTML = `<div class="badge badge-failed">${esc(e.message)}</div>`;
+      if (seq === renderSeq) body.innerHTML = `<div class="badge badge-failed">${esc(e.message)}</div>`;
       return;
     }
   }
+  if (seq !== renderSeq || state.selectedNodeId !== node.id) return;
   const runs = nodeRunsCache.data?.node_runs || [];
   if (!runs.length) {
     body.innerHTML = `<div style="color:var(--text-2)">No execution history for this node yet.</div>`;
@@ -771,7 +818,7 @@ async function renderRunsTab(body, node) {
         </div>
       ` : ""}
       ${r.schema_diff?.has_drift ? `
-        <div class="banner-pii">Schema Drift: +[${esc(r.schema_diff.added.join(","))}] -[${esc(r.schema_diff.removed.join(","))}]</div>
+        <div class="banner-pii">Schema Drift: +[${esc((r.schema_diff.added || []).join(","))}] -[${esc((r.schema_diff.removed || []).join(","))}]</div>
       ` : ""}
       ${r.logs ? `<div class="log-box">${esc(r.logs)}</div>` : ""}
     </div>
