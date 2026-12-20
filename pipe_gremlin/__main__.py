@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .config import load_settings
 from .deployment import promote_environment, snapshot_env
 from .server import PipeGremlinApp, create_http_server
+from .tick_importer import import_tick_snapshot
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,6 +41,15 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--workspace", default="ws_aether")
     p_exp.add_argument("--env", default="dev")
     p_exp.add_argument("--data-dir", default=None)
+
+    p_tick = sub.add_parser("import-tick", help="Scaffold a 3D factory from a `tick` discovery snapshot.json")
+    p_tick.add_argument("snapshot", help="Path to snapshot.json produced by `tick discover`")
+    p_tick.add_argument("--workspace", default="ws_aether")
+    p_tick.add_argument("--new-workspace", action="store_true", help="Create a new workspace named after the tick source")
+    p_tick.add_argument("--env", default="dev")
+    p_tick.add_argument("--max-tables", type=int, default=12)
+    p_tick.add_argument("--no-run", action="store_true", help="Skip initial execution after scaffolding")
+    p_tick.add_argument("--data-dir", default=None)
 
     args = parser.parse_args(argv)
     cmd = args.cmd or "serve"
@@ -75,6 +86,32 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "export":
         print(json.dumps(snapshot_env(app.store, args.workspace, args.env), indent=2, default=str))
         return 0
+
+    if cmd == "import-tick":
+        snap_path = Path(args.snapshot)
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        ws_id = args.workspace
+        if args.new_workspace:
+            ov = snap.get("overview") or {}
+            ws = app.store.create_workspace(
+                name=f"tick: {ov.get('database_name', snap_path.stem)} ({ov.get('dialect', 'db')})",
+                description=f"Imported from tick snapshot {snap_path.name}",
+            )
+            ws_id = ws["id"]
+            app.swarm.ensure_agents(ws_id)
+        res = import_tick_snapshot(
+            store=app.store,
+            engine=app.engine,
+            workspace_id=ws_id,
+            env=args.env,
+            snapshot=snap,
+            max_tables=args.max_tables,
+            auto_run=not args.no_run,
+            actor="cli",
+            role="admin",
+        )
+        print(json.dumps({"workspace_id": ws_id, **res}, indent=2, default=str))
+        return 0 if (args.no_run or (res.get("run") or {}).get("status") == "success") else 1
 
     return 0
 

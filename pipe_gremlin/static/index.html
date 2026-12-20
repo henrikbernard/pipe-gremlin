@@ -118,8 +118,11 @@
               <div class="palette-section">
                 <div class="palette-heading">REAL DATA INGEST</div>
                 <input type="file" id="real-file-input" class="hidden" multiple accept=".csv,.tsv,.json,.ndjson,.jsonl,.db,.sqlite,.sqlite3" />
-                <button class="btn btn-primary btn-xs" id="btn-upload-file" style="width:100%;margin-bottom:5px" title="Upload CSV, TSV, JSON, NDJSON, or SQLite .db file onto the factory floor">
+                <button class="btn btn-primary btn-xs" id="btn-upload-file" style="width:100%;margin-bottom:5px" title="Upload CSV, TSV, JSON, NDJSON, SQLite .db, or tick snapshot.json onto the factory floor">
                   ⤒ Upload CSV / JSON / DB
+                </button>
+                <button class="btn btn-emerald btn-xs" id="btn-import-tick" style="width:100%;margin-bottom:6px" title="Import a tick discovery snapshot.json to auto-build a complete 3D factory with contracts & PII masks">
+                  ◫ Import tick snapshot.json
                 </button>
                 <div class="palette-btn-grid">
                   <button class="btn btn-ghost btn-xs" id="btn-add-sqlite" title="Connect a local SQLite database file">🗄 SQLite DB</button>
@@ -213,7 +216,7 @@
 
               <!-- DROP REAL FILE OVERLAY -->
               <div class="drop-overlay">
-                <div class="drop-box">⤒ DROP CSV / JSON / NDJSON / SQLITE FILE ONTO 3D FOUNDRY FLOOR</div>
+                <div class="drop-box">⤒ DROP CSV / JSON / SQLITE / tick snapshot.json ONTO 3D FOUNDRY FLOOR</div>
               </div>
 
               <!-- LIVE BUILD / WIRE MODE BANNER -->

@@ -35,6 +35,7 @@ from .governance import apply_dynamic_masking, scan_node_governance
 from .lineage import build_lineage_graph, compute_blast_radius
 from .models import ENVIRONMENTS, detect_cycle, has_permission, new_id, utc_now
 from .scheduler import FactoryScheduler
+from .tick_importer import import_tick_snapshot, is_tick_snapshot
 from .warehouse import WarehouseManager
 
 
@@ -713,6 +714,36 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         else:
                             dest.write_text(str(body.get("content_text") or ""), encoding="utf-8")
 
+                        # Auto-detect `tick` DiscoveryResult snapshot.json dropped onto the 3D floor!
+                        if body.get("create_node", False) and dest.suffix.lower() == ".json":
+                            try:
+                                parsed_json = json.loads(dest.read_text(encoding="utf-8"))
+                            except Exception:
+                                parsed_json = None
+                            if is_tick_snapshot(parsed_json):
+                                tick_res = import_tick_snapshot(
+                                    store=app.store,
+                                    engine=app.engine,
+                                    workspace_id=ws_id,
+                                    env=env,
+                                    snapshot=parsed_json,
+                                    max_tables=int(body.get("max_tables", 12)),
+                                    auto_run=bool(body.get("auto_run", True)),
+                                    actor=auth[1],
+                                    role=auth[0],
+                                )
+                                app.swarm.ensure_agents(ws_id)
+                                app.bus.publish("graph_updated", {"workspace_id": ws_id, "env": env})
+                                self._send_json(
+                                    {
+                                        "tick_imported": True,
+                                        "file": {"name": safe_fname, "path": str(dest.resolve()), "size_bytes": dest.stat().st_size, "ext": ".json"},
+                                        **tick_res,
+                                    },
+                                    status=201,
+                                )
+                                return
+
                         created_node = None
                         run_res = None
                         if body.get("create_node", False):
@@ -788,6 +819,42 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                         finally:
                             conn.close()
                         self._send_json({"db_path": str(db_path.resolve()), "tables": tables})
+                        return
+
+                    if sub == "import-tick":
+                        auth = self._require("edit")
+                        if not auth:
+                            return
+                        snap = body.get("snapshot") if isinstance(body.get("snapshot"), dict) else body
+                        if not is_tick_snapshot(snap):
+                            self._send_json({"error": "Invalid tick snapshot.json payload (missing overview.dialect or tables)."}, status=400)
+                            return
+                        target_ws_id = ws_id
+                        created_ws = None
+                        if body.get("create_workspace"):
+                            db_label = snap.get("overview", {}).get("database_name") or "tick_source"
+                            dialect_label = snap.get("overview", {}).get("dialect") or "db"
+                            ws_name = body.get("workspace_name") or f"tick: {db_label} ({dialect_label})"
+                            created_ws = app.store.create_workspace(
+                                name=ws_name,
+                                description=f"Imported from tick snapshot ({dialect_label}: {db_label})",
+                            )
+                            target_ws_id = created_ws["id"]
+                            app.swarm.ensure_agents(target_ws_id)
+
+                        res = import_tick_snapshot(
+                            store=app.store,
+                            engine=app.engine,
+                            workspace_id=target_ws_id,
+                            env=env,
+                            snapshot=snap,
+                            max_tables=int(body.get("max_tables", 12)),
+                            auto_run=bool(body.get("auto_run", True)),
+                            actor=auth[1],
+                            role=auth[0],
+                        )
+                        app.bus.publish("graph_updated", {"workspace_id": target_ws_id, "env": env})
+                        self._send_json({"tick_imported": True, "workspace": created_ws, **res}, status=201)
                         return
 
                     if sub == "import":

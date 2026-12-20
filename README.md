@@ -13,6 +13,7 @@
   - **External SQLite Database Connector**: discover tables and query any real local `.db` / `.sqlite` file on disk.
   - **REST / HTTP API Connector**: `GET`/`POST`, custom headers, and dotted JSON root path extraction (e.g. `data.items`).
   - **Live Webhook Receiver**: `POST /api/webhooks/<node_id>?trigger=1` with one-click test event push.
+  - **`tick` Discovery Importer (`snapshot.json` → 3D Factory)**: drop any `snapshot.json` produced by [`tick`](https://github.com/henrikbernard/tick) (`tick discover <db-or-lake> -o ./out`) onto the 3D floor — or run `./bin/pipe-gremlin import-tick snapshot.json --new-workspace` — to auto-build Bronze Extractors, Silver SQL Smelters (ERP semantic aliases, PK dedup, legacy dates), Quality Scanners, FK-joined Gold Star Marts, Recursive BOMs, and Governance PII/ITAR masking rules.
   - **Real Export Sinks**: write materialized Gold tables to downloadable `.csv`/`.json`/`.ndjson` artifacts, **external SQLite `.db` databases**, or **HTTP POST webhooks**.
   - Optional synthetic generators remain available as dev/test sources and starter reference templates.
 - **SQL Analytical Warehouse**:

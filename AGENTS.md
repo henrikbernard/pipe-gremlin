@@ -13,6 +13,7 @@ Pipe Gremlin is a zero-external-dependency, 3D Factorio-inspired data engineerin
 - `pipe_gremlin/db.py` — Thread-safe WAL-mode SQLite metadata store (`MetaStore`).
 - `pipe_gremlin/warehouse.py` — Per-environment SQLite analytical warehouses (`dev`/`staging`/`prod`), profiling, `EXPLAIN QUERY PLAN`, and atomic table/view swaps.
 - `pipe_gremlin/ingestion.py` — Real connectors (`file`, `sqlite`, `http`, `webhook`, inline `csv`/`json`) plus dev/test `synthetic` generators.
+- `pipe_gremlin/tick_importer.py` — Adapter importing [`tick`](https://github.com/henrikbernard/tick) `DiscoveryResult` `snapshot.json` into a full wired 3D medallion factory with contracts & PII governance.
 - `pipe_gremlin/python_runner.py` — Isolated subprocess Python transform runner with `Table` and `ctx` SDK.
 - `pipe_gremlin/quality.py` — Contract assertions (`not_null`, `unique`, `range`, `accepted_values`, `row_count`, `freshness`, `schema_match`, `custom_sql`) and `<node>__quarantine` tables.
 - `pipe_gremlin/engine.py` — Parallel topological DAG executor, `{{ ref('node') }}` expansion, sink exports (`json`, `csv`, `ndjson`, `sqlite`, `webhook`), and SSE `EventBus`.
