@@ -1,0 +1,55 @@
+# AGENTS.md
+
+Instructions for AI coding agents working in the **Pipe Gremlin** repository.
+
+## Project Overview
+
+Pipe Gremlin is a zero-external-dependency, 3D Factorio-inspired data engineering platform (SQL, isolated Python transforms, real file/SQLite/HTTP/Webhook ingestion, quality gates & quarantine, column-level lineage, PII governance/RBAC masking, multi-environment deployments, and 5 autonomous AI factory agents).
+
+## Architecture Map
+
+- `bin/pipe-gremlin` & `pipe_gremlin/__main__.py` — CLI (`serve`, `run`, `deploy`, `export`).
+- `pipe_gremlin/config.py` — Runtime paths (`data_dir`, `exports_dir`, `files_dir`) and env vars (`PIPE_GREMLIN_*`, optional `OPENAI_API_KEY` / `GEMINI_API_KEY`).
+- `pipe_gremlin/db.py` — Thread-safe WAL-mode SQLite metadata store (`MetaStore`).
+- `pipe_gremlin/warehouse.py` — Per-environment SQLite analytical warehouses (`dev`/`staging`/`prod`), profiling, `EXPLAIN QUERY PLAN`, and atomic table/view swaps.
+- `pipe_gremlin/ingestion.py` — Real connectors (`file`, `sqlite`, `http`, `webhook`, inline `csv`/`json`) plus dev/test `synthetic` generators.
+- `pipe_gremlin/python_runner.py` — Isolated subprocess Python transform runner with `Table` and `ctx` SDK.
+- `pipe_gremlin/quality.py` — Contract assertions (`not_null`, `unique`, `range`, `accepted_values`, `row_count`, `freshness`, `schema_match`, `custom_sql`) and `<node>__quarantine` tables.
+- `pipe_gremlin/engine.py` — Parallel topological DAG executor, `{{ ref('node') }}` expansion, sink exports (`json`, `csv`, `ndjson`, `sqlite`, `webhook`), and SSE `EventBus`.
+- `pipe_gremlin/scheduler.py` — Background 5-field cron & interval scheduler.
+- `pipe_gremlin/lineage.py` — SQL projection & Python AST column-level lineage and blast-radius analyzer.
+- `pipe_gremlin/governance.py` — Automated PII scanner and server-side dynamic RBAC masking.
+- `pipe_gremlin/deployment.py` — Multi-env snapshots, unified code diffs, pre-deploy static validation, promotion, and rollback.
+- `pipe_gremlin/agents.py` — 5 autonomous agents (`PATCH-01`, `TURBO-02`, `AEGIS-03`, `FORGE-04`, `GREMLIN-05`).
+- `pipe_gremlin/server.py` — Multi-threaded stdlib HTTP + SSE API server.
+- `pipe_gremlin/static/` — Frontend SPA (`index.html`, `styles.css`, ES modules under `js/`, vendored `vendor/three.min.js`, binary 3D models under `assets/models/*.glb`).
+- `blender/` — Native Blender `bpy` generator (`generate_factorio_assets.py`), zero-dependency glTF 2.0 compiler (`compile_glb_assets.py`), and wrapper (`build_with_blender.sh`).
+
+## Core Conventions & Invariants
+
+1. **Zero external runtime dependencies**: Backend must use Python 3.11+ stdlib only (`sqlite3`, `http.server`, `ast`, `subprocess`, `threading`, etc.). Frontend uses plain ES modules and the vendored `pipe_gremlin/static/vendor/three.min.js` (no build step or CDN calls).
+2. **SQLite view/table safety**: Always use `WarehouseManager._drop_existing_object` before replacing tables/views, and preserve `PRAGMA legacy_alter_table = ON` around atomic table renames so downstream views do not fail validation.
+3. **3D GLB mesh naming**: Every machine model in `pipe_gremlin/static/assets/models/*.glb` (except `conveyor_pylon.glb`) must expose named sub-meshes `part_rotor` (animated mechanical parts) and `part_core` (emissive status core) so `factory3d.js` animates them properly.
+4. **RBAC & PII masking**: Never bypass `apply_dynamic_masking` in preview, wire-tap, or SQL query endpoints; enforce `has_permission(role, perm)` on mutating routes.
+5. **No leaked local data or secrets**: Never commit `.pipe_gremlin_data/`, `*.db`, `.env`, API keys, absolute local home paths, or personal email addresses.
+
+## Verification Commands
+
+Run all checks before committing or opening a PR:
+
+```bash
+# 1. Full Python unit, integration, and live HTTP E2E test suite
+python3 -m unittest discover -s tests -v
+
+# 2. Frontend ES module syntax check
+for f in pipe_gremlin/static/js/*.js; do node --check "$f"; done
+
+# 3. Rebuild & verify 3D GLB assets (uses Blender if installed, else Python GLB compiler)
+./blender/build_with_blender.sh
+```
+
+## Testing Guidelines
+
+- Tests live in `tests/` using Python's built-in `unittest` (`test_engine.py`, `test_lineage_governance.py`, `test_deploy_agents.py`, `test_e2e_api.py`, `test_builder_and_3d.py`).
+- Always isolate test state inside `tempfile.TemporaryDirectory()` passed to `load_settings(...)` and bind test HTTP servers to port `0`.
+- When adding a new API endpoint, connector, agent capability, or 3D asset, add corresponding test coverage in `tests/`.
