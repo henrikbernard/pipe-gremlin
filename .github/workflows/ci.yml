@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate frontend JS ES modules
+        run: |
+          for f in pipe_gremlin/static/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Verify 3D GLB asset compiler
+        run: python3 blender/compile_glb_assets.py
+
+      - name: Run full Python test suite
+        run: python3 -m unittest discover -s tests -v

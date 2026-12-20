@@ -1,0 +1,31 @@
+# Contributing to Pipe Gremlin
+
+Thank you for your interest in contributing to Pipe Gremlin!
+
+## Development Setup
+
+Pipe Gremlin has **zero external runtime dependencies** — only Python 3.11+ is required (plus Node.js for optional JS syntax validation, and Blender 3.6+ if you want to edit native `.blend` 3D assets).
+
+```bash
+# Run the server locally
+./bin/pipe-gremlin serve --host 127.0.0.1 --port 8765
+
+# Run the full test suite
+python3 -m unittest discover -s tests -v
+
+# Check frontend ES module syntax
+for f in pipe_gremlin/static/js/*.js; do node --check "$f"; done
+```
+
+## Regenerating 3D Assets
+
+All 3D industrial machine models live in `pipe_gremlin/static/assets/models/*.glb`:
+
+- **With Blender installed:** `./blender/build_with_blender.sh` executes `blender/generate_factorio_assets.py` via `bpy` to generate `.blend` and `.glb` assets.
+- **Without Blender:** `./blender/build_with_blender.sh` automatically runs `blender/compile_glb_assets.py` to compile spec-compliant binary glTF 2.0 `.glb` files.
+
+## Pull Requests
+
+1. Keep changes focused and add unit/integration tests under `tests/`.
+2. Never commit runtime data (`.pipe_gremlin_data/`), API keys, or local paths.
+3. Ensure `python3 -m unittest discover -s tests -v` passes cleanly before opening a PR.

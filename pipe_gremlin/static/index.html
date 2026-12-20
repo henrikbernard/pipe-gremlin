@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PIPE GREMLIN // 3D Industrial Data Foundry OS</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/vendor/three.min.js"></script>
+</head>
+<body>
+  <div id="app" class="shell">
+    <!-- TOP COMMAND BAR -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" id="brand-home" title="Pipe Gremlin 3D Industrial Data Foundry">
+          <span class="brand-hex">⬡</span>
+          <div class="brand-text">
+            <span class="brand-name">PIPE GREMLIN</span>
+            <span class="brand-sub">3D FOUNDRY OS // 2026</span>
+          </div>
+        </div>
+        <div class="sse-pill" id="sse-indicator" title="Live Server-Sent Events Telemetry Link">
+          <span class="dot"></span>
+          <span id="sse-label">LIVE</span>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <select id="workspace-select" class="ctrl-select" title="Active Workspace"></select>
+        <button class="btn btn-cyan btn-sm" id="btn-new-blank" title="Create a clean blank 3D factory workspace to build your own real pipeline">
+          + New Factory
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btn-blueprint-modal" title="Load Starter Reference Templates or Manage Workspaces">
+          ◫ Templates
+        </button>
+
+        <div class="env-segmented" id="env-switcher" role="group" aria-label="Environment">
+          <button data-env="dev" class="env-btn active">DEV</button>
+          <button data-env="staging" class="env-btn">STAGING</button>
+          <button data-env="prod" class="env-btn">PROD</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="role-pill" title="Simulate RBAC Role & Dynamic PII Masking">
+          <span class="role-label">ROLE</span>
+          <select id="role-select" class="ctrl-select ctrl-select-compact">
+            <option value="admin">Admin</option>
+            <option value="engineer" selected>Engineer</option>
+            <option value="analyst">Analyst (PII Masked)</option>
+            <option value="viewer">Viewer (Read-Only)</option>
+          </select>
+        </div>
+
+        <button class="btn btn-agent btn-sm" id="btn-swarm-sweep" title="Dispatch PATCH-01, TURBO-02, AEGIS-03 across active factory">
+          ◈ Swarm Sweep
+        </button>
+
+        <button class="btn btn-primary" id="btn-run-factory" title="Execute Full Factory DAG (Ctrl+Enter)">
+          ▶ Execute Factory
+        </button>
+
+        <button class="btn btn-ghost btn-sm" id="btn-cmd-palette" title="Command Palette (Ctrl+K)">
+          ⌘K
+        </button>
+
+        <button class="btn btn-ghost btn-sm alert-bell" id="btn-alerts-jump" title="Open Alerts & Incidents">
+          ⚑ <span id="topbar-alert-count" class="badge badge-muted">0</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- MAIN BODY -->
+    <div class="workspace-body">
+      <!-- LEFT NAVIGATION RAIL -->
+      <nav class="nav-rail" id="nav-rail" aria-label="Platform Modules">
+        <button class="nav-item active" data-view="factory" title="3D Factory Floor (Build & Wire DAG)">
+          <span class="nav-icon">⬡</span>
+          <span class="nav-lbl">3D Floor</span>
+        </button>
+        <button class="nav-item" data-view="orchestrator" title="Orchestrator, Runs, Gantt & Schedules">
+          <span class="nav-icon">⏱</span>
+          <span class="nav-lbl">Runs</span>
+        </button>
+        <button class="nav-item" data-view="sql" title="Ad-Hoc SQL Workbench & Query Plan">
+          <span class="nav-icon">⌘</span>
+          <span class="nav-lbl">SQL</span>
+        </button>
+        <button class="nav-item" data-view="lineage" title="Column-Level Lineage & Blast Radius">
+          <span class="nav-icon">⑂</span>
+          <span class="nav-lbl">Lineage</span>
+        </button>
+        <button class="nav-item" data-view="observability" title="Observability, Metrics, Alerts & Logs">
+          <span class="nav-icon">∿</span>
+          <span class="nav-lbl">Observe</span>
+        </button>
+        <button class="nav-item" data-view="governance" title="Data Catalog, PII Masking & Audit Trail">
+          <span class="nav-icon">❖</span>
+          <span class="nav-lbl">Govern</span>
+        </button>
+        <button class="nav-item" data-view="deployments" title="Environments, Diffs, Releases & Rollback">
+          <span class="nav-icon">⇪</span>
+          <span class="nav-lbl">Deploy</span>
+        </button>
+        <button class="nav-item" data-view="agents" title="Autonomous AI Agent Swarm & FORGE-04">
+          <span class="nav-icon">◈</span>
+          <span class="nav-lbl">Swarm</span>
+        </button>
+      </nav>
+
+      <!-- PRIMARY STAGE -->
+      <main class="stage" id="main-stage">
+        <!-- VIEW 1: 3D / 2D FACTORY FLOOR -->
+        <section class="view active" id="view-factory">
+          <div class="factory-layout">
+            <!-- LEFT MACHINE FOUNDRY & BUILDER PALETTE -->
+            <aside class="palette" id="machine-palette">
+              <div class="palette-section">
+                <div class="palette-heading">REAL DATA INGEST</div>
+                <input type="file" id="real-file-input" class="hidden" multiple accept=".csv,.tsv,.json,.ndjson,.jsonl,.db,.sqlite,.sqlite3" />
+                <button class="btn btn-primary btn-xs" id="btn-upload-file" style="width:100%;margin-bottom:5px" title="Upload CSV, TSV, JSON, NDJSON, or SQLite .db file onto the factory floor">
+                  ⤒ Upload CSV / JSON / DB
+                </button>
+                <div class="palette-btn-grid">
+                  <button class="btn btn-ghost btn-xs" id="btn-add-sqlite" title="Connect a local SQLite database file">🗄 SQLite DB</button>
+                  <button class="btn btn-ghost btn-xs" id="btn-add-http" title="Connect a live REST / JSON API">🌐 REST API</button>
+                  <button class="btn btn-ghost btn-xs" id="btn-add-webhook" title="Create a live Webhook receiver endpoint">⚡ Webhook</button>
+                  <button class="btn btn-ghost btn-xs" id="btn-add-inline-csv" title="Paste custom CSV/JSON directly">✎ Paste CSV</button>
+                </div>
+              </div>
+
+              <div class="palette-section">
+                <div class="palette-heading">BUILD 3D MACHINES</div>
+                <div class="palette-sub">Click to stamp (keys 1–5) or drag</div>
+                <div class="machine-list">
+                  <button class="machine-card type-ingestion" data-add-type="ingestion" draggable="true">
+                    <span class="mc-glyph">⬇</span>
+                    <div class="mc-meta">
+                      <strong>Extractor Drill <span class="hk">1</span></strong>
+                      <span>File / SQLite / API / Hook</span>
+                    </div>
+                  </button>
+                  <button class="machine-card type-sql" data-add-type="sql" draggable="true">
+                    <span class="mc-glyph">⚙</span>
+                    <div class="mc-meta">
+                      <strong>SQL Smelter <span class="hk">2</span></strong>
+                      <span>Table / View / Incremental</span>
+                    </div>
+                  </button>
+                  <button class="machine-card type-python" data-add-type="python" draggable="true">
+                    <span class="mc-glyph">λ</span>
+                    <div class="mc-meta">
+                      <strong>Python Refinery <span class="hk">3</span></strong>
+                      <span>Isolated ML / Transform</span>
+                    </div>
+                  </button>
+                  <button class="machine-card type-quality" data-add-type="quality" draggable="true">
+                    <span class="mc-glyph">✓</span>
+                    <div class="mc-meta">
+                      <strong>Quality Scanner <span class="hk">4</span></strong>
+                      <span>Contracts & Quarantine</span>
+                    </div>
+                  </button>
+                  <button class="machine-card type-sink" data-add-type="sink" draggable="true">
+                    <span class="mc-glyph">⇪</span>
+                    <div class="mc-meta">
+                      <strong>Export Silo <span class="hk">5</span></strong>
+                      <span>CSV / JSON / SQLite / Push</span>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              <div class="palette-section">
+                <div class="palette-heading">CONSTRUCTION TOOLS</div>
+                <button class="btn btn-cyan btn-xs" id="btn-wire-mode" style="width:100%;margin-bottom:5px" title="Click source machine then target machine to build a 3D conveyor belt (Key: C)">
+                  ⛓ Wire Conveyor Belt (C)
+                </button>
+                <div class="palette-btn-grid">
+                  <button class="btn btn-ghost btn-xs active" id="btn-mode-3d">🧊 3D View</button>
+                  <button class="btn btn-ghost btn-xs" id="btn-mode-2d">▦ 2D Map</button>
+                  <button class="btn btn-ghost btn-xs" id="btn-fit-view">⊡ Fit Floor</button>
+                  <button class="btn btn-ghost btn-xs" id="btn-auto-layout">⊞ Auto-Align</button>
+                  <button class="btn btn-ghost btn-xs active" id="btn-toggle-packets">● Cargo</button>
+                  <button class="btn btn-ghost btn-xs active" id="btn-toggle-drones">◈ Drones</button>
+                </div>
+              </div>
+
+              <div class="palette-section">
+                <div class="palette-heading">CHAOS DRILL (GREMLIN-05)</div>
+                <div class="palette-chaos">
+                  <button class="btn btn-danger-soft btn-xs" id="btn-chaos-drift">⚡ Inject Schema Drift</button>
+                  <button class="btn btn-warn-soft btn-xs" id="btn-chaos-dirty">☣ Inject Dirty Burst</button>
+                </div>
+              </div>
+
+              <div class="palette-section palette-legend">
+                <div class="palette-hint">
+                  <strong>3D Controls:</strong> Left-drag machine to move · Right-drag to orbit · WASD/Arrows pan · Q/E rotate · Drop CSV/JSON/DB files directly on floor!
+                </div>
+              </div>
+            </aside>
+
+            <!-- CENTER LIVING 3D / 2D VIEWPORT -->
+            <div class="canvas-wrap" id="canvas-wrap">
+              <!-- 3D THREE.JS FOUNDRY VIEWPORT -->
+              <div id="factory-3d-wrap" class="factory-3d-wrap">
+                <div id="label-3d-layer" class="label-3d-layer"></div>
+              </div>
+
+              <!-- OPTIONAL 2D SCHEMATIC CANVAS -->
+              <canvas id="factory-canvas" class="hidden"></canvas>
+
+              <!-- DROP REAL FILE OVERLAY -->
+              <div class="drop-overlay">
+                <div class="drop-box">⤒ DROP CSV / JSON / NDJSON / SQLITE FILE ONTO 3D FOUNDRY FLOOR</div>
+              </div>
+
+              <!-- LIVE BUILD / WIRE MODE BANNER -->
+              <div id="build-banner" class="build-banner hidden"></div>
+
+              <!-- FLOATING CANVAS HUD TOP -->
+              <div class="canvas-hud-top">
+                <div class="hud-chip">
+                  <span class="hud-k">MACHINES</span>
+                  <span class="hud-v" id="hud-node-count">0</span>
+                </div>
+                <div class="hud-chip">
+                  <span class="hud-k">BELTS</span>
+                  <span class="hud-v" id="hud-edge-count">0</span>
+                </div>
+                <div class="hud-chip">
+                  <span class="hud-k">MATERIALIZED</span>
+                  <span class="hud-v" id="hud-row-count">0 rows</span>
+                </div>
+                <div class="hud-chip">
+                  <span class="hud-k">LAST RUN</span>
+                  <span class="hud-v" id="hud-last-run">—</span>
+                </div>
+              </div>
+
+              <!-- FLOATING CAMERA & ZOOM CONTROLS -->
+              <div class="canvas-hud-zoom">
+                <button class="btn btn-ghost btn-xs cam-preset active" data-cam="iso" title="Isometric Factorio Angle">ISO</button>
+                <button class="btn btn-ghost btn-xs cam-preset" data-cam="hero" title="Low Hero Industrial Angle">HERO</button>
+                <button class="btn btn-ghost btn-xs cam-preset" data-cam="top" title="Top-Down Blueprint Angle">TOP</button>
+                <div class="divider-v" style="height:14px"></div>
+                <button class="btn btn-ghost btn-xs" id="btn-zoom-out">−</button>
+                <span id="hud-zoom-pct" class="mono">100%</span>
+                <button class="btn btn-ghost btn-xs" id="btn-zoom-in">+</button>
+              </div>
+            </div>
+
+            <!-- RIGHT WORKBENCH INSPECTOR -->
+            <aside class="inspector" id="inspector-panel">
+              <!-- Dynamically rendered by inspector.js -->
+            </aside>
+          </div>
+        </section>
+
+        <!-- VIEW 2..8: FULL PLATFORM MODULES -->
+        <section class="view" id="view-orchestrator"></section>
+        <section class="view" id="view-sql"></section>
+        <section class="view" id="view-lineage"></section>
+        <section class="view" id="view-observability"></section>
+        <section class="view" id="view-governance"></section>
+        <section class="view" id="view-deployments"></section>
+        <section class="view" id="view-agents"></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL OVERLAY -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-dialog" class="modal-dialog"></div>
+  </div>
+
+  <!-- COMMAND PALETTE -->
+  <div id="cmd-backdrop" class="modal-backdrop hidden">
+    <div class="cmd-palette">
+      <input id="cmd-input" class="cmd-input" placeholder="Search machines, jump to modules, run factory, or ask FORGE-04..." autocomplete="off" />
+      <div id="cmd-results" class="cmd-results"></div>
+    </div>
+  </div>
+
+  <!-- TOAST STACK -->
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,43 @@
+# Pipe Gremlin runtime data, uploaded datasets & exports
+.pipe_gremlin_data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Blender local outputs & backups
+blender/out/
+*.blend1
+*.blend2
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# AI / editor / OS artifacts
+.gemini/
+.claude/
+.cursor/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
