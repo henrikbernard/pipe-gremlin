@@ -1,0 +1,111 @@
+// What the state of a machine means, and what the gremlin has to say about it.
+
+import type { Check, CheckState, NodeState, Project, ProjectNode, Run, States } from "./api";
+import { count, rowsText } from "./flow";
+
+export type Health = "idle" | "working" | "good" | "unchecked" | "warning" | "bad" | "blocked" | "changed";
+
+export const HEALTH_TEXT: Record<Health, string> = {
+  idle: "Not built yet",
+  working: "Working",
+  good: "Built",
+  unchecked: "Built, not checked yet",
+  warning: "Built, with warnings",
+  bad: "Broken",
+  blocked: "Waiting for another machine",
+  changed: "Changed since it was built",
+};
+
+export function failedChecks(node: ProjectNode, state?: NodeState): { check: Check; result: CheckState }[] {
+  return node.checks.flatMap((check) => {
+    const result = state?.checks[check.id];
+    return result?.status === "failed" ? [{ check, result }] : [];
+  });
+}
+
+export function healthOf(node: ProjectNode, state?: NodeState): Health {
+  if (state?.status === "queued" || state?.status === "running") return "working";
+  if (node.error || state?.status === "error") return "bad";
+  if (state?.status === "skipped") return "blocked";
+  if (state?.status === "changed") return "changed";
+  if (state?.status !== "built") return "idle";
+  const results = node.checks.map((c) => state.checks[c.id]);
+  if (results.some((r) => r?.stops)) return "bad";
+  if (results.some((r) => r?.status === "running")) return "working";
+  if (results.some((r) => r?.status === "failed" || r?.status === "error")) return "warning";
+  return results.every((r) => r?.status === "passed") ? "good" : "unchecked";
+}
+
+/** Broken machines first in the order data flows, so the cause comes before its consequences. */
+export function problems(project: Project, states: States): ProjectNode[] {
+  const of = (health: Health) => project.nodes.filter((n) => healthOf(n, states[n.id]) === health);
+  return [...of("bad"), ...of("warning")];
+}
+
+/** What a check is looking for, in words. */
+export function checkText(check: Check): string {
+  const column = check.column ?? "this table";
+  switch (check.name) {
+    case "not_null":
+      return `${column} is never empty`;
+    case "unique":
+      return `${column} is never repeated`;
+    case "accepted_values":
+      return `${column} only has known values`;
+    case "relationships":
+      return `${column} always has a match`;
+    default:
+      return check.column ? `${check.name} on ${column}` : check.name;
+  }
+}
+
+export function failureText(check: Check, failures: number): string {
+  const column = check.column ?? "";
+  const rows = rowsText(failures);
+  const have = failures === 1 ? "has" : "have";
+  switch (check.name) {
+    case "not_null":
+      return `${rows} ${have} no ${column}`;
+    case "unique":
+      return failures === 1 ? `1 ${column} appears more than once` : `${count(failures)} values of ${column} appear more than once`;
+    case "accepted_values":
+      return failures === 1 ? `${column} has 1 unknown value` : `${column} has ${count(failures)} unknown values`;
+    case "relationships":
+      return `${rows} ${have} a ${column} that matches nothing`;
+    default:
+      return `${check.name} found ${rows}`;
+  }
+}
+
+export interface Remark {
+  text: string;
+  /** The machine this is about. */
+  node?: string;
+}
+
+export function remark(project: Project, states: States, run: Run, index = 0): Remark {
+  const found = problems(project, states);
+  const anything = project.nodes.some((n) => (states[n.id]?.status ?? "new") !== "new");
+  if (run.running) return { text: `${run.done} of ${run.total} steps done.` };
+  if (project.nodes.length === 0) return { text: "This project has no models yet, so there's nothing to walk through." };
+  if (!anything && !found.length) return { text: "Nothing has run yet. Press R to start the factory." };
+  const node = found[index % Math.max(1, found.length)];
+  if (node) {
+    const state = states[node.id];
+    const failed = failedChecks(node, state);
+    const worst = failed.find((f) => f.result.stops) ?? failed[0];
+    const more = found.length > 1 ? ` (${(index % found.length) + 1} of ${found.length})` : "";
+    const why = worst ? failureText(worst.check, worst.result.failures ?? 0) : node.error || state?.status === "error" ? "it can't be built" : "a check couldn't run";
+    return { node: node.id, text: `${node.name}: ${why}.${more}` };
+  }
+  const changed = project.nodes.find((n) => states[n.id]?.status === "changed");
+  if (changed) return { node: changed.id, text: `${changed.name} has changed since it was built. Press R to rebuild.` };
+  const waiting = project.nodes.filter((n) => states[n.id]?.status !== "built").length;
+  if (waiting) return { text: `${waiting === 1 ? "1 machine hasn't" : `${count(waiting)} machines haven't`} been built yet. Press R to run the factory.` };
+  const checks = project.nodes.flatMap((n) => n.checks.map((c) => states[n.id]?.checks[c.id]?.status));
+  const passed = checks.filter((status) => status === "passed").length;
+  const unchecked = checks.length - passed;
+  if (unchecked) return { text: `Everything is built, but ${unchecked === 1 ? "1 check hasn't" : `${count(unchecked)} checks haven't`} run yet. Press R to run the factory.` };
+  if (!passed) return { text: "Everything is built. This project has no checks, so I can't say if the data is right." };
+  return { text: `Everything is built and ${passed === 1 ? "1 check" : `${count(passed)} checks`} passed.` };
+}

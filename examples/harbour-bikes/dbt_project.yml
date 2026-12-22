@@ -1,0 +1,17 @@
+name: harbour_bikes
+version: "1.0.0"
+profile: harbour_bikes
+model-paths: [models]
+seed-paths: [seeds]
+macro-paths: [macros]
+test-paths: [tests]
+
+vars:
+  long_trip_minutes: 45
+
+models:
+  harbour_bikes:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

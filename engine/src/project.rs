@@ -1,0 +1,1100 @@
+//! Reads a dbt project from disk and works out what to build, in which order.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde_json::{Map, Value as Json};
+use walkdir::WalkDir;
+
+use crate::jinja::{Jinja, NOT_YET, Relation, Seen, Target, quote_ident, quote_text, render_profile_text};
+
+/// The catalog name of Gremlin's own database, .gremlin/workshop.duckdb.
+pub const WORKSHOP: &str = "workshop";
+/// Where the workshop keeps the results of earlier runs.
+pub const NOTEBOOK: &str = "_gremlin";
+/// Ephemeral models are pasted into each other, so their SQL can grow beyond all reason.
+const MAX_SQL: usize = 2_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Source,
+    Seed,
+    View,
+    Table,
+    Incremental,
+    /// Never stored: its SQL is pasted into the models that use it.
+    Ephemeral,
+    /// Something outside the project that uses the data, such as a dashboard.
+    Exposure,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Node {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
+    pub file: Option<String>,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub parents: Vec<String>,
+    pub checks: Vec<Check>,
+    pub columns: BTreeMap<String, String>,
+    /// Why this node can't be built, if we already know.
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub relation: Option<Relation>,
+    #[serde(skip)]
+    pub raw: String,
+    #[serde(skip)]
+    pub compiled: String,
+    /// The SQL for later runs of an incremental model, or why there is none.
+    #[serde(skip)]
+    pub compiled_next: Option<Result<String, String>>,
+    #[serde(skip)]
+    pub config: Map<String, Json>,
+    #[serde(skip)]
+    pub path: PathBuf,
+    /// Changes whenever a rebuild would give a different result.
+    #[serde(skip)]
+    pub fingerprint: String,
+    /// Changes whenever there is something else to read here, even if a rebuild gives the same.
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Check {
+    pub id: String,
+    pub name: String,
+    pub column: Option<String>,
+    /// False for checks that only warn.
+    #[serde(skip)]
+    pub blocking: bool,
+    #[serde(skip)]
+    pub needs: Vec<String>,
+    #[serde(skip)]
+    pub sql: Result<String, String>,
+}
+
+impl Check {
+    /// True when Gremlin can't do this check yet, although dbt can.
+    pub fn unsupported(&self) -> bool {
+        self.sql.as_ref().is_err_and(|why| why.contains(NOT_YET))
+    }
+
+    pub fn fingerprint(&self) -> String {
+        hash(&[self.sql.as_deref().unwrap_or_default(), if self.blocking { "error" } else { "warn" }])
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub engine: String,
+    pub target: String,
+    pub schema: String,
+    /// Existing DuckDB files to read sources from. Always opened read-only.
+    pub databases: Vec<(String, PathBuf)>,
+    /// The database that sources are in when they don't name one.
+    pub main: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Project {
+    pub name: String,
+    pub target: String,
+    /// Parents always come before children.
+    pub nodes: Vec<Node>,
+    /// Parts of the project that Gremlin noticed but can't use yet.
+    pub notices: Vec<String>,
+    #[serde(skip)]
+    pub databases: Vec<(String, PathBuf)>,
+}
+
+impl Project {
+    pub fn node(&self, id: &str) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn load(root: &Path) -> Result<Self> {
+        Loader::new(root)?.load()
+    }
+}
+
+struct Loader {
+    root: PathBuf,
+    name: String,
+    yml: Json,
+    profile: Profile,
+    jinja: Jinja,
+    notices: Vec<String>,
+    /// Why a setting couldn't be read, until someone picks it up with `take_trouble`.
+    trouble: Option<String>,
+}
+
+impl Loader {
+    fn new(root: &Path) -> Result<Self> {
+        let file = root.join("dbt_project.yml");
+        if !file.exists() {
+            bail!("{} has no dbt_project.yml, so it isn't a dbt project", root.display());
+        }
+        let yml = read_yaml(&file)?;
+        let name = text(&yml["name"]).context("dbt_project.yml has no name")?;
+        let mut notices = Vec::new();
+        let profile_name = text(&yml["profile"]).unwrap_or_else(|| name.clone());
+        let profile = read_profile(root, &profile_name, &mut notices)?;
+        let vars = project_vars(&yml["vars"], &name);
+        let target = Target { name: profile.target.clone(), schema: profile.schema.clone(), database: WORKSHOP.into() };
+        let jinja = Jinja::new(&name, &target, vars);
+        Ok(Self { root: root.into(), name, yml, profile, jinja, notices, trouble: None })
+    }
+
+    fn load(mut self) -> Result<Project> {
+        let macros = self.files("macro-paths", "macros", "sql")?;
+        let mut macro_files = Vec::new();
+        for path in macros.iter().chain(&self.generic_check_files()?) {
+            macro_files.push((self.relative(path), read(path)?));
+        }
+        for (path, why) in self.jinja.add_macros(macro_files) {
+            self.notices.push(format!("{path} was skipped. {why}"));
+        }
+        if self.root.join("packages.yml").exists() || self.root.join("dependencies.yml").exists() {
+            self.notices.push("dbt packages aren't loaded yet. Models that use one show an error.".into());
+        }
+
+        let mut props = Props::default();
+        for path in self.yaml_files()? {
+            let yml = read_yaml(&path)?;
+            props.add(yml, &self.relative(&path), &mut self.notices);
+        }
+
+        let mut nodes = self.sources(&props)?;
+        nodes.extend(self.seeds(&props)?);
+        nodes.extend(self.models(&props)?);
+        nodes.extend(self.exposures(&props));
+        self.link(&mut nodes)?;
+        let mut nodes = sort(nodes)?;
+        self.compile(&mut nodes);
+        self.checks(&mut nodes, &props)?;
+        for node in &mut nodes {
+            node.fingerprint = fingerprint(node);
+            node.revision = hash(&[&node.fingerprint, &node.raw]);
+        }
+        self.notices.sort();
+        self.notices.dedup();
+        Ok(Project { name: self.name, target: self.profile.target, nodes, notices: self.notices, databases: self.profile.databases })
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+    }
+
+    fn folders(&self, key: &str, default: &str) -> Vec<PathBuf> {
+        let listed = self.yml[key].as_array().map(|a| a.iter().filter_map(text).collect::<Vec<_>>());
+        listed.unwrap_or_else(|| vec![default.into()]).iter().map(|p| self.root.join(p)).collect()
+    }
+
+    fn files(&self, key: &str, default: &str, extension: &str) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for folder in self.folders(key, default) {
+            found.extend(walk(&folder, &[extension])?);
+        }
+        Ok(found)
+    }
+
+    fn yaml_files(&self) -> Result<Vec<PathBuf>> {
+        let mut found = BTreeSet::new();
+        for (key, default) in [
+            ("model-paths", "models"),
+            ("seed-paths", "seeds"),
+            ("test-paths", "tests"),
+            ("snapshot-paths", "snapshots"),
+            ("macro-paths", "macros"),
+        ] {
+            for folder in self.folders(key, default) {
+                found.extend(walk(&folder, &["yml", "yaml"])?);
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
+    fn generic_check_files(&self) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for folder in self.folders("test-paths", "tests") {
+            found.extend(walk(&folder.join("generic"), &["sql"])?);
+        }
+        Ok(found)
+    }
+
+    /// Settings from dbt_project.yml, from the general to the specific folder.
+    fn folder_config(&mut self, section: &str, folders: &[PathBuf], path: &Path) -> Map<String, Json> {
+        let mut config = Map::new();
+        let mut level = self.yml[section].clone();
+        collect_config(&level, &mut config);
+        let steps = std::iter::once(self.name.clone()).chain(inside(path, folders));
+        for step in steps {
+            level = level[&step].clone();
+            if level.is_null() {
+                break;
+            }
+            collect_config(&level, &mut config);
+        }
+        self.render_config(&mut config);
+        config
+    }
+
+    /// Settings in .yml files may contain Jinja. As in dbt, "{{ 1 == 1 }}" is then a real true.
+    fn render_config(&mut self, config: &mut Map<String, Json>) {
+        for (key, value) in config.iter_mut() {
+            let Some(raw) = value.as_str().filter(|s| s.contains("{{") || s.contains("{%")) else { continue };
+            // Hooks are SQL for later, so dbt doesn't read them here either.
+            if key.ends_with("hook") {
+                continue;
+            }
+            match self.jinja.text(raw) {
+                Ok(rendered) => {
+                    *value = match rendered.as_str() {
+                        "true" | "True" => true.into(),
+                        "false" | "False" => false.into(),
+                        text => text.parse::<i64>().map_or_else(|_| text.into(), Json::from),
+                    }
+                }
+                // Going on with the raw text could switch off a setting that protects data.
+                Err(why) => drop(self.trouble.get_or_insert(format!("The setting '{key}' can't be read. {why}"))),
+            }
+        }
+    }
+
+    fn take_trouble(&mut self) -> Option<String> {
+        self.trouble.take()
+    }
+
+    fn merge_props(&mut self, config: &mut Map<String, Json>, prop: Option<&Json>) {
+        let mut own = prop.and_then(|p| p["config"].as_object()).cloned().unwrap_or_default();
+        self.render_config(&mut own);
+        for (key, value) in &own {
+            put_config(config, key, value);
+        }
+    }
+
+    fn sources(&mut self, props: &Props) -> Result<Vec<Node>> {
+        let mut nodes = Vec::new();
+        for (source, file) in &props.sources {
+            let Some(group) = text(&source["name"]) else { continue };
+            for table in source["tables"].as_array().into_iter().flatten() {
+                let Some(name) = text(&table["name"]) else { continue };
+                if setting(table, "enabled").or(setting(source, "enabled")) == Some(&Json::Bool(false)) {
+                    continue;
+                }
+                let mut unreadable = None;
+                let mut render = |v: Option<String>| {
+                    v.map(|raw| {
+                        self.jinja.text(&raw).unwrap_or_else(|why| {
+                            unreadable.get_or_insert(why);
+                            raw
+                        })
+                    })
+                };
+                let schema = render(text(&source["schema"])).unwrap_or_else(|| group.clone());
+                let identifier = render(text(&table["identifier"])).unwrap_or_else(|| name.clone());
+                let location = [table, source].into_iter().find_map(|level| {
+                    let meta = setting(level, "meta")?;
+                    text(&meta["external_location"])
+                });
+                let mut error = None;
+                let relation = if let Some(location) = render(location) {
+                    let place = location.replace("{name}", &name).replace("{identifier}", &identifier).replace("{schema}", &schema);
+                    let quoted = place.contains('(') || place.starts_with('\'');
+                    Relation { database: String::new(), schema, name: identifier, sql: if quoted { place } else { quote_text(&place) } }
+                } else {
+                    let database = render(text(&source["database"])).or_else(|| self.profile.main.clone());
+                    let known = |name: &String| self.profile.databases.iter().any(|(alias, _)| alias.eq_ignore_ascii_case(name));
+                    if !database.as_ref().is_some_and(known) {
+                        error = Some(match (self.profile.engine.as_str(), &database) {
+                            ("", _) => "No dbt profile was found, so Gremlin doesn't know where this table lives.".into(),
+                            ("duckdb", Some(name)) => format!("profiles.yml has no database called '{name}'"),
+                            ("duckdb", None) => {
+                                "The database in profiles.yml is in memory, so it holds no tables. Set 'database' on this source.".into()
+                            }
+                            (other, _) => format!("This table lives in {other}. Gremlin can only read DuckDB databases and files so far."),
+                        });
+                    }
+                    Relation::table(&database.unwrap_or_default(), &schema, &identifier)
+                };
+                self.jinja.add_source(&group, &name, relation.clone());
+                nodes.push(Node {
+                    description: text(&table["description"]).or(text(&source["description"])).unwrap_or_default(),
+                    file: Some(file.clone()),
+                    columns: columns(table),
+                    error: unreadable.or(error),
+                    relation: Some(relation),
+                    ..blank(format!("source.{group}.{name}"), format!("{group}.{name}"), Kind::Source)
+                });
+            }
+        }
+        Ok(nodes)
+    }
+
+    fn seeds(&mut self, props: &Props) -> Result<Vec<Node>> {
+        let folders = self.folders("seed-paths", "seeds");
+        let mut nodes = Vec::new();
+        for path in self.files("seed-paths", "seeds", "csv")? {
+            let name = stem(&path);
+            let mut config = self.folder_config("seeds", &folders, &path);
+            let prop = props.named.get(&name);
+            self.merge_props(&mut config, prop);
+            let trouble = self.take_trouble();
+            if config.get("enabled") == Some(&Json::Bool(false)) {
+                continue;
+            }
+            let relation = self.place(&name, "seed", &path, &folders, &config);
+            let mut node = blank(format!("seed.{name}"), name, Kind::Seed);
+            node.error = trouble.or(relation.as_ref().err().cloned());
+            node.relation = relation.ok();
+            node.describe(prop);
+            node.tags = tags(&config);
+            node.file = Some(self.relative(&path));
+            // The contents stay on disk, but editing the file must mark the seed as changed.
+            let meta = fs::metadata(&path)?;
+            node.raw = format!("{}:{:?}", meta.len(), meta.modified().ok());
+            node.path = path;
+            node.config = config;
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
+
+    fn models(&mut self, props: &Props) -> Result<Vec<Node>> {
+        let folders = self.folders("model-paths", "models");
+        let python = self.files("model-paths", "models", "py")?.len();
+        if python > 0 {
+            self.notices.push(format!("{python} Python model(s) were skipped. Gremlin only runs SQL models so far."));
+        }
+        let mut nodes = Vec::new();
+        for path in self.files("model-paths", "models", "sql")? {
+            let name = stem(&path);
+            let raw = read(&path)?;
+            let (seen, mut error) = self.jinja.scan(&raw);
+            let mut config = self.folder_config("models", &folders, &path);
+            let prop = props.named.get(&name);
+            self.merge_props(&mut config, prop);
+            if let Some(why) = self.take_trouble() {
+                error.get_or_insert(why);
+            }
+            let mut all_tags = tags(&config);
+            all_tags.extend(tags(&seen.config));
+            config.extend(seen.config.clone());
+            if config.get("enabled") == Some(&Json::Bool(false)) {
+                continue;
+            }
+            let kind = match config.get("materialized").and_then(Json::as_str).unwrap_or("view") {
+                "view" => Kind::View,
+                "table" => Kind::Table,
+                "incremental" => Kind::Incremental,
+                "ephemeral" => Kind::Ephemeral,
+                other => {
+                    error.get_or_insert(format!("Gremlin can't build '{other}' models yet"));
+                    Kind::Table
+                }
+            };
+            if kind == Kind::Incremental
+                && let Some(why) = unsupported_incremental(&config)
+            {
+                error.get_or_insert(why);
+            }
+            for hook in ["pre_hook", "post_hook", "pre-hook", "post-hook"] {
+                if config.contains_key(hook) {
+                    self.notices.push("Hooks (pre_hook and post_hook) are ignored.".into());
+                }
+            }
+            let relation = self.place(&name, "model", &path, &folders, &config);
+            if let Err(why) = &relation {
+                error.get_or_insert(why.clone());
+            }
+            let mut node = blank(format!("model.{name}"), name, kind);
+            node.describe(prop);
+            node.parents = parent_names(&seen);
+            node.relation = relation.ok();
+            node.error = error;
+            node.tags = all_tags;
+            node.file = Some(self.relative(&path));
+            node.raw = raw;
+            node.path = path;
+            node.config = config;
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
+
+    fn exposures(&mut self, props: &Props) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        for (exposure, file) in &props.exposures {
+            let Some(name) = text(&exposure["name"]) else { continue };
+            let mut parents = Vec::new();
+            for wanted in exposure["depends_on"].as_array().into_iter().flatten().filter_map(text) {
+                parents.extend(parent_names(&self.jinja.scan(&format!("{{{{ {wanted} }}}}")).0));
+            }
+            nodes.push(Node {
+                description: text(&exposure["description"]).unwrap_or_default(),
+                file: Some(file.clone()),
+                parents,
+                ..blank(format!("exposure.{name}"), text(&exposure["label"]).unwrap_or(name), Kind::Exposure)
+            });
+        }
+        nodes
+    }
+
+    /// Where a model or seed goes, honouring a project's own generate_schema_name macro.
+    fn place(&mut self, name: &str, kind: &str, path: &Path, folders: &[PathBuf], config: &Map<String, Json>) -> Result<Relation, String> {
+        let custom = config.get("schema").and_then(text);
+        let alias = config.get("alias").and_then(text).unwrap_or_else(|| name.to_string());
+        let schema = if self.jinja.has_macro("generate_schema_name") {
+            let node = serde_json::json!({
+                "name": name,
+                "alias": alias,
+                "resource_type": kind,
+                "package_name": self.name,
+                "original_file_path": self.relative(path),
+                "path": path.strip_prefix(folders.iter().find(|f| path.starts_with(f)).unwrap_or(&self.root)).unwrap_or(path).to_string_lossy(),
+                "fqn": std::iter::once(self.name.clone()).chain(inside(path, folders)).collect::<Vec<_>>(),
+                "tags": tags(config),
+                "config": config,
+            });
+            let custom = custom.map_or(Json::Null, Json::String);
+            self.jinja
+                .text(&format!("{{{{ generate_schema_name({}, {}) }}}}", jinja_literal(&custom), jinja_literal(&node)))?
+                .trim()
+                .to_string()
+        } else {
+            match custom {
+                Some(custom) => format!("{}_{}", self.profile.schema, custom.trim()),
+                None => self.profile.schema.clone(),
+            }
+        };
+        if schema.eq_ignore_ascii_case(NOTEBOOK) {
+            return Err(format!("The schema '{NOTEBOOK}' is where Gremlin keeps its own notes. Pick another one."));
+        }
+        Ok(Relation::table(WORKSHOP, &schema, &alias))
+    }
+
+    /// Turns the names that files mention into node ids.
+    fn link(&mut self, nodes: &mut [Node]) -> Result<()> {
+        let mut ids = HashMap::new();
+        let mut places = HashMap::new();
+        for node in nodes.iter() {
+            let key = if node.kind == Kind::Source { node.id.clone() } else { node.name.clone() };
+            if node.kind == Kind::Exposure {
+                continue;
+            }
+            if ids.insert(key, node.id.clone()).is_some() {
+                bail!("Two models or seeds are called '{}'. Names must be unique in a dbt project.", node.name);
+            }
+            if let (Some(relation), false) = (&node.relation, matches!(node.kind, Kind::Source | Kind::Ephemeral))
+                && let Some(other) = places.insert(relation.sql.to_lowercase(), node.name.clone())
+            {
+                bail!("'{other}' and '{}' would both be written to {}.", node.name, relation.sql);
+            }
+        }
+        for node in nodes.iter_mut() {
+            let mut linked = Vec::new();
+            for wanted in &node.parents {
+                match ids.get(wanted) {
+                    Some(id) if *id == node.id => {
+                        node.error.get_or_insert(format!("'{}' refers to itself", node.name));
+                    }
+                    Some(id) if !linked.contains(id) => linked.push(id.clone()),
+                    Some(_) => {}
+                    None => {
+                        let shown = wanted.strip_prefix("source.").unwrap_or(wanted);
+                        node.error.get_or_insert(format!("'{shown}' isn't in this project, or it's disabled"));
+                    }
+                }
+            }
+            node.parents = linked;
+        }
+        Ok(())
+    }
+
+    fn compile(&mut self, nodes: &mut [Node]) {
+        let names: HashSet<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        for node in nodes {
+            let Some(relation) = node.relation.clone() else { continue };
+            if matches!(node.kind, Kind::Source | Kind::Exposure) {
+                continue;
+            }
+            if node.kind == Kind::Seed {
+                self.jinja.add_ref(&node.name, relation);
+                continue;
+            }
+            let mut compile = |incremental| {
+                let sql = self.jinja.compile(&node.raw, &relation, node.config.clone(), incremental);
+                // First, because a model that nothing waits for may not even be known yet.
+                if let Some(name) = unannounced(&self.jinja.seen(), &node.parents).filter(|name| names.contains(name)) {
+                    return Err(format!(
+                        "ref('{name}') only turns up while this runs, so dbt can't plan for it. \
+                         Put this at the top of the file: -- depends_on: {{{{ ref('{name}') }}}}"
+                    ));
+                }
+                let sql = sql?;
+                if sql.len() > MAX_SQL {
+                    return Err("With every ephemeral model pasted in, this SQL is too long to run".into());
+                }
+                Ok(sql)
+            };
+            let first = compile(false);
+            let next = (node.kind == Kind::Incremental).then(|| compile(true));
+            node.compiled_next = next;
+            match first {
+                Ok(sql) => node.compiled = sql,
+                Err(why) => {
+                    node.error.get_or_insert(why);
+                }
+            }
+            let used_as = if node.kind == Kind::Ephemeral {
+                // The newline keeps a trailing "-- comment" from swallowing the bracket.
+                Relation { sql: format!("(\n{}\n)", node.compiled), ..relation }
+            } else {
+                relation
+            };
+            self.jinja.add_ref(&node.name, used_as);
+        }
+    }
+
+    fn checks(&mut self, nodes: &mut [Node], props: &Props) -> Result<()> {
+        let order: HashMap<String, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
+        let by_name: HashMap<String, String> = nodes
+            .iter()
+            .filter(|n| n.kind != Kind::Exposure)
+            .map(|n| (if n.kind == Kind::Source { n.id.clone() } else { n.name.clone() }, n.id.clone()))
+            .collect();
+        let resolve = |seen: &Seen| -> Vec<String> { parent_names(seen).iter().filter_map(|name| by_name.get(name).cloned()).collect() };
+        let mut used = HashSet::new();
+
+        for node in nodes.iter_mut().filter(|n| n.kind != Kind::Exposure) {
+            let prop = match node.kind {
+                Kind::Source => props.source_table(&node.id),
+                _ => props.named.get(&node.name).cloned().zip(props.files.get(&node.name).cloned()),
+            };
+            let Some((prop, file)) = prop else { continue };
+            let file = self.root.join(file);
+            let mut wanted: Vec<(Option<String>, Json)> = check_list(&prop).map(|c| (None, c)).collect();
+            for column in prop["columns"].as_array().into_iter().flatten() {
+                let name = text(&column["name"]).unwrap_or_default();
+                let quoted = column["quote"].as_bool().unwrap_or(false);
+                let shown = if quoted { quote_ident(&name) } else { name };
+                wanted.extend(check_list(column).map(|c| (Some(shown.clone()), c)));
+            }
+            for (column, spec) in wanted {
+                let Some(mut check) = self.generic_check(node, &file, column, &spec, &resolve) else { continue };
+                let base = check.id.clone();
+                let mut n = 2;
+                while !used.insert(check.id.clone()) {
+                    check.id = format!("{base}_{n}");
+                    n += 1;
+                }
+                node.checks.push(check);
+            }
+        }
+
+        // Hand-written checks: any row they return is a failure.
+        for folder in self.folders("test-paths", "tests") {
+            for path in walk(&folder, &["sql"])? {
+                if path.starts_with(folder.join("generic")) {
+                    continue;
+                }
+                let (raw, name) = (read(&path)?, stem(&path));
+                let (seen, _) = self.jinja.scan(&raw);
+                let mut config = self.check_defaults(&path);
+                config.extend(seen.config.clone());
+                let trouble = self.take_trouble();
+                if config.get("enabled") == Some(&Json::Bool(false)) {
+                    continue;
+                }
+                let needs = resolve(&seen);
+                let this = Relation::table(WORKSHOP, &self.profile.schema, &name);
+                let blocking = !is_warning(config.get("severity"));
+                let sql = trouble.map_or_else(|| self.jinja.compile(&raw, &this, config, false), Err);
+                let mut id = format!("test.{name}");
+                while !used.insert(id.clone()) {
+                    id.push('_');
+                }
+                let Some(owner) = needs.iter().filter_map(|id| order.get(id)).max() else {
+                    self.notices.push(format!("{} doesn't read any model, so it isn't run.", self.relative(&path)));
+                    continue;
+                };
+                nodes[*owner].checks.push(Check { id, name, column: None, blocking, needs, sql });
+            }
+        }
+        Ok(())
+    }
+
+    /// Settings for checks from dbt_project.yml. A check in a .yml file belongs to the folder of that file.
+    fn check_defaults(&mut self, path: &Path) -> Map<String, Json> {
+        let mut folders = self.folders("test-paths", "tests");
+        folders.extend(self.folders("model-paths", "models"));
+        folders.extend(self.folders("seed-paths", "seeds"));
+        let mut config = self.folder_config("tests", &folders, path);
+        config.extend(self.folder_config("data_tests", &folders, path));
+        config
+    }
+
+    fn generic_check(
+        &mut self,
+        node: &Node,
+        file: &Path,
+        column: Option<String>,
+        spec: &Json,
+        resolve: &impl Fn(&Seen) -> Vec<String>,
+    ) -> Option<Check> {
+        // Either "unique" or {accepted_values: {values: [...]}}, optionally with "arguments".
+        let (test, args) = match spec {
+            Json::String(name) => (name.clone(), Map::new()),
+            Json::Object(map) if map.len() == 1 => {
+                let (name, args) = map.iter().next()?;
+                (name.clone(), args.as_object().cloned().unwrap_or_default())
+            }
+            Json::Object(map) => {
+                let mut map = map.clone();
+                (map.remove("test_name").as_ref().and_then(text)?, map)
+            }
+            _ => return None,
+        };
+        let mut args = args;
+        if let Some(Json::Object(inner)) = args.remove("arguments") {
+            args.extend(inner);
+        }
+        let mut own = args.remove("config").and_then(|c| c.as_object().cloned()).unwrap_or_default();
+        self.render_config(&mut own);
+        let mut config = self.check_defaults(file);
+        config.extend(own);
+        let trouble = self.take_trouble();
+        for key in ["severity", "where", "enabled", "error_if", "warn_if", "fail_calc", "limit", "tags", "store_failures"] {
+            if let Some(value) = args.remove(key) {
+                config.insert(key.into(), value);
+            }
+        }
+        if config.get("enabled") == Some(&Json::Bool(false)) {
+            return None;
+        }
+        if ["error_if", "warn_if", "fail_calc"].iter().any(|key| config.contains_key(*key)) {
+            self.notices.push("error_if, warn_if and fail_calc are ignored. Any failing row fails the check.".into());
+        }
+        let custom_name = args.remove("name").as_ref().and_then(text);
+        args.remove("description");
+
+        let model = match node.kind {
+            Kind::Ephemeral => format!("(\n{}\n)", node.compiled),
+            _ => node.relation.as_ref().map(|r| r.sql.clone()).unwrap_or_default(),
+        };
+        let short = node.name.replace('.', "_");
+        let suffix = column.as_ref().map(|c| format!("_{}", c.trim_matches('"'))).unwrap_or_default();
+        let id = format!("test.{}_{short}{suffix}", test.replace('.', "_"));
+
+        let (mut needs, mut call) = (vec![node.id.clone()], String::from("model=gremlin_model"));
+        if let Some(column) = &column {
+            call += &format!(", column_name={}", jinja_literal(&Json::String(column.clone())));
+        }
+        for (key, value) in &args {
+            // dbt evaluates values like ref('customers') instead of passing them on as text.
+            let expression = value.as_str().filter(|s| {
+                let s = s.trim();
+                s.ends_with(')') && ["ref(", "source(", "var(", "env_var("].iter().any(|f| s.starts_with(f))
+            });
+            match expression {
+                Some(expression) => {
+                    needs.extend(resolve(&self.jinja.scan(&format!("{{{{ {expression} }}}}")).0));
+                    call += &format!(", {key}={expression}");
+                }
+                None => call += &format!(", {key}={}", jinja_literal(value)),
+            }
+        }
+
+        let macro_name = format!("test_{test}");
+        let sql = if let Some(why) = trouble {
+            Err(why)
+        } else if let Some((package, _)) = test.split_once('.') {
+            Err(format!("This check comes from the package {package}, and packages aren't {NOT_YET}."))
+        } else if !self.jinja.has_macro(&macro_name) {
+            Err(format!("There is no check called '{test}'"))
+        } else {
+            let model = match config.get("where").and_then(text) {
+                Some(filter) => format!("(select * from {model} where {filter}) as dbt_subquery"),
+                None => model,
+            };
+            let source = format!("{{% set gremlin_model = {} %}}{{{{ {macro_name}({call}) }}}}", jinja_literal(&Json::String(model)));
+            let this = node.relation.clone().unwrap_or_else(|| Relation::table("", "", ""));
+            let sql = self.jinja.compile(&source, &this, Map::new(), false);
+            // The check's own macro can read other models too.
+            needs.extend(resolve(&self.jinja.seen()));
+            sql
+        };
+        let mut once = HashSet::new();
+        needs.retain(|id| once.insert(id.clone()));
+        Some(Check {
+            id,
+            name: custom_name.unwrap_or(test),
+            column: column.map(|c| c.trim_matches('"').to_string()),
+            blocking: !is_warning(config.get("severity")),
+            needs,
+            sql,
+        })
+    }
+}
+
+/// Everything the project's .yml files say about its models.
+#[derive(Default)]
+struct Props {
+    named: HashMap<String, Json>,
+    /// The .yml file that each of those is in.
+    files: HashMap<String, String>,
+    sources: Vec<(Json, String)>,
+    exposures: Vec<(Json, String)>,
+}
+
+impl Props {
+    fn add(&mut self, yml: Json, file: &str, notices: &mut Vec<String>) {
+        let list = |key: &str| yml[key].as_array().cloned().unwrap_or_default();
+        for item in list("models").into_iter().chain(list("seeds")) {
+            if let Some(name) = text(&item["name"]) {
+                self.files.insert(name.clone(), file.to_string());
+                self.named.insert(name, item);
+            }
+        }
+        self.sources.extend(list("sources").into_iter().map(|s| (s, file.to_string())));
+        self.exposures.extend(list("exposures").into_iter().map(|s| (s, file.to_string())));
+        for (key, label) in
+            [("snapshots", "Snapshots"), ("unit_tests", "Unit tests"), ("semantic_models", "Semantic models"), ("metrics", "Metrics")]
+        {
+            if yml[key].is_array() {
+                notices.push(format!("{label} aren't supported yet and were skipped."));
+            }
+        }
+    }
+
+    fn source_table(&self, id: &str) -> Option<(Json, String)> {
+        self.sources.iter().find_map(|(source, file)| {
+            let group = text(&source["name"])?;
+            let tables = source["tables"].as_array()?;
+            let table = tables.iter().find(|t| text(&t["name"]).is_some_and(|n| id == format!("source.{group}.{n}")))?;
+            Some((table.clone(), file.clone()))
+        })
+    }
+}
+
+impl Node {
+    fn describe(&mut self, prop: Option<&Json>) {
+        if let Some(prop) = prop {
+            self.description = text(&prop["description"]).unwrap_or_default();
+            self.columns = columns(prop);
+        }
+    }
+}
+
+fn blank(id: String, name: String, kind: Kind) -> Node {
+    Node {
+        id,
+        name,
+        kind,
+        file: None,
+        description: String::new(),
+        tags: Vec::new(),
+        parents: Vec::new(),
+        checks: Vec::new(),
+        columns: BTreeMap::new(),
+        error: None,
+        relation: None,
+        raw: String::new(),
+        compiled: String::new(),
+        compiled_next: None,
+        config: Map::new(),
+        path: PathBuf::new(),
+        fingerprint: String::new(),
+        revision: String::new(),
+    }
+}
+
+fn parent_names(seen: &Seen) -> Vec<String> {
+    let sources = seen.sources.iter().map(|(group, table)| format!("source.{group}.{table}"));
+    seen.refs.iter().cloned().chain(sources).collect()
+}
+
+/// Parents first. A circle is an error, as in dbt.
+fn sort(nodes: Vec<Node>) -> Result<Vec<Node>> {
+    let mut waiting: BTreeMap<String, Node> = nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+    let (mut done, mut sorted) = (HashSet::new(), Vec::new());
+    while !waiting.is_empty() {
+        let ready: Vec<String> = waiting.values().filter(|n| n.parents.iter().all(|p| done.contains(p))).map(|n| n.id.clone()).collect();
+        if ready.is_empty() {
+            // Follow unfinished parents until one repeats.
+            let mut trail = vec![waiting.keys().next().cloned().unwrap_or_default()];
+            loop {
+                let node = &waiting[trail.last().unwrap()];
+                let next = node.parents.iter().find(|p| !done.contains(*p)).cloned().unwrap_or_default();
+                if let Some(start) = trail.iter().position(|t| *t == next) {
+                    let mut names: Vec<_> = trail[start..].iter().rev().map(|t| waiting[t].name.as_str()).collect();
+                    names.push(names[0]);
+                    bail!("These models depend on each other in a circle: {}", names.join(" → "));
+                }
+                trail.push(next);
+            }
+        }
+        for id in ready {
+            done.insert(id.clone());
+            sorted.extend(waiting.remove(&id));
+        }
+    }
+    Ok(sorted)
+}
+
+/// Settings that people write without a plus sign. Anything else without one is a folder.
+const CONFIG_KEYS: [&str; 11] = [
+    "materialized",
+    "schema",
+    "alias",
+    "enabled",
+    "tags",
+    "unique_key",
+    "incremental_strategy",
+    "column_types",
+    "quote_columns",
+    "severity",
+    "full_refresh",
+];
+
+/// Settings that change which rows end up in the table. Ignoring them would give a wrong result.
+fn unsupported_incremental(config: &Map<String, Json>) -> Option<String> {
+    let strategy = config.get("incremental_strategy").and_then(Json::as_str);
+    if let Some(other) = strategy.filter(|s| !["append", "delete+insert", "merge"].contains(s)) {
+        return Some(format!("The incremental strategy '{other}' isn't supported yet"));
+    }
+    if config.get("on_schema_change").and_then(Json::as_str).is_some_and(|s| s != "ignore") {
+        return Some("on_schema_change isn't supported yet".into());
+    }
+    let special = config.iter().find(|(key, value)| {
+        let known = key.starts_with("merge_") || ["incremental_predicates", "predicates"].contains(&key.as_str());
+        known && !value.is_null()
+    });
+    special.map(|(key, _)| format!("The setting '{key}' isn't supported yet"))
+}
+
+/// The folders between models or seeds and a file, and then the name of the file.
+/// As in dbt, a file has to show what it reads from before it runs. A ref() inside
+/// "if is_incremental()" doesn't, so nothing would wait for that model.
+fn unannounced(seen: &Seen, parents: &[String]) -> Option<String> {
+    let known = |name: &str| parents.iter().any(|p| p.strip_prefix("model.").or(p.strip_prefix("seed.")) == Some(name));
+    seen.refs.iter().find(|name| !known(name)).cloned()
+}
+
+fn inside(path: &Path, folders: &[PathBuf]) -> Vec<String> {
+    let inside = folders.iter().find_map(|f| path.strip_prefix(f).ok()).unwrap_or(path).with_extension("");
+    inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()
+}
+
+fn collect_config(level: &Json, config: &mut Map<String, Json>) {
+    for (key, value) in level.as_object().into_iter().flatten() {
+        let name = key.strip_prefix('+').unwrap_or(key);
+        if !key.starts_with('+') && !(CONFIG_KEYS.contains(&name) && (!value.is_object() || name == "column_types")) {
+            continue;
+        }
+        put_config(config, name, value);
+    }
+}
+
+fn put_config(config: &mut Map<String, Json>, name: &str, value: &Json) {
+    if name == "tags" {
+        let mut all = tags(config);
+        all.extend(tags(&Map::from_iter([("tags".to_string(), value.clone())])));
+        config.insert("tags".into(), all.into());
+    } else {
+        config.insert(name.into(), value.clone());
+    }
+}
+
+fn tags(config: &Map<String, Json>) -> Vec<String> {
+    match config.get("tags") {
+        Some(Json::Array(list)) => list.iter().filter_map(text).collect(),
+        Some(Json::String(one)) => vec![one.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn columns(prop: &Json) -> BTreeMap<String, String> {
+    let list = prop["columns"].as_array().into_iter().flatten();
+    list.filter_map(|c| Some((text(&c["name"])?, text(&c["description"]).unwrap_or_default()))).collect()
+}
+
+fn check_list(prop: &Json) -> impl Iterator<Item = Json> {
+    let mut all = Vec::new();
+    for key in ["tests", "data_tests"] {
+        all.extend(prop[key].as_array().cloned().unwrap_or_default());
+    }
+    all.into_iter()
+}
+
+/// Newer dbt versions keep settings under "config", older ones at the top.
+fn setting<'a>(level: &'a Json, key: &str) -> Option<&'a Json> {
+    [&level["config"][key], &level[key]].into_iter().find(|v| !v.is_null())
+}
+
+fn is_warning(severity: Option<&Json>) -> bool {
+    severity.and_then(Json::as_str).is_some_and(|s| s.eq_ignore_ascii_case("warn"))
+}
+
+fn jinja_literal(value: &Json) -> String {
+    match value {
+        Json::Null => "none".into(),
+        Json::String(s) => {
+            let escaped = s.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n");
+            format!("'{escaped}'")
+        }
+        Json::Array(list) => format!("[{}]", list.iter().map(jinja_literal).collect::<Vec<_>>().join(", ")),
+        Json::Object(map) => {
+            let pairs = map.iter().map(|(k, v)| format!("{}: {}", jinja_literal(&Json::String(k.clone())), jinja_literal(v)));
+            format!("{{{}}}", pairs.collect::<Vec<_>>().join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn project_vars(vars: &Json, project: &str) -> Map<String, Json> {
+    let mut all = vars.as_object().cloned().unwrap_or_default();
+    if let Some(Json::Object(own)) = all.remove(project) {
+        all.extend(own);
+    }
+    all
+}
+
+fn read_profile(root: &Path, name: &str, notices: &mut Vec<String>) -> Result<Profile> {
+    let mut places: Vec<PathBuf> = std::env::var_os("DBT_PROFILES_DIR").map(PathBuf::from).into_iter().collect();
+    places.push(root.into());
+    places.extend(std::env::home_dir().map(|h| h.join(".dbt")));
+    let nothing = Profile { target: "dev".into(), schema: "main".into(), ..Profile::default() };
+    let Some(file) = places.iter().map(|p| p.join("profiles.yml")).find(|p| p.exists()) else {
+        return Ok(nothing);
+    };
+    let yml = read_yaml(&file)?;
+    let Some(profile) = yml.get(name) else {
+        notices.push(format!("profiles.yml has no profile called '{name}', so sources can't be found."));
+        return Ok(nothing);
+    };
+    let show = |value: &Json| -> Result<Option<String>> {
+        text(value).map(|t| render_profile_text(&t)).transpose().map_err(|e| anyhow::anyhow!("profiles.yml: {e}"))
+    };
+    let target = show(&profile["target"])?.unwrap_or_else(|| "default".into());
+    let output = &profile["outputs"][&target];
+    if output.is_null() {
+        bail!("profiles.yml: '{name}' has no output called '{target}'");
+    }
+    let engine = show(&output["type"])?.unwrap_or_default();
+    let schema = show(&output["schema"])?.unwrap_or_else(|| "main".into());
+    let mut result = Profile { schema, engine, target, ..Profile::default() };
+    if result.engine == "duckdb" {
+        let main = show(&output["path"])?.map(|p| (None, p, true));
+        let mut found: Vec<(Option<String>, String, bool)> = main.into_iter().collect();
+        for extra in output["attach"].as_array().into_iter().flatten() {
+            if text(&extra["type"]).is_some_and(|t| t != "duckdb") {
+                notices.push("Attached databases other than DuckDB files aren't supported yet.".into());
+            } else if let Some(path) = show(&extra["path"])? {
+                found.push((text(&extra["alias"]), path, false));
+            }
+        }
+        for (alias, path, main) in found {
+            if path == ":memory:" {
+                continue;
+            }
+            if path.contains("://") || path.starts_with("md:") {
+                notices.push("Remote DuckDB databases aren't supported yet.".into());
+                continue;
+            }
+            let path = root.join(path);
+            let alias = alias.unwrap_or_else(|| stem(&path));
+            // Gremlin writes in its own folder, so nothing of yours may live there.
+            if path.canonicalize().unwrap_or(path.clone()).starts_with(root.join(".gremlin")) {
+                bail!("profiles.yml points at {}, which is Gremlin's own folder", path.display());
+            }
+            if alias.eq_ignore_ascii_case(WORKSHOP) {
+                bail!("profiles.yml has a database called '{alias}', but that's the name of Gremlin's own. Give yours another name.");
+            }
+            if main {
+                result.main = Some(alias.clone());
+            }
+            result.databases.push((alias, path));
+        }
+        if !output["settings"].is_null() || !output["extensions"].is_null() || !output["secrets"].is_null() {
+            notices.push("DuckDB settings, extensions and secrets in profiles.yml are ignored.".into());
+        }
+    }
+    Ok(result)
+}
+
+fn text(value: &Json) -> Option<String> {
+    match value {
+        Json::String(s) => Some(s.clone()),
+        Json::Number(n) => Some(n.to_string()),
+        Json::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn read(path: &Path) -> Result<String> {
+    fs::read_to_string(path).with_context(|| format!("Can't read {}", path.display()))
+}
+
+fn read_yaml(path: &Path) -> Result<Json> {
+    let parse = |text: &str| -> Result<Json, serde_yaml_ng::Error> {
+        let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)?;
+        // "<<: *defaults" copies settings from elsewhere in the file.
+        yaml.apply_merge()?;
+        serde_yaml_ng::from_value(yaml)
+    };
+    parse(&read(path)?).with_context(|| format!("{} isn't valid YAML", path.display()))
+}
+
+/// Follows symbolic links, as dbt does. A link that leads back into itself is skipped.
+fn walk(folder: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
+    if !folder.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for entry in WalkDir::new(folder).follow_links(true).sort_by_file_name() {
+        let path = match entry {
+            Err(e) if e.loop_ancestor().is_some() => continue,
+            entry => entry?.into_path(),
+        };
+        let matches = path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.contains(&e));
+        if matches && path.is_file() {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn fingerprint(node: &Node) -> String {
+    let relation = node.relation.as_ref().map_or("", |r| r.sql.as_str());
+    let config = serde_json::to_string(&node.config).unwrap_or_default();
+    let next = match &node.compiled_next {
+        Some(Ok(sql) | Err(sql)) => sql.as_str(),
+        None => "",
+    };
+    let raw = if node.kind == Kind::Seed { node.raw.as_str() } else { "" };
+    hash(&[relation, &config, &node.compiled, next, raw])
+}
+
+/// FNV-1a: small, and the same in every version, so saved results stay valid.
+fn hash(parts: &[&str]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.bytes().chain([0]) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}

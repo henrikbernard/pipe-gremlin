@@ -1,0 +1,36 @@
+[package]
+name = "gremlin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+description = "Walk around inside your dbt project"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+duckdb = { version = "1.20001", features = ["bundled", "bundled-icu", "json", "parquet"] }
+getrandom = "0.3"
+minijinja = { version = "3", features = ["fuel", "loop_controls", "serde"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+walkdir = "2"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true

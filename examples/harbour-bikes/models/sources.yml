@@ -1,0 +1,16 @@
+version: 2
+
+sources:
+  - name: operations
+    description: Nightly files from the bike locks
+    config:
+      meta:
+        external_location: "raw/{name}.csv"
+    tables:
+      - name: trips
+        description: One row for every time a bike left its dock and came back
+        columns:
+          - name: trip_id
+            data_tests: [unique, not_null]
+      - name: bikes
+        description: Every bike the city owns

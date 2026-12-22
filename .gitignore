@@ -6,6 +6,13 @@
 *.sqlite
 *.sqlite3
 
+# Rust engine, world client and Gremlin workshops
+target/
+node_modules/
+.gremlin/
+*.duckdb
+*.duckdb.wal
+
 # Python
 __pycache__/
 *.py[cod]

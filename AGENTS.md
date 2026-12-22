@@ -2,9 +2,29 @@
 
 Instructions for AI coding agents working in the **Pipe Gremlin** repository.
 
+## Two versions on this branch
+
+- **The rebuild** (`engine/`, `world/`, `examples/`): new work goes here. See "The rebuild" below.
+- **The Python app** (everything else): kept working until the rebuild replaces it. The rest of this file is about it.
+
+## The rebuild
+
+- `engine/` — Rust. `project.rs` reads a dbt project, `jinja.rs` renders its templates, `warehouse.rs` talks to DuckDB, `engine.rs` plans and runs builds, `server.rs` serves the world on 127.0.0.1, `main.rs` is the `gremlin` command.
+- `world/` — TypeScript and three.js, bundled by Vite into `world/dist`, which the engine embeds. `layout.ts`, `flow.ts` and `health.ts` decide where things go and what they mean, without any drawing, so they can be tested.
+- `examples/harbour-bikes/` — a dbt project with a deliberate mistake in its data. Don't fix it.
+- Run `make check` before committing. Engine tests build small real projects in temp folders.
+
+Rules:
+
+1. **dbt decides.** The project on disk is the only source of truth, and what Gremlin builds must match what `dbt build` gives. Say so when something isn't supported. Never guess.
+2. **The user's database is read-only** and attached only during a lease (`Warehouse::lease`). Builds go to `.gremlin/workshop.duckdb`.
+3. **The world shows real things only.** Belts, lamps and counts come from the last run, never from decoration.
+4. **The server trusts nobody.** Every request goes through `admit()` in `server.rs`. The world puts data on the page as text, never as HTML.
+5. Dependencies are allowed here. Add one only when it clearly earns its place.
+
 ## Project Overview
 
-Pipe Gremlin is a zero-external-dependency, 3D Factorio-inspired data engineering platform (SQL, isolated Python transforms, real file/SQLite/HTTP/Webhook ingestion, quality gates & quarantine, column-level lineage, PII governance/RBAC masking, multi-environment deployments, and 5 autonomous AI factory agents).
+The Python app is a zero-external-dependency, 3D Factorio-inspired data engineering platform (SQL, isolated Python transforms, real file/SQLite/HTTP/Webhook ingestion, quality gates & quarantine, column-level lineage, PII governance/RBAC masking, multi-environment deployments, and 5 autonomous AI factory agents).
 
 ## Architecture Map
 
@@ -28,7 +48,7 @@ Pipe Gremlin is a zero-external-dependency, 3D Factorio-inspired data engineerin
 
 ## Core Conventions & Invariants
 
-1. **Zero external runtime dependencies**: Backend must use Python 3.11+ stdlib only (`sqlite3`, `http.server`, `ast`, `subprocess`, `threading`, etc.). Frontend uses plain ES modules and the vendored `pipe_gremlin/static/vendor/three.min.js` (no build step or CDN calls).
+1. **Zero external runtime dependencies** (Python app only): Backend must use Python 3.11+ stdlib only (`sqlite3`, `http.server`, `ast`, `subprocess`, `threading`, etc.). Frontend uses plain ES modules and the vendored `pipe_gremlin/static/vendor/three.min.js` (no build step or CDN calls).
 2. **SQLite view/table safety**: Always use `WarehouseManager._drop_existing_object` before replacing tables/views, and preserve `PRAGMA legacy_alter_table = ON` around atomic table renames so downstream views do not fail validation.
 3. **3D GLB mesh naming**: Every machine model in `pipe_gremlin/static/assets/models/*.glb` (except `conveyor_pylon.glb`) must expose named sub-meshes `part_rotor` (animated mechanical parts) and `part_core` (emissive status core) so `factory3d.js` animates them properly.
 4. **RBAC & PII masking**: Never bypass `apply_dynamic_masking` in preview, wire-tap, or SQL query endpoints; enforce `has_permission(role, perm)` on mutating routes.

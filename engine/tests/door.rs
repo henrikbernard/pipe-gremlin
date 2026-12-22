@@ -1,0 +1,148 @@
+//! Who gets in, and who doesn't.
+
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use gremlin::{
+    engine::Engine,
+    server::{App, router},
+};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+const HOST: &str = "127.0.0.1:4747";
+
+fn app() -> (tempfile::TempDir, Router) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("models")).unwrap();
+    fs::write(dir.path().join("dbt_project.yml"), "name: p\n").unwrap();
+    fs::write(dir.path().join("models/a.sql"), "select 1 as x").unwrap();
+    let engine = Arc::new(Engine::open(dir.path()).unwrap());
+    let router =
+        router(Arc::new(App { engine, key: "secret".into(), ticket: Mutex::new(Some("ticket".into())), address: HOST.parse().unwrap() }));
+    (dir, router)
+}
+
+async fn send(app: &Router, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut request = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = app.clone().oneshot(request.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    (parts.status, parts.headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+const KEY: (&str, &str) = ("authorization", "Bearer secret");
+const HERE: (&str, &str) = ("host", HOST);
+const JSON: (&str, &str) = ("content-type", "application/json");
+
+#[tokio::test]
+async fn only_the_key_opens_the_door() {
+    let (_dir, app) = app();
+    let sql = "/api/sql?node=model.a";
+    assert_eq!(send(&app, "GET", sql, &[HERE, KEY], "").await.0, StatusCode::OK);
+    for wrong in ["Bearer secre", "Bearer secret2", "Bearer ", "secret", "Bearer ticket"] {
+        assert_eq!(send(&app, "GET", sql, &[HERE, ("authorization", wrong)], "").await.0, StatusCode::UNAUTHORIZED);
+    }
+    // Never by cookie or address: browsers share cookies between ports, and addresses end up in histories.
+    assert_eq!(send(&app, "GET", sql, &[HERE, ("cookie", "key=secret; gremlin_4747=secret")], "").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, "GET", "/api/sql?node=model.a&key=secret", &[HERE], "").await.0, StatusCode::UNAUTHORIZED);
+    for path in ["/api/events", "/api/rows?node=model.a", "/api/columns?node=model.a", "/api/failures?node=model.a&check=x"] {
+        assert_eq!(send(&app, "GET", path, &[HERE], "").await.0, StatusCode::UNAUTHORIZED, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_works_once() {
+    let (_dir, app) = app();
+    let here = ("origin", "http://127.0.0.1:4747");
+    let enter = |headers: Vec<(&'static str, &'static str)>, ticket: &'static str| {
+        let app = app.clone();
+        async move { send(&app, "POST", "/api/enter", &headers, &format!("{{\"ticket\":\"{ticket}\"}}")).await }
+    };
+    assert_eq!(enter(vec![HERE, JSON, here], "guess").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(enter(vec![HERE, JSON, ("origin", "https://evil.example")], "ticket").await.0, StatusCode::FORBIDDEN);
+    let (status, headers, body) = enter(vec![HERE, JSON, here], "ticket").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "{\"key\":\"secret\"}"));
+    assert!(!headers.contains_key("set-cookie"));
+    assert_eq!(enter(vec![HERE, JSON, here], "ticket").await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn other_websites_are_kept_out() {
+    let (_dir, app) = app();
+    let here = ("origin", "http://127.0.0.1:4747");
+    let cases = [
+        // DNS rebinding: a website that points its own name at this computer.
+        ("GET", "/api/sql?node=model.a", vec![("host", "evil.example:4747"), KEY]),
+        ("GET", "/api/sql?node=model.a", vec![KEY]),
+        // Another page, also one on a different local port.
+        ("POST", "/api/run", vec![HERE, KEY, JSON, ("origin", "https://evil.example")]),
+        ("POST", "/api/run", vec![HERE, KEY, JSON, ("origin", "http://127.0.0.1:3000")]),
+        ("POST", "/api/run", vec![HERE, KEY, JSON, ("origin", "null")]),
+        ("POST", "/api/run", vec![HERE, KEY, JSON]),
+    ];
+    for (method, path, headers) in cases {
+        assert_eq!(send(&app, method, path, &headers, "{}").await.0, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    assert_eq!(send(&app, "POST", "/api/run", &[HERE, JSON, here], "{}").await.0, StatusCode::UNAUTHORIZED);
+    let plain = [HERE, KEY, here, ("content-type", "text/plain")];
+    assert_eq!(send(&app, "POST", "/api/run", &plain, "{}").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "POST", "/api/run", &[HERE, KEY, JSON, here], "{\"nod\": 1}").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "POST", "/api/run", &[HERE, KEY, JSON, here], "{}").await.0, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn a_run_uses_what_is_on_disk_right_now() {
+    let (dir, app) = app();
+    let headers = [HERE, KEY, JSON, ("origin", "http://127.0.0.1:4747")];
+    fs::write(dir.path().join("models/bad.yml"), "models: [").unwrap();
+    let (status, _, body) = send(&app, "POST", "/api/run", &headers, "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("bad.yml"));
+    fs::remove_file(dir.path().join("models/bad.yml")).unwrap();
+    fs::write(dir.path().join("models/a.sql"), "select 2 as x").unwrap();
+    assert_eq!(send(&app, "POST", "/api/run", &headers, "{}").await.0, StatusCode::ACCEPTED);
+    assert!(send(&app, "GET", "/api/sql?node=model.a", &[HERE, KEY], "").await.2.contains("select 2 as x"));
+}
+
+#[tokio::test]
+async fn a_browser_that_leaves_early_does_not_block_the_factory() {
+    let (_dir, app) = app();
+    let headers = [HERE, KEY, JSON, ("origin", "http://127.0.0.1:4747")];
+    // Long enough to get going, far too short for an answer.
+    let _ = tokio::time::timeout(std::time::Duration::ZERO, send(&app, "POST", "/api/run", &headers, "{}")).await;
+    for _ in 0..200 {
+        if send(&app, "GET", "/api/rows?node=model.a", &[HERE, KEY], "").await.0 == StatusCode::OK
+            && send(&app, "POST", "/api/run", &headers, "{}").await.0 == StatusCode::ACCEPTED
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the factory is stuck");
+}
+
+#[tokio::test]
+async fn answers_carry_no_way_to_run_foreign_code() {
+    let (_dir, app) = app();
+    let (status, headers, body) = send(&app, "GET", "/api/sql?node=model.a", &[HERE, KEY], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("select 1 as x"));
+    let policy = headers["content-security-policy"].to_str().unwrap();
+    assert!(policy.contains("default-src 'none'") && !policy.contains("unsafe"));
+    assert!(!headers.contains_key("access-control-allow-origin"));
+    let (status, _, body) = send(&app, "GET", "/api/rows?node=model.nope", &[HERE, KEY], "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body.contains("isn't in the project"));
+    assert_eq!(send(&app, "GET", "/../Cargo.toml", &[HERE, KEY], "").await.0, StatusCode::NOT_FOUND);
+}

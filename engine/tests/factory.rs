@@ -1,0 +1,733 @@
+//! Builds small real projects and looks at what ends up in the database.
+
+use std::{
+    fs,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use duckdb::Connection;
+use gremlin::engine::{CheckStatus, Engine, NodeState, RunRequest, RunState, Status};
+use tempfile::TempDir;
+
+fn project(files: &[(&str, &str)]) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "dbt_project.yml", "name: shop\nprofile: shop\n");
+    write(dir.path(), "profiles.yml", "shop: {target: dev, outputs: {dev: {type: duckdb, path: shop.duckdb}}}\n");
+    for (path, text) in files {
+        write(dir.path(), path, text);
+    }
+    dir
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn run(engine: &Engine, request: RunRequest) -> RunState {
+    engine.execute(engine.plan(&request).unwrap()).unwrap()
+}
+
+fn state(engine: &Engine, id: &str) -> NodeState {
+    engine.states()[id].clone()
+}
+
+fn cells(engine: &Engine, id: &str) -> Vec<Vec<Option<String>>> {
+    let mut rows = engine.rows(id, 100).unwrap().rows;
+    rows.sort();
+    rows
+}
+
+#[test]
+fn bad_data_stops_before_it_spreads() {
+    let dir = project(&[
+        ("seeds/orders.csv", "id,amount\n1,10\n2,\n3,30\n"),
+        ("models/clean.sql", "select * from {{ ref('orders') }}"),
+        ("models/report.sql", "select sum(amount) as total from {{ ref('clean') }}"),
+        ("models/other.sql", "select count(*) as n from {{ ref('orders') }}"),
+        (
+            "models/schema.yml",
+            "models:\n  - name: clean\n    columns:\n      - {name: amount, data_tests: [not_null]}\n      - {name: id, tests: [unique]}\n",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+
+    let clean = state(&engine, "model.clean");
+    assert_eq!((clean.status, clean.rows), (Status::Built, Some(3)));
+    let check = &clean.checks["test.not_null_clean_amount"];
+    assert_eq!((check.status, check.failures), (CheckStatus::Failed, Some(1)));
+    assert_eq!(clean.checks["test.unique_clean_id"].status, CheckStatus::Passed);
+    assert_eq!(state(&engine, "model.report").status, Status::Skipped);
+    assert_eq!(state(&engine, "model.other").status, Status::Built);
+    let evidence = engine.failing_rows("model.clean", "test.not_null_clean_amount", 10).unwrap();
+    assert_eq!(evidence.rows, [[Some("2".to_string()), None]]);
+
+    // Fix the data on disk, and everything goes through.
+    write(dir.path(), "seeds/orders.csv", "id,amount\n1,10\n2,20\n3,30\n");
+    assert!(engine.reload().unwrap());
+    assert_eq!(state(&engine, "seed.orders").status, Status::Changed);
+    run(&engine, RunRequest::default());
+    assert_eq!(cells(&engine, "model.report"), [[Some("60".to_string())]]);
+}
+
+#[test]
+fn warnings_do_not_stop_anything() {
+    let dir = project(&[
+        ("models/a.sql", "select null as x"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+        (
+            "models/s.yml",
+            "models:\n  - name: a\n    columns:\n      - name: x\n        data_tests:\n          - not_null: {config: {severity: warn}}\n",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(state(&engine, "model.a").checks["test.not_null_a_x"].status, CheckStatus::Failed);
+    assert_eq!(state(&engine, "model.b").status, Status::Built);
+}
+
+#[test]
+fn a_failed_build_keeps_the_old_table() {
+    let dir = project(&[("models/t.sql", "{{ config(materialized='table') }} select 1 as x")]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    write(dir.path(), "models/t.sql", "{{ config(materialized='table') }} select nope as x");
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    let failed = state(&engine, "model.t");
+    assert_eq!(failed.status, Status::Error);
+    assert!(failed.message.unwrap().contains("nope"));
+    assert_eq!(cells(&engine, "model.t"), [[Some("1".to_string())]]);
+
+    // Editing something else doesn't make the failure go away.
+    write(dir.path(), "models/u.sql", "select 1 as y");
+    engine.reload().unwrap();
+    assert_eq!(state(&engine, "model.t").status, Status::Error);
+}
+
+#[test]
+fn a_model_can_change_between_view_and_table() {
+    let dir = project(&[("models/t.sql", "select 1 as x")]);
+    let engine = Engine::open(dir.path()).unwrap();
+    for (kind, x) in [("table", 2), ("view", 3), ("incremental", 4), ("view", 5)] {
+        run(&engine, RunRequest::default());
+        write(dir.path(), "models/t.sql", &format!("{{{{ config(materialized='{kind}') }}}} select {x} as x"));
+        engine.reload().unwrap();
+        run(&engine, RunRequest::default());
+        assert_eq!(state(&engine, "model.t").message, None);
+        assert_eq!(cells(&engine, "model.t"), [[Some(x.to_string())]]);
+    }
+}
+
+#[test]
+fn incremental_models_replace_matching_rows_and_add_new_ones() {
+    let dir = project(&[
+        ("seeds/raw.csv", "id,v\n1,a\n2,b\n"),
+        (
+            "models/history.sql",
+            "{{ config(materialized='incremental', unique_key='id') }}
+             select * from {{ ref('raw') }} {% if is_incremental() %} where id >= (select max(id) from {{ this }}) {% endif %}",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    write(dir.path(), "seeds/raw.csv", "id,v\n1,changed\n2,changed\n3,c\n");
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    let row = |id: &str, v: &str| vec![Some(id.to_string()), Some(v.to_string())];
+    // Row 1 is older than what the model looks at, so it stays as it was.
+    assert_eq!(cells(&engine, "model.history"), [row("1", "a"), row("2", "changed"), row("3", "c")]);
+    run(&engine, RunRequest { full_refresh: true, ..RunRequest::default() });
+    assert_eq!(cells(&engine, "model.history")[0], row("1", "changed"));
+}
+
+#[test]
+fn your_own_database_is_only_read_and_is_let_go_afterwards() {
+    let dir = project(&[
+        ("models/sources.yml", "sources:\n  - name: app\n    schema: main\n    tables: [{name: users}, {name: missing}]\n"),
+        ("models/u.sql", "select * from {{ source('app', 'users') }}"),
+        ("models/m.sql", "select * from {{ source('app', 'missing') }}"),
+        ("models/naughty.sql", "select * from (delete from shop.main.users returning *)"),
+    ]);
+    let path = dir.path().join("shop.duckdb");
+    Connection::open(&path).unwrap().execute_batch("create table users as select 7 as id").unwrap();
+    let before = fs::read(&path).unwrap();
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(cells(&engine, "model.u"), [[Some("7".to_string())]]);
+    assert_eq!(state(&engine, "source.app.missing").status, Status::Error);
+    assert_eq!(state(&engine, "model.m").status, Status::Skipped);
+    assert_eq!(state(&engine, "model.naughty").status, Status::Error);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    // While Gremlin is open but idle, dbt can still write to the same file.
+    Connection::open(&path).unwrap().execute_batch("insert into users values (8)").unwrap();
+    assert_eq!(cells(&engine, "model.u").len(), 2);
+}
+
+#[test]
+fn choosing_one_machine_builds_only_what_it_needs() {
+    let dir = project(&[
+        ("models/a.sql", "select 1 as x"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+        ("models/c.sql", "select * from {{ ref('b') }}"),
+        ("models/z.sql", "select 1 as x"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    let only = |node: &str, downstream| RunRequest { node: Some(node.into()), downstream, ..RunRequest::default() };
+    run(&engine, only("model.b", false));
+    let built = |engine: &Engine| {
+        let mut ids: Vec<_> = engine.states().into_iter().filter(|s| s.1.status == Status::Built).map(|s| s.0).collect();
+        ids.sort();
+        ids.join(" ")
+    };
+    assert_eq!(built(&engine), "model.a model.b");
+    run(&engine, only("model.a", true));
+    assert_eq!(built(&engine), "model.a model.b model.c");
+    assert!(engine.plan(&only("model.nope", false)).is_err());
+}
+
+#[test]
+fn stop_ends_a_long_query_and_a_new_run_can_start() {
+    let slow = "select count(*) as n from range(4000000) a, range(4000000) b where hash(a.range, b.range) = 1";
+    let dir =
+        project(&[("models/slow.sql", &format!("{{{{ config(materialized='table') }}}} {slow}")), ("models/quick.sql", "select 1 as x")]);
+    let engine = Arc::new(Engine::open(dir.path()).unwrap());
+    let plan = engine.plan(&RunRequest::default()).unwrap();
+    assert!(engine.plan(&RunRequest::default()).is_err(), "two runs at once");
+    let worker = {
+        let engine = engine.clone();
+        thread::spawn(move || engine.execute(plan).unwrap())
+    };
+    while engine.states()["model.slow"].status != Status::Running {
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    engine.stop();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(worker.join().unwrap().stopped);
+    assert_eq!(state(&engine, "model.slow").status, Status::New);
+    run(&engine, RunRequest { node: Some("model.quick".into()), ..RunRequest::default() });
+    assert_eq!(state(&engine, "model.quick").status, Status::Built);
+}
+
+#[test]
+fn results_survive_a_restart() {
+    let dir = project(&[("models/a.sql", "select 1 as x"), ("models/b.sql", "select 2 as x")]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    // A second Gremlin on the same project would fight over the same database.
+    let second = std::process::Command::new(env!("CARGO_BIN_EXE_gremlin")).arg("run").arg(dir.path()).output().unwrap();
+    assert_eq!(second.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already has this project open"));
+    drop(engine);
+    write(dir.path(), "models/b.sql", "select 3 as x");
+    let engine = Engine::open(dir.path()).unwrap();
+    assert_eq!(state(&engine, "model.a").status, Status::Built);
+    assert_eq!(state(&engine, "model.b").status, Status::Changed);
+}
+
+#[test]
+fn settings_follow_the_same_order_as_dbt() {
+    let dir = project(&[
+        (
+            "dbt_project.yml",
+            "name: shop\nprofile: shop\nvars: {shop: {limit: 2}}\nmodels:\n  +materialized: table\n  shop:\n    staging: {+materialized: view, +schema: stage}\n",
+        ),
+        ("models/top.sql", "select {{ var('limit') }} as x"),
+        ("models/staging/one.sql", "select 1 as x"),
+        ("models/staging/two.sql", "{{ config(materialized='ephemeral') }} select 2 as x -- a comment at the end"),
+        ("models/staging/three.sql", "select * from {{ ref('two') }}"),
+        ("models/staging/off.sql", "{{ config(enabled=false) }} select 1"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    let project = engine.project();
+    let kinds: Vec<_> = project.nodes.iter().map(|n| format!("{}:{:?}", n.name, n.kind)).collect();
+    assert_eq!(kinds.len(), 4);
+    for expected in ["top:Table", "one:View", "two:Ephemeral", "three:View"] {
+        assert!(kinds.iter().any(|k| k == expected), "{expected} not in {kinds:?}");
+    }
+    assert_eq!(project.node("model.one").unwrap().relation.as_ref().unwrap().schema, "main_stage");
+    run(&engine, RunRequest::default());
+    assert_eq!(cells(&engine, "model.three"), [[Some("2".to_string())]]);
+}
+
+#[test]
+fn problems_in_the_project_are_explained() {
+    let open = |files: &[(&str, &str)]| {
+        let dir = project(files);
+        Engine::open(dir.path()).map(|e| e.project()).map_err(|e| format!("{e:#}"))
+    };
+    let circle = open(&[("models/a.sql", "select * from {{ ref('b') }}"), ("models/b.sql", "select * from {{ ref('a') }}")]);
+    assert!(circle.unwrap_err().contains("circle: "));
+    let twice = open(&[("models/a.sql", "select 1"), ("models/x/a.sql", "select 1")]);
+    assert!(twice.unwrap_err().contains("unique"));
+    // One broken file doesn't keep the rest of the project closed.
+    let project =
+        open(&[("models/a.sql", "select * from {{ ref('gone') }}"), ("models/b.sql", "{% if %}"), ("models/c.sql", "select 1")]).unwrap();
+    assert!(project.node("model.a").unwrap().error.as_ref().unwrap().contains("'gone'"));
+    assert!(project.node("model.b").unwrap().error.is_some());
+    assert!(project.node("model.c").unwrap().error.is_none());
+    let checks = open(&[
+        ("models/a.sql", "select 1 as x"),
+        ("models/s.yml", "models: [{name: a, data_tests: [dbt_utils.fewer_rows_than: {compare_model: ref('a')}]}]"),
+    ]);
+    assert!(checks.unwrap().node("model.a").unwrap().checks[0].sql.as_ref().unwrap_err().contains("dbt_utils"));
+}
+
+#[test]
+fn hostile_names_and_paths_stay_text() {
+    let dir = project(&[("seeds/it's \"odd\".csv", "a \"b\",c'd\n1,x\n"), ("models/m.sql", "select * from {{ ref('it\\'s \"odd\"') }}")]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(state(&engine, "model.m").message, None);
+    assert_eq!(engine.rows("model.m", 5).unwrap().rows.len(), 1);
+    assert_eq!(engine.columns("model.m").unwrap().len(), 2);
+}
+
+#[test]
+fn seeds_get_the_same_types_as_in_dbt() {
+    let dir = project(&[
+        ("dbt_project.yml", "name: shop\nprofile: shop\nseeds: {shop: {typed: {+column_types: {CODE: varchar}}}}\n"),
+        (
+            "seeds/kinds.csv",
+            "small,big,huge,padded,dec,round,mixed,day,moment,flag,yesno,blank,spaced,txt\n\
+             1,3000000000,12345678901234567890,007,1.50,1e3,1,2026-01-02,2026-01-02 03:04:05,true,yes,, a ,hello\n\
+             -2,4,5,010,2,2.0,x,2026-02-03,2026-01-02,False,no,,b,NULL\n\
+             ,,,,,,,,,,,,,\n",
+        ),
+        ("seeds/typed.csv", "code,n\n007,1\n"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(state(&engine, "seed.kinds").message, None);
+    let rows = engine.rows("seed.kinds", 10).unwrap();
+    let types: Vec<_> = rows.columns.iter().map(|c| format!("{} {}", c.name, c.kind)).collect();
+    assert_eq!(
+        types,
+        [
+            "small INTEGER",
+            "big BIGINT",
+            "huge VARCHAR",
+            "padded INTEGER",
+            "dec DOUBLE",
+            "round INTEGER",
+            "mixed VARCHAR",
+            "day DATE",
+            "moment TIMESTAMP",
+            "flag BOOLEAN",
+            "yesno VARCHAR",
+            "blank INTEGER",
+            "spaced VARCHAR",
+            "txt VARCHAR"
+        ]
+    );
+    let text = |row: usize, column: usize| rows.rows[row][column].as_deref();
+    assert_eq!(
+        (text(0, 1), text(0, 2), text(0, 3), text(0, 5)),
+        (Some("3000000000"), Some("12345678901234567890"), Some("7"), Some("1000"))
+    );
+    assert_eq!((text(0, 10), text(0, 12), text(1, 13)), (Some("yes"), Some(" a "), None));
+    assert!(rows.rows[2].iter().all(|cell| cell.is_none()));
+    assert_eq!(cells(&engine, "seed.typed"), [[Some("007".to_string()), Some("1".to_string())]]);
+}
+
+#[test]
+fn a_check_that_breaks_stops_what_follows() {
+    let dir = project(&[
+        ("models/a.sql", "select 1 as x"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+        ("models/c.sql", "select 1 as x"),
+        ("models/d.sql", "select * from {{ ref('c') }}"),
+        (
+            "models/s.yml",
+            "models:\n  - name: a\n    columns: [{name: gone, data_tests: [{not_null: {config: {severity: warn}}}]}]\n\
+             \x20 - {name: c, data_tests: [dbt_utils.at_least_one: {field: x}]}\n",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(state(&engine, "model.a").checks["test.not_null_a_gone"].status, CheckStatus::Error);
+    assert_eq!(state(&engine, "model.b").status, Status::Skipped);
+    // Building just the next machine doesn't get around it.
+    run(&engine, RunRequest { node: Some("model.b".into()), ..RunRequest::default() });
+    assert_eq!(state(&engine, "model.b").status, Status::Skipped);
+    // Not supported yet, which says nothing about the data. But the command mustn't call it a success.
+    assert_eq!(state(&engine, "model.d").status, Status::Built);
+    drop(engine);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gremlin")).args(["run", "--select", "c"]).arg(dir.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 couldn't run"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_cannot_make_gremlin_write_elsewhere() {
+    let (dir, other) = (project(&[("models/a.sql", "select 1 as x")]), tempfile::tempdir().unwrap());
+    let victim = other.path().join("victim");
+    fs::write(&victim, "mine").unwrap();
+    fs::create_dir(dir.path().join(".gremlin")).unwrap();
+    std::os::unix::fs::symlink(&victim, dir.path().join(".gremlin/.gitignore")).unwrap();
+    assert!(Engine::open(dir.path()).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "mine");
+    // A second name for the same file isn't recognisable as a link.
+    fs::remove_file(dir.path().join(".gremlin/.gitignore")).unwrap();
+    fs::hard_link(&victim, dir.path().join(".gremlin/.gitignore")).unwrap();
+    Engine::open(dir.path()).unwrap();
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "mine");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn odd_file_names_do_not_end_the_program() {
+    let dir = project(&[("macros/names.sql", "{% macro generate_schema_name(custom, node) %}main{% endmacro %}")]);
+    fs::create_dir(dir.path().join("models")).unwrap();
+    let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"odd\xff.sql");
+    fs::write(dir.path().join("models").join(name), "select 1 as x").unwrap();
+    assert_eq!(Engine::open(dir.path()).unwrap().project().nodes.len(), 1);
+}
+
+fn history(config: &str) -> TempDir {
+    let model = format!("{{{{ config(materialized='incremental', {config}) }}}} select * from {{{{ ref('raw') }}}}");
+    project(&[("seeds/raw.csv", "id,v\n1,a\n2,b\n"), ("models/history.sql", &model)])
+}
+
+#[test]
+fn append_never_deletes() {
+    let dir = history("incremental_strategy='append', unique_key='id'");
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    run(&engine, RunRequest::default());
+    assert_eq!(cells(&engine, "model.history").len(), 4);
+}
+
+#[test]
+fn a_key_that_went_missing_does_not_wipe_the_history() {
+    let dir = history("unique_key='id'");
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    write(dir.path(), "models/history.sql", "{{ config(materialized='incremental', unique_key='id') }} select v from {{ ref('raw') }}");
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    let state = state(&engine, "model.history");
+    assert_eq!(state.status, Status::Error);
+    assert!(state.message.unwrap().contains("unique_key"));
+    assert_eq!(cells(&engine, "model.history").len(), 2);
+}
+
+#[test]
+fn a_model_can_refuse_to_be_rebuilt_from_scratch() {
+    let dir = history("full_refresh=false, incremental_strategy='append'");
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    run(&engine, RunRequest { full_refresh: true, ..RunRequest::default() });
+    assert_eq!(cells(&engine, "model.history").len(), 4);
+}
+
+#[test]
+fn new_columns_wait_for_a_rebuild_from_scratch() {
+    let dir = history("unique_key='id'");
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    write(
+        dir.path(),
+        "models/history.sql",
+        "{{ config(materialized='incremental', unique_key='id') }} select 'new' as extra, v, id from {{ ref('raw') }}",
+    );
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(state(&engine, "model.history").message, None);
+    assert_eq!(engine.columns("model.history").unwrap().len(), 2);
+    run(&engine, RunRequest { full_refresh: true, ..RunRequest::default() });
+    assert_eq!(engine.columns("model.history").unwrap().len(), 3);
+}
+
+#[test]
+fn settings_that_would_change_the_result_are_refused() {
+    for config in
+        ["merge_exclude_columns=['v']", "incremental_predicates=['id > 1']", "incremental_strategy='microbatch'", "on_schema_change='fail'"]
+    {
+        let dir = history(config);
+        let project = Engine::open(dir.path()).unwrap().project();
+        let error = project.node("model.history").unwrap().error.clone();
+        assert!(error.is_some_and(|e| e.contains("isn't supported yet")), "{config}");
+    }
+}
+
+#[test]
+fn a_red_light_also_stops_a_single_build() {
+    let dir = project(&[
+        ("models/a.sql", "select null as x"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+        ("models/s.yml", "models: [{name: a, columns: [{name: x, data_tests: [not_null]}]}]"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    run(&engine, RunRequest { node: Some("model.b".into()), ..RunRequest::default() });
+    assert_eq!(state(&engine, "model.b").status, Status::Skipped);
+}
+
+#[test]
+fn a_view_that_cannot_be_read_does_not_replace_a_working_one() {
+    let dir = project(&[("models/v.sql", "select 1 as x")]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    write(dir.path(), "models/v.sql", "select cast('no' || range as int) as x from range(2) where cast('no' || range as int) = 1");
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(state(&engine, "model.v").status, Status::Error);
+    assert_eq!(cells(&engine, "model.v"), [[Some("1".to_string())]]);
+}
+
+#[test]
+fn checks_work_on_ephemeral_models_filtered_rows_and_through_macros() {
+    let dir = project(&[
+        ("dbt_project.yml", "name: shop\nprofile: shop\ndata_tests: {+severity: warn}\n"),
+        ("models/e.sql", "{{ config(materialized='ephemeral') }} select 1 as id union all select null -- a comment"),
+        ("models/people.sql", "select 1 as id"),
+        ("models/t.sql", "select 1 as id union all select 2 union all select 9"),
+        (
+            "tests/generic/known.sql",
+            "{% test known(model, column_name) %} select * from {{ model }} where {{ column_name }} not in (select id from {{ ref('people') }}) {% endtest %}",
+        ),
+        (
+            "models/s.yml",
+            "models:\n  - name: e\n    columns: [{name: id, data_tests: [not_null]}]\n  - name: t\n    columns:\n      - name: id\n        \
+             data_tests:\n          - relationships: {arguments: {to: ref('people'), field: id}, config: {where: 'id < 5'}}\n          - known\n",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    let project = engine.project();
+    let check = |node: &str, name: &str| project.node(node).unwrap().checks.iter().find(|c| c.name == name).unwrap().clone();
+    assert!(check("model.t", "known").needs.contains(&"model.people".to_string()));
+    assert!(!check("model.t", "known").blocking);
+    run(&engine, RunRequest::default());
+    let failures = |node: &str, id: &str| state(&engine, node).checks[id].failures;
+    assert_eq!(failures("model.e", "test.not_null_e_id"), Some(1));
+    assert_eq!(failures("model.t", "test.relationships_t_id"), Some(1));
+    assert_eq!(failures("model.t", "test.known_t_id"), Some(2));
+}
+
+#[test]
+fn settings_in_yml_files_can_use_jinja() {
+    let dir = project(&[
+        ("dbt_project.yml", "name: shop\nprofile: shop\nmodels: {shop: {off: {+enabled: \"{{ target.name == 'prod' }}\"}}}\n"),
+        ("macros/names.sql", "{% macro generate_schema_name(custom, node) %}{{ node.resource_type }}_{{ node.fqn[1] }}{% endmacro %}"),
+        ("models/off/a.sql", "select 1 as x"),
+        ("models/sales/b.sql", "select 1 as x"),
+        ("models/s.yml", "models: [{name: b, config: {alias: \"{{ target.name }}_b\"}}]"),
+    ]);
+    let project = Engine::open(dir.path()).unwrap().project();
+    assert!(project.node("model.a").is_none());
+    assert_eq!(project.node("model.b").unwrap().relation.as_ref().unwrap().sql, "\"workshop\".\"model_sales\".\"dev_b\"");
+}
+
+#[test]
+fn gremlin_never_writes_in_your_database() {
+    let own = "shop: {target: dev, outputs: {dev: {type: duckdb, path: .gremlin/workshop.duckdb}}}\n";
+    for (profile, expected) in [
+        (own, "Gremlin's own folder"),
+        ("shop: {target: dev, outputs: {dev: {type: duckdb, path: data/workshop.duckdb}}}\n", "Give yours another name"),
+    ] {
+        let dir = project(&[("models/a.sql", "select 1 as x")]);
+        drop(Engine::open(dir.path()).unwrap());
+        write(dir.path(), "profiles.yml", profile);
+        assert!(format!("{:#}", Engine::open(dir.path()).err().unwrap()).contains(expected));
+    }
+    let dir = project(&[
+        ("profiles.yml", "shop: {target: dev, outputs: {dev: {type: duckdb, path: ':memory:', attach: [{path: archive.duckdb}]}}}\n"),
+        ("models/s.yml", "sources: [{name: app, tables: [{name: users}]}]"),
+    ]);
+    let project = Engine::open(dir.path()).unwrap().project();
+    assert!(project.node("source.app.users").unwrap().error.as_ref().unwrap().contains("in memory"));
+}
+
+#[test]
+fn endless_ephemeral_models_are_stopped_in_time() {
+    let mut files = vec![("models/e0.sql".to_string(), "{{ config(materialized='ephemeral') }} select 1 as x".to_string())];
+    for i in 1..40 {
+        let text = format!(
+            "{{{{ config(materialized='ephemeral') }}}} select * from {{{{ ref('e{0}') }}}} union all select * from {{{{ ref('e{0}') }}}}",
+            i - 1
+        );
+        files.push((format!("models/e{i}.sql"), text));
+    }
+    let files: Vec<_> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let project = Engine::open(project(&files).path()).unwrap().project();
+    assert!(project.nodes.iter().any(|n| n.error.as_ref().is_some_and(|e| e.contains("too long"))));
+}
+
+#[test]
+fn keys_work_as_in_dbt() {
+    let dir = project(&[
+        ("seeds/raw.csv", "id,order,v\n1,1,a\n1,2,b\n"),
+        ("models/several.sql", "{{ config(materialized='incremental', unique_key=['id', 'order']) }} select * from {{ ref('raw') }}"),
+        ("models/both.sql", "{{ config(materialized='incremental', unique_key=\"id || '-' || v\") }} select id, v from {{ ref('raw') }}"),
+        ("models/word.sql", "{{ config(materialized='incremental', unique_key='order') }} select * from {{ ref('raw') }}"),
+        (
+            "models/merged.sql",
+            "{{ config(materialized='incremental', incremental_strategy='merge', unique_key='id') }}
+             select id, v from {{ ref('raw') }} {% if is_incremental() %} where v in ('new', 'c') {% endif %}",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    write(dir.path(), "seeds/raw.csv", "id,order,v\n1,2,new\n2,3,c\n");
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    let values = |model: &str| -> Vec<String> {
+        let mut values: Vec<_> = cells(&engine, model).into_iter().map(|mut row| row.pop().unwrap().unwrap()).collect();
+        values.sort();
+        values
+    };
+    assert_eq!(values("model.several"), ["a", "c", "new"]);
+    assert_eq!(values("model.both"), ["a", "b", "c", "new"]);
+    // Both rows with the key are updated, where delete+insert would leave one.
+    assert_eq!(values("model.merged"), ["c", "new", "new"]);
+    // dbt doesn't quote a single key either, so this fails there too. Nothing is lost.
+    assert!(state(&engine, "model.word").message.unwrap().contains("syntax error"));
+    assert_eq!(values("model.word"), ["a", "b"]);
+}
+
+#[test]
+fn what_a_later_run_reads_has_to_be_announced() {
+    let sql = "{{ config(materialized='incremental') }} select 1 as x
+        {% if is_incremental() %} union all select x from {{ ref('other') }} {% endif %}";
+    let dir = project(&[
+        ("models/other.sql", "select 2 as x"),
+        ("models/hidden.sql", sql),
+        ("models/told.sql", &format!("-- depends_on: {{{{ ref('other') }}}}\n{sql}")),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    assert_eq!(engine.project().node("model.told").unwrap().parents, ["model.other"]);
+    run(&engine, RunRequest::default());
+    assert_eq!(state(&engine, "model.hidden").status, Status::Built);
+    run(&engine, RunRequest::default());
+    assert!(state(&engine, "model.hidden").message.unwrap().contains("-- depends_on: {{ ref('other') }}"));
+    assert_eq!(cells(&engine, "model.told").len(), 3);
+}
+
+#[test]
+fn a_check_that_refuses_its_settings_stops_what_follows() {
+    let dir = project(&[
+        ("models/a.sql", "select 1 as x"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+        ("models/s.yml", "models: [{name: a, data_tests: [picky]}]"),
+        ("tests/generic/picky.sql", "{% test picky(model) %}{{ exceptions.raise_compiler_error('no thanks') }}{% endtest %}"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let check = &state(&engine, "model.a").checks["test.picky_a"];
+    assert_eq!((check.status, check.stops), (CheckStatus::Error, true));
+    assert_eq!(state(&engine, "model.b").status, Status::Skipped);
+}
+
+#[test]
+fn bad_data_far_upstream_is_noticed_too() {
+    let dir = project(&[
+        ("models/a.sql", "select 1 as x"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+        ("models/c.sql", "select * from {{ ref('b') }}"),
+        ("tests/fine.sql", "select * from {{ ref('a') }} where x = 2"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    write(dir.path(), "models/a.sql", "select 2 as x");
+    engine.reload().unwrap();
+    let only = |id: &str| RunRequest { node: Some(id.into()), ..RunRequest::default() };
+    run(&engine, only("model.a"));
+    assert!(state(&engine, "model.a").checks["test.fine"].stops);
+    run(&engine, only("model.c"));
+    assert_eq!(state(&engine, "model.c").status, Status::Skipped);
+}
+
+#[test]
+fn checks_follow_the_settings_of_their_folder() {
+    let dir = project(&[
+        ("models/staging/a.sql", "select 1 as x union all select 1"),
+        ("models/staging/s.yml", "models: [{name: a, columns: [{name: x, data_tests: [unique]}]}]"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+    ]);
+    write(dir.path(), "dbt_project.yml", "name: shop\nprofile: shop\ndata_tests: {shop: {staging: {+severity: warn}}}\n");
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let check = &state(&engine, "model.a").checks["test.unique_a_x"];
+    assert_eq!((check.status, check.stops), (CheckStatus::Failed, false));
+    assert_eq!(state(&engine, "model.b").status, Status::Built);
+}
+
+#[test]
+fn a_setting_that_cannot_be_read_is_an_error() {
+    let dir = history("incremental_strategy='append'");
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    // This was meant to protect the table, so guessing "no" would cost someone their history.
+    write(dir.path(), "models/s.yml", "models: [{name: history, config: {full_refresh: \"{{ var('allowed') }}\"}}]");
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    run(&engine, RunRequest { full_refresh: true, ..RunRequest::default() });
+    assert!(state(&engine, "model.history").message.unwrap().contains("The setting 'full_refresh' can't be read"));
+    assert_eq!(cells(&engine, "model.history").len(), 2);
+}
+
+#[test]
+fn a_check_that_could_not_run_yet_is_not_a_success() {
+    let dir = project(&[
+        ("models/a.sql", "select 1 as x"),
+        ("models/lookup.sql", "select 1 as x"),
+        ("models/s.yml", "models: [{name: a, columns: [{name: x, data_tests: [{relationships: {to: ref('lookup'), field: x}}]}]}]"),
+    ]);
+    let gremlin = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_gremlin")).arg("run").args(args).arg(dir.path()).output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let (code, text) = gremlin(&["--select", "a"]);
+    assert!(code == Some(1) && text.contains("was not checked") && text.contains("1 not checked"), "{text}");
+    assert_eq!(gremlin(&[]).0, Some(0));
+}
+
+#[test]
+fn a_semicolon_at_the_end_is_refused_as_in_dbt() {
+    let dir = project(&[("models/a.sql", "select 1 as x;")]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert!(state(&engine, "model.a").message.unwrap().contains("syntax error at or near \";\""));
+}
+
+#[test]
+fn seeds_never_lose_digits() {
+    let dir = project(&[("seeds/n.csv", "b,c\n9007199254740993.5,1.0\n2,2\n"), ("seeds/huge.csv", "a\n1\n1e400\n")]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let kinds: Vec<_> = engine.rows("seed.n", 5).unwrap().columns.iter().map(|c| c.kind.clone()).collect();
+    assert_eq!(kinds, ["DOUBLE", "INTEGER"]);
+    // Too large for any number type: either kept as text or refused, never changed in silence.
+    match engine.rows("seed.huge", 5) {
+        Ok(rows) => assert_eq!(rows.columns[0].kind, "VARCHAR"),
+        Err(_) => assert_eq!(state(&engine, "seed.huge").status, Status::Error),
+    }
+}
+
+#[test]
+fn yml_merges_equal_test_names_and_unknown_databases() {
+    let dir = project(&[
+        ("profiles.yml", "base: &base {type: duckdb, path: shop.duckdb}\nshop: {target: dev, outputs: {dev: {<<: *base, schema: mine}}}\n"),
+        ("models/a.sql", "select 1 as x"),
+        ("models/s.yml", "sources: [{name: app, database: workshop, tables: [{name: users}]}]"),
+        ("tests/one/same.sql", "select * from {{ ref('a') }} where x = 1"),
+        ("tests/two/same.sql", "select * from {{ ref('a') }} where x = 2"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    let project = engine.project();
+    assert_eq!(project.node("model.a").unwrap().relation.as_ref().unwrap().schema, "mine");
+    assert!(project.node("source.app.users").unwrap().error.as_ref().unwrap().contains("no database called 'workshop'"));
+    run(&engine, RunRequest::default());
+    let mut failures: Vec<_> = state(&engine, "model.a").checks.values().map(|c| c.failures).collect();
+    failures.sort();
+    assert_eq!(failures, [Some(0), Some(1)]);
+}

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, rebuild]
   pull_request:
     branches: [main]
 
@@ -33,3 +33,27 @@ jobs:
 
       - name: Run full Python test suite
         run: python3 -m unittest discover -s tests -v
+
+  gremlin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+
+      # Compiling DuckDB takes most of the time, so keep it between runs.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            engine/target
+          key: engine-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock') }}
+
+      - name: Build and check the engine and the world
+        run: make check

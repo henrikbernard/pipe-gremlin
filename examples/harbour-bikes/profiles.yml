@@ -1,0 +1,8 @@
+# Used by dbt itself. Gremlin builds in its own database, .gremlin/workshop.duckdb.
+harbour_bikes:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: harbour_bikes.duckdb
+      threads: 4

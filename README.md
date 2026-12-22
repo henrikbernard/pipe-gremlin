@@ -1,8 +1,45 @@
 # Pipe Gremlin
 
+This branch holds two versions: [the rebuild](#the-rebuild), where you walk around inside your own dbt project, and [the Python app](#the-python-app) it will replace.
+
+## The rebuild
+
+Your dbt project becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. You walk through it with a gremlin that leads you to whatever is broken.
+
+You need [Rust](https://rustup.rs) 1.90 or newer, Node.js 22 and a C++ compiler. The first build also compiles DuckDB, which takes several minutes.
+
+```bash
+make open                                  # builds everything and opens the example
+engine/target/release/gremlin open <path>  # opens your own dbt project
+```
+
+The [example](examples/harbour-bikes/README.md) has a mistake in its data for you to find and fix.
+
+| Key | |
+| --- | --- |
+| `W` `A` `S` `D` or arrows | Walk. Hold `Shift` to run |
+| `E` | Look inside the machine next to you: rows, checks, SQL and columns |
+| `R` | Run the factory, or stop it |
+| `G` | Ask the gremlin for the next problem |
+| `/` | Find a machine and travel to it |
+
+Keep your own editor open next to it. The factory follows every file you save.
+
+`gremlin run <path>` builds and checks a project without the world, and exits with 1 when something fails.
+
+### What happens to your data
+
+Gremlin runs your project on DuckDB and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. It opens the database in your `profiles.yml` read-only, and only while it needs it. `dbt build` keeps working on the same project. Deploying to production isn't here yet.
+
+### What it understands
+
+Models (view, table, incremental with `append`, `delete+insert` or a plain `merge`, ephemeral), seeds, sources, exposures, your own macros, variables, and generic and singular tests with `where` and `severity`. It says so when a project uses something it can't run yet: dbt packages, snapshots, Python models, hooks, unit tests, some incremental settings, or a warehouse other than DuckDB. Where dbt refuses something, so does Gremlin: a green factory should also be green in production.
+
+## The Python app
+
 Build a data pipeline on a shared 3D floor or 2D map. Engineers can connect sources, edit transforms and check real rows. Agents can propose SQL, diagnose failures and run the saved design. Pipe Gremlin uses Python 3.11+ and the bundled browser assets.
 
-## Start locally
+### Start locally
 
 ```bash
 python3 -m pipe_gremlin serve
@@ -10,7 +47,7 @@ python3 -m pipe_gremlin serve
 
 Open [the builder](http://127.0.0.1:8765). A fresh installation opens **My pipeline** with an empty floor. The workspace menu also contains a populated example. In an existing installation, choose **+ New pipeline** to start from scratch.
 
-## From database to mart
+### From database to mart
 
 1. In **Dev**, click **Database**, then click the floor. Give the asset a name.
    - For SQLite, enter a file path accessible to the server and choose **Discover Tables**. You can also upload a database file.
@@ -22,7 +59,7 @@ Open [the builder](http://127.0.0.1:8765). A fresh installation opens **My pipel
 
 Drag assets to move them. Use **Connect assets** to wire existing assets or drag between ports in 2D. Press Esc to cancel placement. The builder also accepts CSV, JSON, REST APIs, webhooks, Python transforms and [tick](https://github.com/henrikbernard/tick) discovery snapshots.
 
-## Work with agents
+### Work with agents
 
 Select an input asset and choose **Ask agent**. Choose a provider and enter an API key for this request, or set a server environment variable before startup. You can change the model in the editor.
 
@@ -42,7 +79,7 @@ The workspace agent API uses `POST /api/workspaces/<id>/agents/draft` with `sour
 
 Keep the server on a trusted machine. Read [the security notes](SECURITY.md) before using real credentials or sharing access.
 
-## CLI and verification
+### CLI and verification
 
 ```bash
 ./bin/pipe-gremlin run --workspace ws_aether --env dev

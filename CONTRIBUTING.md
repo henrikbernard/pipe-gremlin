@@ -2,9 +2,15 @@
 
 Thank you for your interest in contributing to Pipe Gremlin!
 
+## The Rebuild
+
+The Rust engine in `engine/` and the 3D world in `world/` are built and checked with `make check`. For quick changes to the world, run `npm run build` in `world/` and reload the page: a debug build of the engine (`cargo run -- open ../examples/harbour-bikes` in `engine/`) reads it from disk.
+
+The rest of this file is about the Python app.
+
 ## Development Setup
 
-Pipe Gremlin has **zero external runtime dependencies** — only Python 3.11+ is required (plus Node.js for optional JS syntax validation, and Blender 3.6+ if you want to edit native `.blend` 3D assets).
+The Python app has **zero external runtime dependencies** — only Python 3.11+ is required (plus Node.js for optional JS syntax validation, and Blender 3.6+ if you want to edit native `.blend` 3D assets).
 
 ```bash
 # Run the server locally

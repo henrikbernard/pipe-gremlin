@@ -1,0 +1,88 @@
+version: 2
+
+models:
+  - name: stg_trips
+    description: Trips with a readable length in minutes
+    columns:
+      - name: minutes
+        data_tests: [not_negative]
+      - name: bike_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_bikes')
+                field: bike_id
+
+  - name: stg_bikes
+    description: Bikes, and whether they have a motor
+    columns:
+      - name: bike_id
+        data_tests: [unique, not_null]
+      - name: model
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [classic, electric]
+      - name: last_serviced_on
+        description: Empty when a bike has never been to the workshop
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+
+  - name: daily_trips
+    description: How busy each day was, next to the weather
+    columns:
+      - name: day
+        data_tests: [unique, not_null]
+      - name: rain_mm
+        data_tests: [not_null]
+
+  - name: station_visits
+    description: Every arrival and departure at a station
+    columns:
+      - name: station_id
+        description: The station where the bike was picked up or returned
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stations')
+                field: station_id
+
+  - name: station_balance
+    description: Which stations fill up and which run empty
+    columns:
+      - name: station_id
+        data_tests: [unique]
+
+  - name: trip_history
+    description: Every trip ever made. Later runs only add new trips.
+    columns:
+      - name: trip_id
+        data_tests: [unique]
+
+  - name: bikes_due_for_service
+    description: Bikes with more than twelve hours in the saddle
+
+seeds:
+  - name: stations
+    description: Every docking station in the harbour
+    columns:
+      - name: station_id
+        data_tests: [unique, not_null]
+  - name: weather
+    description: Daily readings from the weather tower
+
+exposures:
+  - name: morning_van_route
+    label: Morning van route
+    type: application
+    description: Tells the van crew where to pick up bikes and where to leave them
+    owner: {name: Van crew}
+    depends_on: [ref('station_balance')]
+  - name: city_dashboard
+    label: City dashboard
+    type: dashboard
+    description: The public page about how the city cycles
+    owner: {name: City}
+    depends_on: [ref('daily_trips'), ref('trip_history')]

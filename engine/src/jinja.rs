@@ -1,0 +1,611 @@
+//! The dbt flavour of Jinja: ref(), source(), config(), var() and project macros.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use minijinja::{
+    Environment, Error, ErrorKind, State, UndefinedBehavior,
+    value::{Kwargs, Object, Rest, Value, ValueOrKwargs},
+};
+use serde_json::{Map, Value as Json};
+
+/// Enough for very large generated models, but an endless loop still stops.
+const FUEL: u64 = 20_000_000;
+/// Every macro call has its own fuel, so the number of calls is limited as well.
+const MAX_CALLS: u32 = 200_000;
+const MAX_DEPTH: u32 = 40;
+/// Project macros are stored under this prefix. The plain name belongs to a `ProjectMacro`.
+const PREFIX: &str = "gremlin_macro__";
+
+const BUILTIN_CHECKS: &str = r#"
+{%- macro test_not_null(model, column_name) -%}
+select * from {{ model }} where {{ column_name }} is null
+{%- endmacro -%}
+{%- macro test_unique(model, column_name) -%}
+select {{ column_name }} as unique_field, count(*) as n_records
+from {{ model }}
+where {{ column_name }} is not null
+group by {{ column_name }}
+having count(*) > 1
+{%- endmacro -%}
+{%- macro test_accepted_values(model, column_name, values, quote=true) -%}
+select {{ column_name }} as value_field, count(*) as n_records
+from {{ model }}
+group by {{ column_name }}
+having {{ column_name }} not in (
+  {%- for v in values %}{% if quote %}'{{ v | string | replace("'", "''") }}'{% else %}{{ v }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor -%}
+)
+{%- endmacro -%}
+{%- macro test_relationships(model, column_name, to, field) -%}
+with child as (select * from {{ model }} where {{ column_name }} is not null)
+select child.*
+from child
+left join {{ to }} as parent on child.{{ column_name }} = parent.{{ field }}
+where parent.{{ field }} is null
+{%- endmacro -%}
+"#;
+const BUILTIN_CHECK_NAMES: [&str; 4] = ["test_not_null", "test_unique", "test_accepted_values", "test_relationships"];
+
+/// What a piece of Jinja asked for while it rendered.
+#[derive(Default, Debug, Clone)]
+pub struct Seen {
+    pub refs: Vec<String>,
+    pub sources: Vec<(String, String)>,
+    pub config: Map<String, Json>,
+}
+
+/// How every message about something that dbt can do and Gremlin can't (yet) ends.
+pub const NOT_YET: &str = "supported yet";
+
+#[derive(Debug, Clone)]
+pub struct Relation {
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    /// What gets written into the SQL.
+    pub sql: String,
+}
+
+impl Relation {
+    pub fn table(database: &str, schema: &str, name: &str) -> Self {
+        let sql = [database, schema, name].map(quote_ident).join(".");
+        Self { database: database.into(), schema: schema.into(), name: name.into(), sql }
+    }
+}
+
+impl Object for Relation {
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        Some(Value::from(match key.as_str()? {
+            "database" => self.database.clone(),
+            "schema" => self.schema.clone(),
+            "name" | "identifier" | "table" => self.name.clone(),
+            _ => return None,
+        }))
+    }
+    fn is_true(self: &Arc<Self>) -> bool {
+        true
+    }
+    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.sql)
+    }
+}
+
+#[derive(Default)]
+struct Scope {
+    /// False while we only want to learn what a file depends on.
+    executing: bool,
+    incremental: bool,
+    seen: Seen,
+    /// The first thing the text asked for that Gremlin doesn't have.
+    unsupported: Option<String>,
+    settings: Map<String, Json>,
+    refs: HashMap<String, Relation>,
+    sources: HashMap<(String, String), Relation>,
+}
+
+type Shared = Arc<Mutex<Scope>>;
+
+fn lock(scope: &Shared) -> MutexGuard<'_, Scope> {
+    scope.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn from_json(json: &Json) -> Value {
+    match json {
+        Json::Null => Value::from(()),
+        Json::Bool(b) => Value::from(*b),
+        Json::Number(n) => n.as_i64().map(Value::from).unwrap_or_else(|| Value::from(n.as_f64())),
+        Json::String(s) => Value::from(s.as_str()),
+        Json::Array(list) => Value::from(list.iter().map(from_json).collect::<Vec<_>>()),
+        Json::Object(map) => Value::from_pairs(map.iter().map(|(k, v)| (k.as_str(), from_json(v)))),
+    }
+}
+
+fn fail(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidOperation, message.into())
+}
+
+#[derive(Debug)]
+struct ConfigObject(Shared);
+
+impl fmt::Debug for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Scope")
+    }
+}
+
+impl Object for ConfigObject {
+    fn call(self: &Arc<Self>, _: &mut State<'_, '_>, args: &[Value]) -> Result<Value, Error> {
+        let (kwargs,): (Kwargs,) = minijinja::value::from_args(args)?;
+        let mut scope = lock(&self.0);
+        for key in kwargs.args() {
+            let value: Value = kwargs.peek(key)?;
+            let json = serde_json::to_value(&value).map_err(|e| fail(format!("config({key}=…): {e}")))?;
+            scope.seen.config.insert(key.to_string(), json);
+        }
+        Ok(Value::from(""))
+    }
+    fn call_method(self: &Arc<Self>, _: &mut State<'_, '_>, method: &str, args: &[Value]) -> Result<Value, Error> {
+        if !matches!(method, "get" | "require") {
+            return Err(fail(format!("config.{method}() isn't {NOT_YET}")));
+        }
+        let (key, rest, named): (String, Rest<Value>, Kwargs) = minijinja::value::from_args(args)?;
+        let default = default_of(&rest, &named)?;
+        let scope = lock(&self.0);
+        match scope.seen.config.get(&key).or_else(|| scope.settings.get(&key)) {
+            Some(value) => Ok(from_json(value)),
+            None if method == "require" && scope.executing => Err(fail(format!("config '{key}' is required"))),
+            None => Ok(default.unwrap_or(Value::from(()))),
+        }
+    }
+}
+
+/// The fallback of var() and friends: the second argument, or default=…, and none counts as one.
+fn default_of(rest: &[Value], named: &Kwargs) -> Result<Option<Value>, Error> {
+    match rest.first() {
+        Some(value) => Ok(Some(value.clone())),
+        None if named.has("default") => named.get("default").map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Objects that exist in dbt but need a live warehouse session.
+#[derive(Debug)]
+struct Unsupported(&'static str, Shared);
+
+impl Object for Unsupported {
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        // An unknown value counts as false in an "if", which would quietly pick the wrong SQL.
+        lock(&self.1).unsupported.get_or_insert(format!("{}.{key} isn't {NOT_YET}", self.0));
+        None
+    }
+    fn call_method(self: &Arc<Self>, _: &mut State<'_, '_>, method: &str, args: &[Value]) -> Result<Value, Error> {
+        if self.0 == "exceptions" {
+            let text = args.first().map(|v| v.to_string()).unwrap_or_default();
+            return if method == "warn" { Ok(Value::from("")) } else { Err(fail(text)) };
+        }
+        Err(fail(format!("{}.{method}() isn't {NOT_YET}", self.0)))
+    }
+}
+
+thread_local! {
+    /// What a macro handed to return(), on its way to whoever called that macro.
+    static RETURNED: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static CALLS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A macro from the project. In dbt, return() ends a macro on the spot and keeps lists and numbers
+/// what they are. Templates can't do that by themselves, so return() raises an error that stops here.
+#[derive(Debug)]
+struct ProjectMacro(String);
+
+impl Object for ProjectMacro {
+    fn call(self: &Arc<Self>, state: &mut State<'_, '_>, args: &[Value]) -> Result<Value, Error> {
+        let (depth, calls) = (DEPTH.get(), CALLS.get());
+        if depth >= MAX_DEPTH || calls >= MAX_CALLS {
+            return Err(fail(format!("{}() never seems to finish", self.0)));
+        }
+        DEPTH.set(depth + 1);
+        CALLS.set(calls + 1);
+        let name = format!("{PREFIX}{}", self.0);
+        let result = state
+            .env()
+            .get_template("__macros")
+            .and_then(|template| template.render_captured(()))
+            .and_then(|mut module| module.with_state_mut(|inside| inside.call_macro(&name, args)));
+        DEPTH.set(depth);
+        match result {
+            Ok(text) => Ok(Value::from(text)),
+            Err(error) => RETURNED.take().ok_or(error),
+        }
+    }
+}
+
+pub struct Jinja {
+    env: Environment<'static>,
+    scope: Shared,
+    macros: BTreeSet<String>,
+    prelude: String,
+}
+
+pub struct Target {
+    pub name: String,
+    pub schema: String,
+    pub database: String,
+}
+
+impl Jinja {
+    pub fn new(project: &str, target: &Target, vars: Map<String, Json>) -> Self {
+        let scope: Shared = Arc::default();
+        let mut env = Environment::new();
+        env.set_undefined_behavior(UndefinedBehavior::SemiStrict);
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_fuel(Some(FUEL));
+
+        let (s, own) = (scope.clone(), project.to_string());
+        env.add_function("ref", move |first: String, second: Option<String>, kwargs: Kwargs| {
+            if kwargs.has("v") || kwargs.has("version") {
+                return Err(fail(format!("versioned models, ref(…, v=…), aren't {NOT_YET}")));
+            }
+            if second.is_some() && first != own {
+                return Err(fail(format!("'{first}' is another project or a package, and those aren't {NOT_YET}")));
+            }
+            let name = second.unwrap_or(first);
+            let mut scope = lock(&s);
+            scope.seen.refs.push(name.clone());
+            if !scope.executing {
+                return Ok(Value::from_object(Relation::table("", "", &name)));
+            }
+            let found = scope.refs.get(&name).cloned();
+            found.map(Value::from_object).ok_or_else(|| fail(format!("there is no model or seed called '{name}'")))
+        });
+
+        let s = scope.clone();
+        env.add_function("source", move |source: String, table: String| {
+            let mut scope = lock(&s);
+            let key = (source, table);
+            scope.seen.sources.push(key.clone());
+            if !scope.executing {
+                return Ok(Value::from_object(Relation::table("", &key.0, &key.1)));
+            }
+            let found = scope.sources.get(&key).cloned();
+            found.map(Value::from_object).ok_or_else(|| fail(format!("there is no source called '{}.{}'", key.0, key.1)))
+        });
+
+        env.add_function("var", move |name: String, rest: Rest<Value>, named: Kwargs| match vars.get(&name) {
+            Some(value) => Ok(from_json(value)),
+            None => default_of(&rest, &named)?.ok_or_else(|| fail(format!("var '{name}' has no value in dbt_project.yml"))),
+        });
+        env.add_function("env_var", |name: String, rest: Rest<Value>, named: Kwargs| {
+            // Rendered SQL is shown on screen, so secrets stay in the profile, as in dbt.
+            if name.starts_with("DBT_ENV_SECRET") {
+                return Err(fail(format!("{name} is a secret and can only be used in profiles.yml")));
+            }
+            read_env(&name, default_of(&rest, &named)?)
+        });
+
+        let s = scope.clone();
+        env.add_function("is_incremental", move || lock(&s).incremental);
+        env.add_function("log", |_: Value, _: Kwargs| "");
+        env.add_function("print", |_: Value| "");
+        env.add_function("return", |value: Value| -> Result<Value, Error> {
+            if DEPTH.get() == 0 {
+                return Err(fail("return() only works inside a macro"));
+            }
+            RETURNED.set(Some(value));
+            Err(fail("return() was called"))
+        });
+        for name in ["run_query", "statement", "load_result"] {
+            env.add_function(name, move |_: Rest<ValueOrKwargs>| -> Result<Value, Error> {
+                Err(fail(format!("{name}() isn't {NOT_YET}")))
+            });
+        }
+
+        env.add_global("config", Value::from_object(ConfigObject(scope.clone())));
+        for name in ["adapter", "exceptions", "dbt", "graph", "modules"] {
+            env.add_global(name, Value::from_object(Unsupported(name, scope.clone())));
+        }
+        env.add_global("project_name", project.to_string());
+        env.add_global(
+            "target",
+            from_json(&serde_json::json!({
+                // Whatever the profile says, the SQL runs on DuckDB here.
+                "name": target.name, "schema": target.schema, "database": target.database, "type": "duckdb",
+                "profile_name": project, "threads": 4,
+            })),
+        );
+        env.add_template("__checks", BUILTIN_CHECKS).expect("built-in checks are valid Jinja");
+        let mut jinja = Self { env, scope, macros: BTreeSet::new(), prelude: String::new() };
+        jinja.rebuild_prelude();
+        jinja
+    }
+
+    /// Adds every macro file. Files that don't parse are returned with the reason.
+    pub fn add_macros(&mut self, files: Vec<(String, String)>) -> Vec<(String, String)> {
+        let (mut all, mut bad) = (String::new(), Vec::new());
+        for (path, text) in files {
+            let (text, names) = macro_tags(&text);
+            match self.env.template_from_str(&text) {
+                Ok(_) => {
+                    all.push_str(&text);
+                    all.push('\n');
+                    self.macros.extend(names);
+                }
+                Err(e) => bad.push((path, explain(&e))),
+            }
+        }
+        if let Err(e) = self.env.add_template_owned("__macros", all) {
+            bad.push(("The macros folder".into(), explain(&e)));
+            self.macros.clear();
+        }
+        for name in &self.macros {
+            self.env.add_global(name.clone(), Value::from_object(ProjectMacro(name.clone())));
+        }
+        self.rebuild_prelude();
+        bad
+    }
+
+    /// Imports go on the first line of every file, so reported line numbers stay right.
+    fn rebuild_prelude(&mut self) {
+        // A project may bring its own version of a built-in check.
+        let names: Vec<_> = BUILTIN_CHECK_NAMES.into_iter().filter(|n| !self.macros.contains(*n)).collect();
+        self.prelude = if names.is_empty() { String::new() } else { format!("{{% from '__checks' import {} %}}", names.join(", ")) };
+    }
+
+    pub fn has_macro(&self, name: &str) -> bool {
+        self.macros.contains(name) || BUILTIN_CHECK_NAMES.contains(&name)
+    }
+
+    pub fn add_ref(&self, name: &str, relation: Relation) {
+        lock(&self.scope).refs.insert(name.into(), relation);
+    }
+
+    pub fn add_source(&self, source: &str, table: &str, relation: Relation) {
+        lock(&self.scope).sources.insert((source.into(), table.into()), relation);
+    }
+
+    /// First pass: find out what the file depends on and how it's configured.
+    pub fn scan(&mut self, text: &str) -> (Seen, Option<String>) {
+        self.env.add_global("this", Value::from_object(Relation::table("", "", "this")));
+        self.env.add_global("execute", false);
+        let result = self.render(text, false, false, Map::new());
+        let mut seen = self.seen();
+        let (mut refs, mut sources) = (HashSet::new(), HashSet::new());
+        seen.refs.retain(|name| refs.insert(name.clone()));
+        seen.sources.retain(|name| sources.insert(name.clone()));
+        (seen, result.err())
+    }
+
+    /// What the last rendered text asked for.
+    pub fn seen(&self) -> Seen {
+        std::mem::take(&mut lock(&self.scope).seen)
+    }
+
+    /// Second pass: produce the SQL that runs.
+    pub fn compile(&mut self, text: &str, this: &Relation, settings: Map<String, Json>, incremental: bool) -> Result<String, String> {
+        self.env.add_global("this", Value::from_object(this.clone()));
+        self.env.add_global("execute", true);
+        self.render(text, true, incremental, settings)
+    }
+
+    /// Renders a value from a YAML file, such as "{{ target.schema }}_raw".
+    pub fn text(&mut self, text: &str) -> Result<String, String> {
+        if !text.contains("{{") && !text.contains("{%") {
+            return Ok(text.into());
+        }
+        self.env.add_global("execute", true);
+        self.render(text, true, false, Map::new())
+    }
+
+    fn render(&self, text: &str, executing: bool, incremental: bool, settings: Map<String, Json>) -> Result<String, String> {
+        {
+            let mut scope = lock(&self.scope);
+            scope.executing = executing;
+            scope.incremental = incremental;
+            scope.settings = settings;
+            scope.seen = Seen::default();
+            scope.unsupported = None;
+        }
+        CALLS.set(0);
+        RETURNED.set(None);
+        let source = format!("{}{}", self.prelude, text);
+        let text = self.env.render_str(&source, ()).map(|s| s.trim().to_string()).map_err(|e| explain(&e))?;
+        match lock(&self.scope).unsupported.take() {
+            Some(why) => Err(why),
+            None => Ok(text),
+        }
+    }
+}
+
+pub fn read_env(name: &str, default: Option<Value>) -> Result<Value, Error> {
+    std::env::var(name).ok().map(Value::from).or(default).ok_or_else(|| fail(format!("environment variable {name} isn't set")))
+}
+
+/// Renders profiles.yml values, where secrets are allowed.
+pub fn render_profile_text(text: &str) -> Result<String, String> {
+    if !text.contains("{{") && !text.contains("{%") {
+        return Ok(text.into());
+    }
+    let mut env = Environment::new();
+    env.add_function("env_var", |name: String, rest: Rest<Value>, named: Kwargs| read_env(&name, default_of(&rest, &named)?));
+    env.render_str(text, ()).map_err(|e| explain(&e))
+}
+
+/// One readable line instead of a stack of template frames.
+fn explain(error: &Error) -> String {
+    let mut deepest = error;
+    let mut line = error.line();
+    while let Some(inner) = std::error::Error::source(deepest).and_then(|e| e.downcast_ref::<Error>()) {
+        deepest = inner;
+        line = line.or(inner.line());
+    }
+    let what = deepest.detail().map(str::to_string).unwrap_or_else(|| deepest.kind().to_string());
+    match line {
+        Some(line) => format!("Line {line}: {what}"),
+        None => what,
+    }
+}
+
+/// Lists the macros in a file, and turns dbt's {% test %} blocks into macros, which is what they are.
+fn macro_tags(text: &str) -> (String, Vec<String>) {
+    let (mut out, mut names, mut rest) = (String::with_capacity(text.len()), Vec::new(), text);
+    loop {
+        let Some(at) = rest.find(['{']) else {
+            out.push_str(rest);
+            return (out, names);
+        };
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with("{#") {
+            let end = rest.find("#}").map_or(rest.len(), |i| i + 2);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        if !rest.starts_with("{%") {
+            out.push('{');
+            rest = &rest[1..];
+            continue;
+        }
+        let end = rest.find("%}").map_or(rest.len(), |i| i + 2);
+        let tag = &rest[..end];
+        rest = &rest[end..];
+        let body = tag[2..].trim_start_matches(['-', '+']).trim_start();
+        let word = body.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+        let after = body[word.len()..].trim_start();
+        let name: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let lead = &tag[..tag.len() - tag[2..].trim_start_matches(['-', '+']).len()];
+        match word {
+            "macro" => {
+                out.push_str(&format!("{lead} macro {PREFIX}{after}"));
+                names.push(name);
+            }
+            "test" | "data_test" => {
+                out.push_str(&format!("{lead} macro {PREFIX}test_{after}"));
+                names.push(format!("test_{name}"));
+            }
+            "endtest" | "enddata_test" => out.push_str(&format!("{lead} endmacro {after}")),
+            _ => out.push_str(tag),
+        }
+    }
+}
+
+pub fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+pub fn quote_text(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jinja() -> Jinja {
+        let target = Target { name: "dev".into(), schema: "main".into(), database: "workshop".into() };
+        let vars = serde_json::json!({"cutoff": 7}).as_object().unwrap().clone();
+        Jinja::new("p", &target, vars)
+    }
+
+    #[test]
+    fn scan_finds_dependencies_and_config() {
+        let mut j = jinja();
+        let (seen, error) = j.scan(
+            "{{ config(materialized='table', tags=['a']) }}\nselect * from {{ ref('x') }} join {{ source('raw', 'y') }} using (id) where n > {{ var('cutoff') }}",
+        );
+        assert_eq!(error, None);
+        assert_eq!(seen.refs, ["x"]);
+        assert_eq!(seen.sources, [("raw".to_string(), "y".to_string())]);
+        assert_eq!(seen.config["materialized"], "table");
+    }
+
+    #[test]
+    fn macros_can_call_macros_from_other_files_and_test_blocks_work() {
+        let mut j = jinja();
+        let bad = j.add_macros(vec![
+            ("a.sql".into(), "{% macro cents(c) %}({{ round_to(c) }} / 100){% endmacro %}".into()),
+            ("b.sql".into(), "{# {% macro no() %} #}{%- macro round_to(c) -%} round({{ c }}) {%- endmacro -%}".into()),
+            (
+                "c.sql".into(),
+                "{% test positive(model, column_name) %}select * from {{ model }} where {{ column_name }} <= 0{% endtest %}".into(),
+            ),
+            ("d.sql".into(), "{% materialization x %}{% endmaterialization %}".into()),
+        ]);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].0, "d.sql");
+        let this = Relation::table("w", "main", "t");
+        assert_eq!(j.compile("{{ cents('amount') }}", &this, Map::new(), false).unwrap(), "(round(amount) / 100)");
+        assert!(j.has_macro("test_positive") && !j.has_macro("no"));
+        assert_eq!(
+            j.compile("{{ test_positive(model=this, column_name='n') }}", &this, Map::new(), false).unwrap(),
+            "select * from \"w\".\"main\".\"t\" where n <= 0"
+        );
+    }
+
+    #[test]
+    fn return_ends_a_macro_and_keeps_its_value() {
+        let mut j = jinja();
+        let bad = j.add_macros(vec![(
+            "a.sql".into(),
+            "{% macro pick(n) %}noise{% if n > 1 %}{{ return('many') }}{% endif %}{% do return('one') %}more noise{% endmacro %}
+             {% macro days() %}{{ return(['mon', 'tue']) }}{% endmacro %}
+             {% macro outer() %}[{{ pick(5) }}]{% endmacro %}
+             {% macro forever() %}{{ forever() }}{% endmacro %}
+             {% macro broken() %}{{ return(ref('nope')) }}{% endmacro %}"
+                .into(),
+        )]);
+        assert!(bad.is_empty(), "{bad:?}");
+        let this = Relation::table("w", "main", "t");
+        let mut show = |text: &str| j.compile(text, &this, Map::new(), false);
+        assert_eq!(show("{{ pick(2) }} {{ pick(1) }} {{ outer() }}").unwrap(), "many one [many]");
+        assert_eq!(show("{% for d in days() %}{{ d }}{% if not loop.last %}, {% endif %}{% endfor %}").unwrap(), "mon, tue");
+        assert!(show("{{ forever() }}").unwrap_err().contains("never seems to finish"));
+        assert!(show("{{ broken() }}").unwrap_err().contains("'nope'"));
+        assert!(show("{{ return(1) }}").unwrap_err().contains("inside a macro"));
+    }
+
+    #[test]
+    fn defaults_work_by_position_and_by_name() {
+        let mut j = jinja();
+        let this = Relation::table("w", "main", "t");
+        let mut show = |text: &str| j.compile(text, &this, Map::new(), false);
+        assert_eq!(show("{{ var('cutoff', 1) }} {{ var('gone', 2) }} {{ var('gone', default=3) }}").unwrap(), "7 2 3");
+        assert_eq!(show("{% if var('gone', none) is none %}nothing{% endif %}").unwrap(), "nothing");
+        assert_eq!(show("{{ env_var('GREMLIN_TEST_GONE', 'a') }}{{ env_var('GREMLIN_TEST_GONE', default='b') }}").unwrap(), "ab");
+        assert_eq!(show("{{ config.get('gone', default='c') }}").unwrap(), "c");
+        assert!(show("{{ var('gone') }}").unwrap_err().contains("no value"));
+        assert_eq!(render_profile_text("{% if env_var('GREMLIN_TEST_GONE', '') %}a{% else %}b{% endif %}").unwrap(), "b");
+    }
+
+    #[test]
+    fn missing_features_are_named_instead_of_counting_as_false() {
+        let mut j = jinja();
+        let this = Relation::table("w", "main", "t");
+        let error = j.compile("select {% if graph.nodes %}1{% else %}2{% endif %}", &this, Map::new(), false).unwrap_err();
+        assert_eq!(error, "graph.nodes isn't supported yet");
+        let error = j.compile("{{ run_query(sql='select 1') }}", &this, Map::new(), false).unwrap_err();
+        assert!(error.contains("isn't supported"), "{error}");
+        // One template's problem never sticks to the next.
+        j.compile("{% if graph.nodes %}{% endif %}{{ nope() }}", &this, Map::new(), false).unwrap_err();
+        assert_eq!(j.compile("select 2", &this, Map::new(), false).unwrap(), "select 2");
+    }
+
+    #[test]
+    fn errors_name_the_line_and_the_problem() {
+        let mut j = jinja();
+        let this = Relation::table("w", "main", "t");
+        let error = j.compile("select 1\nfrom {{ ref('nope') }}", &this, Map::new(), false).unwrap_err();
+        assert_eq!(error, "Line 2: there is no model or seed called 'nope'");
+        // A typo must not quietly turn into broken SQL.
+        assert!(j.compile("select {{ typo }}", &this, Map::new(), false).is_err());
+        assert!(j.compile("{{ env_var('DBT_ENV_SECRET_X') }}", &this, Map::new(), false).unwrap_err().contains("secret"));
+        assert!(
+            j.compile("{% for a in range(99999) %}{% for b in range(99999) %}x{% endfor %}{% endfor %}", &this, Map::new(), false).is_err()
+        );
+    }
+}

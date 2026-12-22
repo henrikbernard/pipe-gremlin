@@ -1,0 +1,290 @@
+// Looking inside a machine: its rows, SQL, columns and checks.
+import { api, type Kind, type NodeState, type Project, type ProjectNode, type Rows, type States } from "../api";
+import { count, rowsText } from "../flow";
+import { checkText, failureText, HEALTH_TEXT, healthOf } from "../health";
+import { h } from "./dom";
+import { highlight } from "./sql";
+
+export const KIND_TEXT: Record<Kind, string> = {
+  source: "Raw data",
+  seed: "CSV file",
+  view: "View",
+  table: "Table",
+  incremental: "Incremental table",
+  ephemeral: "Ephemeral model",
+  exposure: "Used by",
+};
+
+const TABS = ["Rows", "Checks", "SQL", "Columns"] as const;
+type Tab = (typeof TABS)[number];
+
+export interface PanelEvents {
+  onRun(node: string, options: { downstream?: boolean; full_refresh?: boolean }): void;
+  onTravel(node: string): void;
+  onClose(): void;
+}
+
+export class Panel {
+  readonly root = h("aside", { class: "panel", "aria-label": "Machine", tabindex: "-1", hidden: true });
+  private node: ProjectNode | null = null;
+  private project: Project | null = null;
+  private states: States = {};
+  private running = false;
+  private tab: Tab = "Rows";
+  private shown = "";
+  private request = 0;
+  private readonly head = h("header", { class: "panel-head" });
+  private readonly tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Machine details" });
+  private readonly content = h("div", { class: "panel-content", role: "tabpanel", tabindex: "0" });
+
+  constructor(private readonly events: PanelEvents) {
+    this.root.append(this.head, this.tabs, this.content);
+    this.tabs.addEventListener("keydown", (e) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      const open = this.openTabs();
+      this.select(open[(open.indexOf(this.tab) + step + open.length) % open.length]!);
+      this.tabs.querySelector<HTMLElement>("[aria-selected=true]")?.focus();
+    });
+  }
+
+  get open(): string | null {
+    return this.node?.id ?? null;
+  }
+
+  show(id: string): void {
+    const node = this.project?.nodes.find((n) => n.id === id);
+    if (!node) return;
+    const other = this.node?.id !== id;
+    this.node = node;
+    if (other) {
+      // Never someone else's rows under this name, not even for a moment.
+      for (const part of [this.head, this.tabs, this.content]) part.replaceChildren();
+      this.shown = "";
+      const failing = ["bad", "warning"].includes(healthOf(node, this.states[id])) && !node.error && this.states[id]?.status === "built";
+      this.tab = failing ? "Checks" : this.openTabs()[0]!;
+    }
+    this.root.hidden = false;
+    this.draw();
+    this.root.focus({ preventScroll: true });
+  }
+
+  close(): void {
+    if (!this.node) return;
+    this.node = null;
+    this.shown = "";
+    this.root.hidden = true;
+    this.events.onClose();
+  }
+
+  update(project: Project, states: States, running: boolean): void {
+    this.project = project;
+    this.states = states;
+    this.running = running;
+    if (!this.node) return;
+    const node = project.nodes.find((n) => n.id === this.node!.id);
+    if (!node) return this.close();
+    this.node = node;
+    this.draw();
+  }
+
+  private openTabs(): Tab[] {
+    const node = this.node!;
+    if (node.kind === "exposure") return ["Checks"];
+    const hasSql = node.kind !== "source" && node.kind !== "seed";
+    return TABS.filter((t) => t !== "SQL" || hasSql);
+  }
+
+  private select(tab: Tab): void {
+    this.tab = tab;
+    this.draw();
+  }
+
+  private draw(): void {
+    const node = this.node!;
+    const state = this.states[node.id];
+    this.drawHead(node, state);
+    const failed = node.checks.filter((c) => ["failed", "error"].includes(state?.checks[c.id]?.status ?? "")).length;
+    const tabs = this.openTabs();
+    this.tabs.hidden = node.kind === "exposure";
+    swap(this.tabs,
+      ...tabs.map((tab) => {
+        const badge = tab === "Checks" && node.checks.length ? h("span", { class: failed ? "badge badge-bad" : "badge" }, String(failed || node.checks.length)) : null;
+        return h("button", { role: "tab", "aria-selected": String(tab === this.tab), tabindex: tab === this.tab ? 0 : -1, onclick: () => this.select(tab) }, tab, badge);
+      }),
+    );
+    // Only fetch again when what's on screen could have changed.
+    const key = JSON.stringify([node.id, node.revision, node.file, node.checks, node.columns, this.tab, state?.finished_at, state?.ms, state?.status, state?.checks, node.error]);
+    if (key === this.shown) return;
+    this.shown = key;
+    void this.fill(node, state);
+  }
+
+  private drawHead(node: ProjectNode, state?: NodeState): void {
+    const health = healthOf(node, state);
+    const facts = [
+      state?.rows != null ? rowsText(state.rows) : null,
+      state?.ms != null && state.status === "built" ? `took ${duration(state.ms)}` : null,
+      state?.finished_at ? ago(state.finished_at) : null,
+    ].filter((f) => f !== null);
+    const children = this.project!.nodes.filter((n) => n.parents.includes(node.id));
+    const parents = node.parents.flatMap((p) => this.project!.nodes.find((n) => n.id === p) ?? []);
+    const message = node.error ?? state?.message;
+    const busy = this.running;
+    const parts = [
+      h("div", { class: "panel-title" },
+        h("div", {}, h("p", { class: "kind" }, KIND_TEXT[node.kind]), h("h2", {}, node.name)),
+        h("button", { class: "plain close", "aria-label": "Close", title: "Close (Esc)", onclick: () => this.close() }, "✕"),
+      ),
+      h("p", { class: "state", "data-health": health }, h("span", { class: "dot" }), h("strong", {}, HEALTH_TEXT[health]), facts.length ? ` · ${facts.join(" · ")}` : ""),
+      node.description ? h("p", { class: "description" }, node.description) : null,
+      message ? h("pre", { class: "message" }, message) : null,
+      parents.length ? this.links("Comes from", parents) : null,
+      children.length ? this.links("Goes to", children) : null,
+      h("div", { class: "actions" },
+        h("button", { disabled: busy, onclick: () => this.events.onRun(node.id, {}) }, node.kind === "source" ? "Look again" : "Build this"),
+        children.length ? h("button", { disabled: busy, onclick: () => this.events.onRun(node.id, { downstream: true }) }, "Build this and what follows") : null,
+        node.kind === "incremental" ? h("button", { disabled: busy, title: "Throws away the rows collected so far and builds the table again", onclick: () => this.events.onRun(node.id, { full_refresh: true }) }, "Rebuild from scratch") : null,
+      ),
+    ];
+    swap(this.head, ...parts.filter((p) => p !== null));
+  }
+
+  private links(label: string, nodes: ProjectNode[]): HTMLElement {
+    return h("p", { class: "links" }, h("span", {}, label), ...nodes.map((n) => {
+      const health = healthOf(n, this.states[n.id]);
+      return h("button", { class: "link", "data-health": health, title: `Go to ${n.name}`, "data-id": n.id, onclick: () => this.events.onTravel(n.id) }, h("span", { class: "dot" }), n.name);
+    }));
+  }
+
+  private async fill(node: ProjectNode, state?: NodeState): Promise<void> {
+    const request = ++this.request;
+    const put = (...elements: HTMLElement[]) => {
+      if (request === this.request) this.content.replaceChildren(...elements);
+    };
+    const built = state?.status === "built" || state?.status === "changed" || node.kind === "ephemeral" || state?.rows != null;
+    try {
+      if (this.tab === "Checks") return put(...(await this.checks(node, state)));
+      if (this.tab === "SQL") {
+        const sql = await api.sql(node.id);
+        return put(...sqlView(node, sql));
+      }
+      if (!built && node.kind !== "source") return put(note("There are no rows yet. Build this machine first."));
+      if (this.tab === "Rows") {
+        const rows = await api.rows(node.id);
+        const total = state?.rows;
+        const caption = rows.more ? `The first ${rows.rows.length}${total != null ? ` of ${rowsText(total)}` : " rows"}` : rowsText(rows.rows.length);
+        return put(rows.rows.length ? rowTable(rows, caption) : note("This table is empty."));
+      }
+      const columns = await api.columns(node.id);
+      put(columnTable(columns, node));
+    } catch (error) {
+      put(h("pre", { class: "message" }, (error as Error).message));
+    }
+  }
+
+  private async checks(node: ProjectNode, state?: NodeState): Promise<HTMLElement[]> {
+    if (node.kind === "exposure") return [note("This is something outside the project that uses your data. Gremlin shows it so you can see who is affected when a machine breaks.")];
+    if (!node.checks.length) return [note("Nothing checks this data. Add tests for it in a .yml file and they show up here.")];
+    const order = { failed: 0, error: 1, running: 2, waiting: 3, passed: 4 };
+    const list = node.checks.map((check) => ({ check, result: state?.checks[check.id] ?? { status: "waiting" as const, failures: null, message: null, stops: false } }));
+    list.sort((a, b) => order[a.result.status] - order[b.result.status]);
+    const cards = list.map(({ check, result }) => {
+      const text = { failed: "Failed", error: "Couldn't run", running: "Checking", waiting: "Not checked yet", passed: "Passed" }[result.status];
+      const failed = result.status === "failed";
+      const label = failed && !result.stops ? "Warning" : text;
+      return h("section", { class: "check", "data-status": failed && !result.stops ? "warned" : result.status },
+        h("div", { class: "check-line" }, h("span", { class: "dot" }), h("span", {}, checkText(check)), h("strong", {}, label)),
+        failed || result.status === "error" ? h("p", {}, `${failed ? `${failureText(check, result.failures ?? 0)}. ` : ""}${result.stops ? "Nothing after this machine is built until it's fixed." : failed ? "This is only a warning, so the factory keeps going." : "This doesn't stop the factory, but nobody checked this."}`) : null,
+        result.message ? h("pre", { class: "message" }, result.message) : null,
+      );
+    });
+    // Show the evidence right away: the rows that broke each rule.
+    await Promise.all(list.map(async ({ check, result }, i) => {
+      if (result.status !== "failed") return;
+      try {
+        const rows = await api.failures(node.id, check.id);
+        cards[i]!.append(rowTable(rows, rows.more ? `The first ${rows.rows.length} of ${count(result.failures ?? 0)}` : "", check.column));
+      } catch (error) {
+        cards[i]!.append(h("pre", { class: "message" }, (error as Error).message));
+      }
+    }));
+    return cards;
+  }
+}
+
+function sqlView(node: ProjectNode, sql: { written: string; compiled: string; compiled_next: string | null; relation: string | null }): HTMLElement[] {
+  const versions: [string, string][] = [["As written", sql.written], ["As it runs", sql.compiled]];
+  if (sql.compiled_next) versions.push(["On later runs", sql.compiled_next]);
+  const code = h("pre", { class: "sql", tabindex: "0" });
+  const buttons = versions.map(([label, text], i) => h("button", { "aria-pressed": String(i === 0), onclick: () => pick(i, text) }, label));
+  const pick = (index: number, text: string) => {
+    buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(i === index)));
+    code.replaceChildren(text ? highlight(text) : "There is no SQL to show because this file has an error.");
+  };
+  pick(0, versions[0]![1]);
+  return [
+    h("div", { class: "switch" }, ...buttons),
+    code,
+    h("p", { class: "hint" }, `Edit ${node.file} in your own editor. The factory follows as soon as you save.`),
+  ];
+}
+
+function rowTable(rows: Rows, caption: string, marked?: string | null): HTMLElement {
+  const numeric = rows.columns.map((c) => /INT|DECIMAL|DOUBLE|FLOAT|NUMERIC/.test(c.type) && !c.type.includes("["));
+  const style = (i: number) => [numeric[i] ? "number" : "", rows.columns[i]!.name === marked ? "marked" : ""].filter(Boolean).join(" ") || null;
+  return h("div", { class: "rows" },
+    caption ? h("p", { class: "hint" }, caption) : null,
+    h("div", { class: "scroll", tabindex: "0" },
+      h("table", {},
+        h("thead", {}, h("tr", {}, ...rows.columns.map((c, i) => h("th", { class: style(i), scope: "col" }, c.name, h("small", {}, c.type.toLowerCase()))))),
+        h("tbody", {}, ...rows.rows.map((row) => h("tr", {}, ...row.map((cell, i) => h("td", { class: style(i) }, cell === null ? h("i", {}, "empty") : cell))))),
+      ),
+    ),
+  );
+}
+
+function columnTable(columns: (string | null)[][], node: ProjectNode): HTMLElement {
+  return h("div", { class: "scroll", tabindex: "0" },
+    h("table", {},
+      h("thead", {}, h("tr", {}, ...["Column", "Empty", "Different values", "Lowest", "Highest"].map((t, i) => h("th", { scope: "col", class: i === 1 || i === 2 ? "number" : null }, t)))),
+      h("tbody", {}, ...columns.map(([name, type, low, high, distinct, empty]) => {
+        const share = Number(empty ?? 0);
+        const about = Object.hasOwn(node.columns, name ?? "") ? node.columns[name ?? ""] : null;
+        return h("tr", {},
+          h("th", { scope: "row" }, name ?? "", h("small", {}, (type ?? "").toLowerCase()), about ? h("small", { class: "about" }, about) : null),
+          h("td", { class: share > 0 ? "number marked" : "number" }, `${share === 0 ? 0 : share < 0.1 ? "<0.1" : share.toFixed(share < 10 ? 1 : 0)}%`),
+          h("td", { class: "number" }, `~${count(Number(distinct ?? 0))}`),
+          h("td", {}, low ?? h("i", {}, "empty")),
+          h("td", {}, high ?? h("i", {}, "empty")),
+        );
+      })),
+    ),
+  );
+}
+
+/** Only touches the parts that changed, so updates during a run don't swallow clicks or the focus. */
+function swap(parent: HTMLElement, ...children: HTMLElement[]): void {
+  if (parent.children.length !== children.length) return parent.replaceChildren(...children);
+  children.forEach((child, i) => {
+    const old = parent.children[i]!;
+    if (!child.isEqualNode(old)) old.replaceWith(child);
+  });
+}
+
+const note = (text: string) => h("p", { class: "note" }, text);
+
+export function duration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  const seconds = Math.round(ms / 1000);
+  return seconds < 60 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
+
+export function ago(seconds: number): string {
+  const passed = Math.max(0, Date.now() / 1000 - seconds);
+  if (passed < 60) return "just now";
+  const [n, unit] = passed < 3600 ? [passed / 60, "minute"] : passed < 86_400 ? [passed / 3600, "hour"] : [passed / 86_400, "day"];
+  const whole = Math.floor(n);
+  return `${whole} ${unit}${whole === 1 ? "" : "s"} ago`;
+}
