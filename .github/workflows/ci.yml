@@ -45,15 +45,21 @@ jobs:
           node-version: "22"
 
       - name: Set up Rust
-        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          version=$(rustc --version | cut -d ' ' -f 2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # Compiling DuckDB takes most of the time, so keep it between runs.
+      # A new Rust version can't use the old build, so it gets its own.
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             engine/target
-          key: engine-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml') }}
+          key: engine-${{ runner.os }}-rust-${{ steps.rust.outputs.version }}-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml') }}
 
       - name: Build and check the engine and the world
         run: make check
