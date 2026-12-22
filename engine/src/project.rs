@@ -631,12 +631,16 @@ impl Loader {
                 let this = Relation::table(WORKSHOP, &self.profile.schema, &name);
                 let blocking = !is_warning(config.get("severity"));
                 let sql = trouble.map_or_else(|| self.jinja.compile(&raw, &this, config, false), Err);
-                let sql = sql.and_then(|sql| unannounced(&self.jinja.seen(), &needs).map_or(Ok(sql), |name| Err(announce(&name))));
+                let seen_late = self.jinja.seen();
+                let late = resolve(&seen_late);
+                let sql = sql.and_then(|sql| unannounced(&seen_late, &needs).map_or(Ok(sql), |name| Err(announce(&name))));
                 let mut id = format!("test.{name}");
                 while !used.insert(id.clone()) {
                     id.push('_');
                 }
-                let Some(owner) = needs.iter().filter_map(|id| order.get(id)).max() else {
+                // One that only shows at run time what it reads can't run, and that has to be seen somewhere.
+                let read = if needs.is_empty() { &late } else { &needs };
+                let Some(owner) = read.iter().filter_map(|id| order.get(id)).max() else {
                     self.notices.push(format!("{} doesn't read any model, so it isn't run.", self.relative(&path)));
                     continue;
                 };
@@ -900,6 +904,9 @@ fn mistyped(config: &Map<String, Json>) -> Option<String> {
 }
 
 fn unsupported_incremental(config: &Map<String, Json>) -> Option<String> {
+    if let Some(value) = config.get("incremental_strategy").filter(|value| !value.is_null() && !value.is_string()) {
+        return Some(format!("incremental_strategy has to be a name, like append. It is {value}."));
+    }
     let names = match config.get("unique_key") {
         None | Some(Json::Null | Json::String(_)) => true,
         Some(Json::Array(keys)) => keys.iter().all(Json::is_string),

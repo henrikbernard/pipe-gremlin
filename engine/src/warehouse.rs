@@ -92,10 +92,12 @@ impl Warehouse {
         #[cfg(unix)]
         fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         if !fs::read(&ignore).is_ok_and(|text| text == b"*\n") {
-            // Made anew instead of written to, so it can't end up in a file elsewhere.
-            let _ = fs::remove_file(&ignore);
-            let file = fs::OpenOptions::new().write(true).create_new(true).open(&ignore);
-            file.and_then(|mut file| file.write_all(b"*\n")).with_context(|| format!("Can't create {}", ignore.display()))?;
+            // First written next to it, so there's never a moment without one.
+            let fresh = folder.join(".gitignore.new");
+            let _ = fs::remove_file(&fresh);
+            let file = fs::OpenOptions::new().write(true).create_new(true).open(&fresh);
+            let written = file.and_then(|mut file| file.write_all(b"*\n")).and_then(|()| fs::rename(&fresh, &ignore));
+            written.with_context(|| format!("Can't create {}", ignore.display()))?;
         }
 
         let config = Config::default()
@@ -360,6 +362,10 @@ fn refuse_link(path: &Path) -> Result<()> {
     let shared = false;
     if about.is_symlink() || shared {
         bail!("{} is a link to somewhere else. Remove it first.", path.display());
+    }
+    // Reading from a pipe, for example, would wait forever.
+    if !about.is_file() && !about.is_dir() {
+        bail!("{} isn't a normal file. Remove it first.", path.display());
     }
     Ok(())
 }

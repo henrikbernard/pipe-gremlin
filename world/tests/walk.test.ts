@@ -4,11 +4,14 @@ import { pushOut, step, type Place } from "../src/walk";
 
 const RADIUS = 0.35;
 
-/** Nine tables going into one machine, which gives it a loading dock, and two machines behind it. */
-const parents = Array.from({ length: 9 }, (_, i) => `p${i}`);
-const layout = arrange([...parents.map((id) => ({ id, parents: [] })), { id: "mart", parents }, { id: "after", parents: ["mart"] }, { id: "other", parents: ["p0"] }]);
-const spots = [...layout.spots.values()];
-const mart = layout.spots.get("mart")!;
+/** Many tables going into one machine, which gives it a loading dock, and two machines behind it. */
+function factory(inputs: number) {
+  const parents = Array.from({ length: inputs }, (_, i) => `p${i}`);
+  const layout = arrange([...parents.map((id) => ({ id, parents: [] })), { id: "mart", parents }, { id: "after", parents: ["mart"] }, { id: "other", parents: ["p0"] }]);
+  return { layout, spots: [...layout.spots.values()], mart: layout.spots.get("mart")! };
+}
+
+const { layout, spots, mart } = factory(9);
 
 /** How long it takes to get there at 60 frames a second, or null if it doesn't. */
 function walk(from: Place, to: Place, among: Spot[] = spots): number | null {
@@ -61,4 +64,27 @@ describe("walking", () => {
     const stuck = Array.from({ length: 2000 }, () => [anywhere(), anywhere()] as const).filter(([from, to]) => walk(from, to) === null);
     expect(stuck).toEqual([]);
   });
+
+  it.each([6, 24])("gets around a dock for %i belts", (inputs) => {
+    const { spots, mart } = factory(inputs);
+    expect(slowWalks(spots, mart, mart)).toEqual([]);
+  });
+
+  it("gets past several docks above each other", () => {
+    const parents = Array.from({ length: 8 }, (_, i) => `p${i}`);
+    const marts = ["a", "b", "c"].map((id) => ({ id, parents }));
+    const { spots } = arrange([...parents.map((id) => ({ id, parents: [] })), ...marts]);
+    const column = marts.map((m) => spots.get(m.id)!).sort((a, b) => a.z - b.z);
+    expect(new Set(column.map((s) => s.x)).size).toBe(1);
+    expect(slowWalks([...spots.values()], column[0]!, column[2]!)).toEqual([]);
+  });
 });
+
+/** Walks around a column of machines that take more than eight seconds, or never end. */
+function slowWalks(spots: Spot[], first: Spot, last: Spot): (readonly [Place, Place])[] {
+  let s = 11;
+  const random = () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const [top, bottom] = [first.z - first.dock - 4, last.z + last.dock + 4];
+  const near = () => ({ x: first.x - 9 + random() * 18, z: top + random() * (bottom - top) });
+  return Array.from({ length: 3000 }, () => [near(), near()] as const).filter(([from, to]) => (walk(from, to, spots) ?? Infinity) > 8);
+}

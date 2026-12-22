@@ -13,6 +13,7 @@ use serde_json::{Map, Number, Value as Json};
 /// Roughly how many bytes a file may add by repeating parts of itself. More than any project needs.
 const MAX_REPEATED: usize = 100_000_000;
 const MAX_DEPTH: usize = 200;
+const TOO_OFTEN: &str = "this file repeats itself too often";
 const TOO_DEEP: &str = "lists and mappings are nested too deeply";
 
 /// A list or mapping that isn't finished yet, with the number of its anchor (0 for none).
@@ -63,7 +64,11 @@ pub fn parse(text: &str) -> Result<Json> {
                     None => Json::String(text.clone().into_owned()),
                 };
                 if let Some(Open::Map(_, _, key @ None, _)) = open.last_mut() {
-                    *key = Some(if plain && tag.is_none() && text == "<<" { Key::Merge } else { Key::Name(text.into_owned()) });
+                    let merge = plain && tag.is_none() && text == "<<";
+                    if merge && anchor > 0 {
+                        bail!("<<: can't have an anchor (&)");
+                    }
+                    *key = Some(if merge { Key::Merge } else { Key::Name(text.into_owned()) });
                     if anchor > 0 {
                         anchors.insert(anchor, value);
                     }
@@ -73,14 +78,14 @@ pub fn parse(text: &str) -> Result<Json> {
             }
             Event::Alias(anchor) => {
                 let value = anchors.get(&anchor).context("an alias (*) needs a finished anchor (&) before it")?;
-                if let (Some(Open::Map(_, _, key @ None, _)), Json::String(name)) = (open.last_mut(), value) {
-                    *key = Some(Key::Name(name.clone()));
-                    continue;
-                }
                 let (size, depth) = measure(value);
                 repeated += size;
                 if repeated > MAX_REPEATED {
-                    bail!("this file repeats itself too often");
+                    bail!(TOO_OFTEN);
+                }
+                if let (Some(Open::Map(_, _, key @ None, _)), Json::String(name)) = (open.last_mut(), value) {
+                    *key = Some(Key::Name(name.clone()));
+                    continue;
                 }
                 if open.len() + depth > MAX_DEPTH {
                     bail!(TOO_DEEP);
@@ -103,6 +108,10 @@ pub fn parse(text: &str) -> Result<Json> {
             _ => continue,
         };
         if anchor > 0 {
+            repeated += measure(&value).0;
+            if repeated > MAX_REPEATED {
+                bail!(TOO_OFTEN);
+            }
             anchors.insert(anchor, value.clone());
         }
         match open.last_mut() {
@@ -363,8 +372,16 @@ mod tests {
             chain += &format!("a{i}: &a{i} {}\n", wrap(&format!("*a{}", i - 1)));
         }
         assert!(parse(&chain).unwrap_err().to_string().contains("nested too deeply"));
-        let long = format!("a: &a {}\nb: [{}]\n", "x".repeat(1_000_000), vec!["*a"; 1000].join(", "));
-        assert!(parse(&long).unwrap_err().to_string().contains("repeats itself"));
+        let long = "x".repeat(1_000_000);
+        let layers: String = (0..90).map(|i| format!("&l{i} [")).collect();
+        for text in [
+            format!("a: &a {long}\nb: [{}]\n", vec!["*a"; 1000].join(", ")),
+            format!("a: &a {long}\nb: [{}]\n", vec!["{*a : 1}"; 1000].join(", ")),
+            format!("a: &a {long}\nb: {layers}{}{}\n", vec!["*a"; 20].join(", "), "]".repeat(90)),
+        ] {
+            assert!(parse(&text).unwrap_err().to_string().contains("repeats itself"));
+        }
+        assert!(parse("a: {&m <<: {b: 1}}").is_err());
         assert!(parse(&format!("{}{}", "[".repeat(100_000), "]".repeat(100_000))).is_err());
     }
 }

@@ -37,41 +37,56 @@ export function pushOut(spots: Iterable<Spot>, position: Place, radius: number):
 
 /**
  * Where to head first. A loading dock sticks out past its machine. From the corner between the two,
- * the straight way and the way along the wall both lead back into that corner.
+ * the straight way and the way along the wall both lead back into that corner, and in front of a long
+ * dock they can cancel each other out.
  */
 export function headFor(spots: Iterable<Spot>, from: Place, goal: Place, radius: number): Place {
+  // What's in the way first counts. The rest is for later.
+  let [first, aim] = [Infinity, goal];
   for (const spot of spots) {
     if (!spot.dock) continue;
-    const side = Math.sign(from.z - spot.z) || 1;
     const dock = { x: spot.x - DOCK.x, z: spot.z, width: DOCK.width / 2 + radius, depth: spot.dock + radius };
     const body = { x: spot.x, z: spot.z, width: HALF + radius, depth: HALF + radius };
-    const beside = from.x > dock.x - dock.width && from.x < body.x + body.width && (from.z - spot.z) * side > HALF;
-    if (!beside) continue;
-    if (goal.x < dock.x + dock.width) {
-      if (crosses(from, goal, dock)) return { x: dock.x - dock.width - 0.1, z: spot.z + side * (dock.depth + 0.1) };
-    } else if (goal.x < body.x + body.width && crosses(from, goal, body)) {
-      return { x: body.x + body.width + 0.1, z: spot.z + side * (body.depth + 0.1) };
+    const [atDock, atBody] = [crosses(from, goal, dock), crosses(from, goal, body)];
+    if (Math.min(atDock, atBody) >= first) continue;
+    const side = Math.sign(from.z - spot.z) || 1;
+    const out = (from.z - spot.z) * side;
+    const [left, right] = [dock.x - dock.width - 0.1, dock.x + dock.width + 0.1];
+    const end = (side: number) => spot.z + side * (dock.depth + 0.1);
+    // In front of or behind the machine, or past an end of the dock.
+    const beside = out > HALF && from.x > dock.x - dock.width && from.x < body.x + body.width;
+    let next: Place | null = null;
+    if (atDock < Infinity) {
+      // Including right against its inner wall.
+      const past = goal.x > dock.x + dock.width - 0.01;
+      const detour = (side: number) => Math.abs(from.z - end(side)) + Math.abs(goal.z - end(side));
+      if (past && out >= dock.depth) next = { x: right, z: end(side) };
+      else if (beside) next = { x: left, z: end(side) };
+      else if (from.x < dock.x) next = { x: left, z: end(past ? (detour(1) <= detour(-1) ? 1 : -1) : Math.sign(goal.z - spot.z) || 1) };
+    } else if (beside && from.x > dock.x && goal.x < body.x + body.width && goal.x > dock.x) {
+      next = { x: body.x + body.width + 0.1, z: spot.z + side * (body.depth + 0.1) };
     }
+    if (next) [first, aim] = [Math.min(atDock, atBody), next];
   }
-  return goal;
+  return aim;
 }
 
-/** Whether the straight way runs through a box. */
-function crosses(a: Place, b: Place, box: Place & { width: number; depth: number }): boolean {
+/** How far along the straight way a box begins, from 0 to 1, or Infinity if it isn't in the way. */
+function crosses(a: Place, b: Place, box: Place & { width: number; depth: number }): number {
   let [enter, leave] = [0, 1];
   for (const [axis, half] of [["x", box.width], ["z", box.depth]] as const) {
     const [start, way] = [a[axis] - box[axis], b[axis] - a[axis]];
     // Touching a wall isn't running through it.
     const reach = half - 0.001;
     if (way === 0) {
-      if (Math.abs(start) >= reach) return false;
+      if (Math.abs(start) >= reach) return Infinity;
       continue;
     }
     const [one, two] = [(-reach - start) / way, (reach - start) / way];
     enter = Math.max(enter, Math.min(one, two));
     leave = Math.min(leave, Math.max(one, two));
   }
-  return enter < leave;
+  return enter < leave ? enter : Infinity;
 }
 
 /** One step towards a goal, around whatever is in the way. */

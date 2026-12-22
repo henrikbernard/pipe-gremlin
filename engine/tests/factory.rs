@@ -766,6 +766,7 @@ fn settings_of_the_wrong_kind_are_errors() {
         ("materialized: incremental, unique_key: [id, no]", "unique_key"),
         ("materialized: incremental, unique_key: [id, null]", "unique_key"),
         ("materialized: incremental, unique_key: 5", "unique_key"),
+        ("materialized: incremental, incremental_strategy: yes", "incremental_strategy"),
     ];
     for (config, named) in wrong {
         let yml = format!("models: [{{name: a, config: {{{config}}}}}]");
@@ -852,12 +853,13 @@ fn a_check_has_to_show_what_it_reads_too() {
         ("macros/t.sql", &generic),
         ("tests/by_hand.sql", &by_hand),
         ("tests/hinted.sql", &hinted),
+        ("tests/only_late.sql", "{% if execute %}select * from {{ ref('b') }}{% endif %}"),
     ]);
     let project = Engine::open(dir.path()).unwrap().project();
     let checks: Vec<_> = project.nodes.iter().flat_map(|n| &n.checks).collect();
     let refused: Vec<_> =
         checks.iter().filter(|c| c.sql.as_ref().is_err_and(|e| e.contains("depends_on"))).map(|c| c.name.as_str()).collect();
-    assert_eq!((checks.len(), refused), (3, vec!["late", "by_hand"]));
+    assert_eq!((checks.len(), refused), (4, vec!["late", "by_hand", "only_late"]));
 }
 
 #[test]

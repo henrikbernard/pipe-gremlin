@@ -464,20 +464,22 @@ fn macro_tags(text: &str) -> Result<(String, Vec<String>), String> {
     let mut inside = false;
     loop {
         let Some(at) = rest.find(['{']) else {
-            if inside {
-                out.push_str(rest);
-            }
+            keep(&mut out, rest, inside);
             return Ok((out, names));
         };
         let (before, from) = rest.split_at(at);
-        // Line breaks stay, so that messages name the right line.
-        let kept: String = if inside { before.into() } else { before.matches('\n').collect() };
-        out.push_str(&kept);
+        keep(&mut out, before, inside);
         rest = from;
         if rest.starts_with("{#") {
             let end = rest.find("#}").map_or(rest.len(), |i| i + 2);
             out.push_str(&rest[..end]);
             rest = &rest[end..];
+            continue;
+        }
+        if rest.starts_with("{{") {
+            let (expression, after) = rest.split_at(end_of_tag(rest, "}}"));
+            keep(&mut out, expression, inside);
+            rest = after;
             continue;
         }
         if !rest.starts_with("{%") {
@@ -487,9 +489,8 @@ fn macro_tags(text: &str) -> Result<(String, Vec<String>), String> {
             rest = &rest[1..];
             continue;
         }
-        let end = rest.find("%}").map_or(rest.len(), |i| i + 2);
-        let tag = &rest[..end];
-        rest = &rest[end..];
+        let (tag, behind) = rest.split_at(end_of_tag(rest, "%}"));
+        rest = behind;
         let body = tag[2..].trim_start_matches(['-', '+']).trim_start();
         let word = body.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
         let after = body[word.len()..].trim_start();
@@ -503,12 +504,8 @@ fn macro_tags(text: &str) -> Result<(String, Vec<String>), String> {
             // What's raw is only text, even if it looks like the end of a macro.
             "raw" => {
                 let (raw, after) = rest.split_at(end_of_raw(rest));
-                if inside {
-                    out.push_str(tag);
-                    out.push_str(raw);
-                } else {
-                    out.extend(raw.matches('\n'));
-                }
+                keep(&mut out, tag, inside);
+                keep(&mut out, raw, inside);
                 rest = after;
             }
             "macro" => {
@@ -534,10 +531,35 @@ fn macro_tags(text: &str) -> Result<(String, Vec<String>), String> {
                 inside = false;
                 out.push_str(tag);
             }
-            _ if inside => out.push_str(tag),
-            _ => out.extend(tag.matches('\n')),
+            _ => keep(&mut out, tag, inside),
         }
     }
+}
+
+/// Text outside macros is left out, except for its line breaks, so that messages name the right line.
+fn keep(out: &mut String, text: &str, inside: bool) {
+    if inside {
+        out.push_str(text);
+    } else {
+        out.extend(text.matches('\n'));
+    }
+}
+
+/// Just behind the end of a tag. What's in quotes doesn't end it.
+fn end_of_tag(text: &str, close: &str) -> usize {
+    let (mut quote, mut escaped) = (None, false);
+    for (at, c) in text.char_indices().skip(2) {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if text[at..].starts_with(close) => return at + close.len(),
+            None => {}
+        }
+    }
+    text.find(close).map_or(text.len(), |at| at + close.len())
 }
 
 /// Just behind {% endraw %}.
@@ -545,7 +567,8 @@ fn end_of_raw(text: &str) -> usize {
     let mut at = 0;
     while let Some(found) = text[at..].find("{%") {
         at += found + 2;
-        if text[at..].trim_start_matches(['-', '+']).trim_start().starts_with("endraw") {
+        let word = text[at..].trim_start_matches(['-', '+']).trim_start();
+        if word.strip_prefix("endraw").is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')) {
             return text[at..].find("%}").map_or(text.len(), |end| at + end + 2);
         }
     }
@@ -593,6 +616,7 @@ mod tests {
                 "{% test positive(model, column_name) %}select * from {{ model }} where {{ column_name }} <= 0{% endtest %}".into(),
             ),
             ("d.sql".into(), "{% materialization x %}{% endmaterialization %}".into()),
+            ("g.sql".into(), r#"{% macro quoted() %}{% set end = "{% endmacro %}\"" %}{{ '{% macro x %}' ~ end }}{% endmacro %}"#.into()),
             ("e.sql".into(), "{% macro outer() %}1\n{% macro inner() %}2{% endmacro %}3{% endmacro %}".into()),
             (
                 "f.sql".into(),
@@ -600,6 +624,8 @@ mod tests {
             ),
         ]);
         assert_eq!(bad.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>(), ["d.sql", "e.sql"]);
+        let quoted = j.compile("{{ quoted() }}", &Relation::table("w", "main", "t"), Map::new(), false);
+        assert_eq!(quoted.unwrap(), "{% macro x %}{% endmacro %}\"");
         assert_eq!(bad[1].1, "Line 2: the macro before 'inner' has to end first");
         let this = Relation::table("w", "main", "t");
         assert_eq!(j.compile("{{ raw() }}", &this, Map::new(), false).unwrap(), "{% endmacro %}!");
