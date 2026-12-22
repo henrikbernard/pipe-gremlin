@@ -19,6 +19,8 @@ class Settings:
     python_timeout_sec: int = 20
     max_workers: int = 4
     scheduler_poll_sec: float = 2.0
+    # Public origins of the editor behind a reverse proxy, e.g. https://pipes.example.com
+    allowed_origins: frozenset[str] = frozenset()
     # Optional external LLM API keys (agents run fully deterministically offline when unset)
     gemini_api_key: str = ""
     openai_api_key: str = ""
@@ -50,6 +52,11 @@ def load_settings(data_dir: str | Path | None = None) -> Settings:
         port=int(os.environ.get("PIPE_GREMLIN_PORT", "8765")),
         python_timeout_sec=max(1, int(os.environ.get("PIPE_GREMLIN_PY_TIMEOUT", "20"))),
         max_workers=max(1, int(os.environ.get("PIPE_GREMLIN_WORKERS", "4"))),
+        allowed_origins=frozenset(
+            o.strip().rstrip("/").lower()
+            for o in os.environ.get("PIPE_GREMLIN_ALLOWED_ORIGINS", "").split(",")
+            if o.strip()
+        ),
         gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
         openai_api_key=os.environ.get("OPENAI_API_KEY", ""),
         anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
