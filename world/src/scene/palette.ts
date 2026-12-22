@@ -39,4 +39,8 @@ export const LAMPS = {
   bad: 0xff4b38,
   blocked: 0xc9793a,
   changed: 0xffc53d,
+  tainted: 0xb45cff,
 } as const;
+
+/** Data that the gremlin has had its hands on. */
+export const TAINTED = [0xb45cff, 0x8a3ad6, 0xd59bff];

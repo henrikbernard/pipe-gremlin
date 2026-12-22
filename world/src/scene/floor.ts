@@ -1,9 +1,10 @@
 // The factory floor: every machine, gate, lamp and ore patch in the project.
 import * as THREE from "three";
-import type { Kind, Project, ProjectNode, States } from "../api";
+import type { Kind, Project, ProjectNode, Report, States } from "../api";
 import { flowOf } from "../flow";
 import { healthOf, type Health } from "../health";
 import { DOCK, MACHINE, type Layout, type Spot } from "../layout";
+import { beltIn, checkIn, healthIn } from "../trial";
 import { Belts, makeBelt } from "./belts";
 import { gate, MODELS, type Model } from "./models";
 import { COLORS, LAMPS, ORES } from "./palette";
@@ -172,26 +173,34 @@ export class Floor {
     for (const node of project.nodes) this.placed.get(node.id)!.node = node;
   }
 
-  setStates(states: States): void {
+  /** With a report, this shows what that attack did instead of how things really are. */
+  setStates(states: States, report: Report | null = null): void {
     const all = [...this.placed.values()];
     all.forEach((p, i) => {
-      p.health = healthOf(p.node, states[p.node.id]);
+      p.health = (report && healthIn(p.node, report)) ?? healthOf(p.node, states[p.node.id]);
       this.c.setHex(LAMPS[p.health]);
       this.lamps.setColorAt(i, this.c);
       this.halos.setColorAt(i, this.c);
     });
     this.checks.forEach(({ node, check }, i) => {
-      const result = states[node]?.checks[check];
+      const result = (report && checkIn(node, check, report)) ?? states[node]?.checks[check];
       const wrong = result?.stops ? LAMPS.bad : LAMPS.warning;
       const color = { waiting: LAMPS.idle, running: LAMPS.working, passed: LAMPS.good, failed: wrong, error: wrong }[result?.status ?? "waiting"];
       this.checkLamps.setColorAt(i, this.c.setHex(color));
     });
     for (const mesh of [this.lamps, this.halos, this.checkLamps]) mesh.instanceColor!.needsUpdate = true;
     for (const belt of this.belts.all) {
+      const trial = report && beltIn(belt.path.from, belt.path.to, report);
+      belt.tainted = trial !== null;
+      if (trial) {
+        belt.flow = trial.flow;
+        continue;
+      }
       const state = states[belt.path.from];
       // Belts only move for data that really exists, and nothing passes a gate with a red light.
       const exists = state?.status === "built" || state?.status === "changed";
-      const stopped = this.placed.get(belt.path.from)!.health === "bad";
+      const { node } = this.placed.get(belt.path.from)!;
+      const stopped = healthOf(node, state) === "bad";
       belt.flow = exists && !stopped ? flowOf(state.rows) : null;
     }
     this.belts.refresh();
@@ -210,7 +219,7 @@ export class Floor {
 
     for (const line of this.lines.values()) {
       for (const p of line.placed) {
-        const speed = p.health === "working" ? 9 : ["good", "unchecked", "warning", "changed"].includes(p.health) ? 0.7 : 0;
+        const speed = p.health === "working" ? 9 : ["good", "unchecked", "warning", "changed", "tainted"].includes(p.health) ? 0.7 : 0;
         p.angle += speed * dt * ambient;
         const [x, y, z] = line.model.rotorAt;
         this.m[line.model.axis === "x" ? "makeRotationX" : line.model.axis === "y" ? "makeRotationY" : "makeRotationZ"](p.angle);
@@ -226,13 +235,14 @@ export class Floor {
     if (this.puffClock > 0.16) {
       this.puffClock = 0;
       for (const p of this.placed.values()) {
-        if (p.health !== "bad" && p.health !== "working") continue;
+        const smoke = { bad: 0x3a3432, working: 0xf3efe2, tainted: LAMPS.tainted }[p.health as string];
+        if (smoke === undefined) continue;
         if (Math.abs(p.spot.x - near.x) > 45 || this.random() < 0.35) continue;
         const [x, y, z] = p.model.smoke;
         const i = this.nextPuff++ % PUFFS;
         this.puffLife[i] = 0;
         this.puffAt[i]!.set(p.spot.x + x + (this.random() - 0.5) * 0.3, y, p.spot.z + z);
-        this.puffs.setColorAt(i, this.c.setHex(p.health === "bad" ? 0x3a3432 : 0xf3efe2));
+        this.puffs.setColorAt(i, this.c.setHex(smoke));
         this.puffs.instanceColor!.needsUpdate = true;
       }
     }

@@ -3,7 +3,7 @@
 import type { Check, CheckState, NodeState, Project, ProjectNode, Run, States } from "./api";
 import { count, rowsText } from "./flow";
 
-export type Health = "idle" | "working" | "good" | "unchecked" | "warning" | "bad" | "blocked" | "changed";
+export type Health = "idle" | "working" | "good" | "unchecked" | "warning" | "bad" | "blocked" | "changed" | "tainted";
 
 export const HEALTH_TEXT: Record<Health, string> = {
   idle: "Not built yet",
@@ -14,6 +14,8 @@ export const HEALTH_TEXT: Record<Health, string> = {
   bad: "Broken",
   blocked: "Waiting for another machine",
   changed: "Changed since it was built",
+  /** Only while you watch what an attack did. */
+  tainted: "Has broken data in this trial",
 };
 
 export function failedChecks(node: ProjectNode, state?: NodeState): { check: Check; result: CheckState }[] {
@@ -77,6 +79,11 @@ export function failureText(check: Check, failures: number): string {
   }
 }
 
+/** How far the gremlin is. The two runs on good data that come first don't break anything yet. */
+export function progressIn(run: Run): string {
+  return run.done < 2 ? "Looking at the good data first" : `Tried ${count(run.done - 2)} of ${count(run.total - 2)}`;
+}
+
 export interface Remark {
   text: string;
   /** The machine this is about. */
@@ -86,7 +93,7 @@ export interface Remark {
 export function remark(project: Project, states: States, run: Run, index = 0): Remark {
   const found = problems(project, states);
   const anything = project.nodes.some((n) => (states[n.id]?.status ?? "new") !== "new");
-  if (run.running) return { text: `${run.done} of ${run.total} steps done.` };
+  if (run.running) return { text: run.raid ? `${progressIn(run)}.` : `${run.done} of ${run.total} steps done.` };
   if (project.nodes.length === 0) return { text: "This project has no models yet, so there's nothing to walk through." };
   if (!anything && !found.length) return { text: "Nothing has run yet. Press R to start the factory." };
   const node = found[index % Math.max(1, found.length)];

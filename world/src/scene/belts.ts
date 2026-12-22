@@ -2,9 +2,10 @@
 import * as THREE from "three";
 import type { Flow } from "../flow";
 import { BELT, type BeltPath, type Point } from "../layout";
-import { BELTS, COLORS } from "./palette";
+import { BELTS, COLORS, TAINTED } from "./palette";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
+const BROKEN = TAINTED.map((color) => new THREE.Color(color));
 const TOP = 0.3;
 const MAX_ITEMS = 7000;
 /** Items further away than this are too small to see. */
@@ -27,6 +28,8 @@ export interface Belt {
   colors: THREE.Color[];
   /** Null while there's nothing to carry. */
   flow: Flow | null;
+  /** Whether what it carries was broken by the gremlin. */
+  tainted: boolean;
 }
 
 export function makeBelt(path: BeltPath, colors: THREE.Color[]): Belt {
@@ -43,7 +46,7 @@ export function makeBelt(path: BeltPath, colors: THREE.Color[]): Belt {
     legs.push({ from, dir: [dx / length, dz / length], start, length, y, end: last ? length + BELT / 2 : length - BELT / 2 });
     start += length;
   });
-  return { path, legs, length: start, colors, flow: null };
+  return { path, legs, length: start, colors, flow: null, tainted: false };
 }
 
 export class Belts {
@@ -97,6 +100,7 @@ export class Belts {
     for (const belt of this.all) {
       const { flow } = belt;
       if (!flow || flow.filled === 0) continue;
+      const colors = belt.tainted ? BROKEN : belt.colors;
       const travelled = this.time * flow.speed;
       const shift = Math.floor(travelled / flow.spacing);
       const first = travelled - shift * flow.spacing;
@@ -115,7 +119,7 @@ export class Belts {
           const wobble = Math.sin(id * 12.9898) * 0.16;
           this.matrix.makeRotationY(id * 1.7).setPosition(from[0] + dir[0] * d + dir[1] * wobble, y + 0.21, from[1] + dir[1] * d + dir[0] * wobble);
           this.items.setMatrixAt(n, this.matrix);
-          this.items.setColorAt(n, belt.colors[mod(id, belt.colors.length)]!);
+          this.items.setColorAt(n, colors[mod(id, colors.length)]!);
           n++;
         }
       }

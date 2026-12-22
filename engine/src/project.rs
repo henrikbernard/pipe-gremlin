@@ -21,6 +21,9 @@ use crate::{
 pub const WORKSHOP: &str = "workshop";
 /// Where the workshop keeps the results of earlier runs.
 pub const NOTEBOOK: &str = "_gremlin";
+/// The catalog names of the throwaway databases in which the gremlin breaks things.
+pub const TRIAL: &str = "gremlin_trial";
+pub const CONTROL: &str = "gremlin_control";
 /// Ephemeral models are pasted into each other, so their SQL can grow beyond all reason.
 const MAX_SQL: usize = 2_000_000;
 
@@ -44,6 +47,9 @@ pub struct Node {
     pub name: String,
     pub kind: Kind,
     pub file: Option<String>,
+    /// The .yml file that says something about it.
+    #[serde(skip)]
+    pub listed: Option<String>,
     pub description: String,
     pub tags: Vec<String>,
     pub parents: Vec<String>,
@@ -115,6 +121,9 @@ pub struct Project {
     pub nodes: Vec<Node>,
     /// Parts of the project that Gremlin noticed but can't use yet.
     pub notices: Vec<String>,
+    /// The folder for hand-written checks.
+    #[serde(skip)]
+    pub tests: String,
     #[serde(skip)]
     pub databases: Vec<(String, PathBuf)>,
 }
@@ -125,8 +134,50 @@ impl Project {
     }
 
     pub fn load(root: &Path) -> Result<Self> {
-        Loader::new(root)?.load()
+        Loader::new(root, None)?.load()
     }
+
+    /// The same project, but with one raw table swapped for a copy that can be broken, and with
+    /// everything after it built in the trial database. The rest still comes from the workshop.
+    pub fn load_trial(root: &Path, swap: Swap) -> Result<Self> {
+        let mut project = Loader::new(root, Some(swap))?.load()?;
+        // A trial starts from nothing every time, so there's no history to protect.
+        for node in &mut project.nodes {
+            node.config.remove("full_refresh");
+        }
+        Ok(project)
+    }
+
+    /// The indices of everything that uses this node, directly or not.
+    pub fn after(&self, id: &str) -> Vec<usize> {
+        let mut found = HashSet::from([id]);
+        let mut after = Vec::new();
+        // Parents always come first, so one pass finds them all.
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.parents.iter().any(|p| found.contains(p.as_str())) {
+                found.insert(&node.id);
+                after.push(i);
+            }
+        }
+        after
+    }
+
+    /// Everything that these nodes are made from and that isn't one of them.
+    pub fn before(&self, nodes: &[usize]) -> Vec<usize> {
+        let mut found: HashSet<&str> = nodes.iter().flat_map(|i| self.nodes[*i].parents.iter().map(String::as_str)).collect();
+        for node in self.nodes.iter().rev().filter(|n| !n.parents.is_empty()) {
+            if found.contains(node.id.as_str()) {
+                found.extend(node.parents.iter().map(String::as_str));
+            }
+        }
+        (0..self.nodes.len()).filter(|i| found.contains(self.nodes[*i].id.as_str()) && !nodes.contains(i)).collect()
+    }
+}
+
+/// What a trial changes about a project, by node id.
+pub struct Swap {
+    pub target: String,
+    pub after: HashSet<String>,
 }
 
 struct Loader {
@@ -138,10 +189,11 @@ struct Loader {
     notices: Vec<String>,
     /// Why a setting couldn't be read, until someone picks it up with `take_trouble`.
     trouble: Option<String>,
+    swap: Option<Swap>,
 }
 
 impl Loader {
-    fn new(root: &Path) -> Result<Self> {
+    fn new(root: &Path, swap: Option<Swap>) -> Result<Self> {
         let file = root.join("dbt_project.yml");
         if !file.exists() {
             bail!("{} has no dbt_project.yml, so it isn't a dbt project", root.display());
@@ -154,7 +206,7 @@ impl Loader {
         let vars = project_vars(&yml["vars"], &name);
         let target = Target { name: profile.target.clone(), schema: profile.schema.clone(), database: WORKSHOP.into() };
         let jinja = Jinja::new(&name, &target, vars);
-        Ok(Self { root: root.into(), name, yml, profile, jinja, notices, trouble: None })
+        Ok(Self { root: root.into(), name, yml, profile, jinja, notices, trouble: None, swap })
     }
 
     fn load(mut self) -> Result<Project> {
@@ -190,7 +242,8 @@ impl Loader {
         }
         self.notices.sort();
         self.notices.dedup();
-        Ok(Project { name: self.name, target: self.profile.target, nodes, notices: self.notices, databases: self.profile.databases })
+        let tests = self.folders("test-paths", "tests").first().map_or("tests".into(), |folder| self.relative(folder));
+        Ok(Project { name: self.name, target: self.profile.target, nodes, notices: self.notices, tests, databases: self.profile.databases })
     }
 
     fn relative(&self, path: &Path) -> String {
@@ -335,10 +388,12 @@ impl Loader {
                     }
                     Relation::table(&database.unwrap_or_default(), &schema, &identifier)
                 };
+                let relation = self.broken_copy(&format!("source.{group}.{name}"), &relation.name).unwrap_or(relation);
                 self.jinja.add_source(&group, &name, relation.clone());
                 nodes.push(Node {
                     description: text(&table["description"]).or(text(&source["description"])).unwrap_or_default(),
                     file: Some(file.clone()),
+                    listed: Some(file.clone()),
                     columns: columns(table),
                     error: unreadable.or(error),
                     relation: Some(relation),
@@ -363,6 +418,7 @@ impl Loader {
             }
             let relation = self.place(&name, "seed", &path, &folders, &config);
             let mut node = blank(format!("seed.{name}"), name, Kind::Seed);
+            node.listed = props.files.get(&node.name).cloned();
             node.error = trouble.or(relation.as_ref().err().cloned());
             node.relation = relation.ok();
             node.describe(prop);
@@ -494,7 +550,18 @@ impl Loader {
         if schema.eq_ignore_ascii_case(NOTEBOOK) {
             return Err(format!("The schema '{NOTEBOOK}' is where Gremlin keeps its own notes. Pick another one."));
         }
-        Ok(Relation::table(WORKSHOP, &schema, &alias))
+        let id = format!("{kind}.{name}");
+        if let Some(copy) = self.broken_copy(&id, &alias) {
+            return Ok(copy);
+        }
+        let in_trial = self.swap.as_ref().is_some_and(|swap| swap.after.contains(&id));
+        Ok(Relation::table(if in_trial { TRIAL } else { WORKSHOP }, &schema, &alias))
+    }
+
+    /// Where the gremlin puts its broken version of a raw table, if this is the one it's after.
+    fn broken_copy(&self, id: &str, name: &str) -> Option<Relation> {
+        // No model can be built in this schema, so nothing else is called the same.
+        self.swap.as_ref().filter(|swap| swap.target == id).map(|_| Relation::table(TRIAL, NOTEBOOK, name))
     }
 
     /// Turns the names that files mention into node ids.
@@ -698,7 +765,7 @@ impl Loader {
         let full_name = custom_name.clone().unwrap_or_else(|| dbt_name(&test, node, column.as_ref(), &args));
         let mut config = self.check_defaults(&file.with_file_name(format!("{}.yml", full_name.replace('/', "_"))));
         config.extend(own);
-        let trouble = self.take_trouble().or_else(|| mistyped(&config));
+        let mut trouble = self.take_trouble().or_else(|| mistyped(&config));
         if config.get("enabled") == Some(&Json::Bool(false)) {
             return None;
         }
@@ -719,17 +786,12 @@ impl Loader {
             call += &format!(", column_name={}", jinja_literal(&Json::String(column.clone())));
         }
         for (key, value) in &args {
-            // dbt evaluates values like ref('customers') instead of passing them on as text.
-            let expression = value.as_str().filter(|s| {
-                let s = s.trim();
-                s.ends_with(')') && ["ref(", "source(", "var(", "env_var("].iter().any(|f| s.starts_with(f))
-            });
-            match expression {
-                Some(expression) => {
-                    needs.extend(resolve(&self.jinja.scan(&format!("{{{{ {expression} }}}}")).0));
-                    call += &format!(", {key}={expression}");
+            match argument(value) {
+                Some(value) => {
+                    needs.extend(resolve(&self.jinja.scan(&format!("{{{{ {value} }}}}")).0));
+                    call += &format!(", {key}={value}");
                 }
-                None => call += &format!(", {key}={}", jinja_literal(value)),
+                None => trouble = trouble.or(Some(format!("{key} has Jinja in the middle of a text, and that isn't {NOT_YET}."))),
             }
         }
 
@@ -820,6 +882,7 @@ fn blank(id: String, name: String, kind: Kind) -> Node {
         name,
         kind,
         file: None,
+        listed: None,
         description: String::new(),
         tags: Vec::new(),
         parents: Vec::new(),
@@ -1033,7 +1096,35 @@ fn is_warning(severity: Option<&Json>) -> bool {
     severity.and_then(Json::as_str).is_some_and(|s| s.eq_ignore_ascii_case("warn"))
 }
 
-fn jinja_literal(value: &Json) -> String {
+/// Text like this in the arguments of a check is code to dbt, also without curly braces around it.
+pub fn is_call(text: &str) -> bool {
+    let Some((name, rest)) = text.trim().split_once('(') else { return false };
+    ["env_var", "ref", "var", "source", "doc"].contains(&name.trim_end()) && rest.len() > 1 && rest.ends_with(')')
+}
+
+/// An argument of a check as a Jinja expression. dbt runs what's in there, also inside a list. None when
+/// it's something Gremlin can't run yet.
+fn argument(value: &Json) -> Option<String> {
+    let code = |text: &str| ["{{", "{%", "{#"].iter().any(|start| text.contains(start));
+    match value {
+        Json::String(text) if is_call(text) => Some(text.trim().into()),
+        Json::String(text) if code(text) => {
+            let inside = text.trim().strip_prefix("{{")?.strip_suffix("}}")?;
+            // The dashes only say that the spaces around it don't matter.
+            let inside = inside.strip_prefix('-').unwrap_or(inside);
+            let inside = inside.strip_suffix('-').unwrap_or(inside).trim();
+            (!code(inside) && !inside.is_empty()).then(|| format!("({inside})"))
+        }
+        Json::Array(list) => Some(format!("[{}]", list.iter().map(argument).collect::<Option<Vec<_>>>()?.join(", "))),
+        Json::Object(map) => {
+            let pairs = map.iter().map(|(k, v)| Some(format!("{}: {}", jinja_literal(&Json::String(k.clone())), argument(v)?)));
+            Some(format!("{{{}}}", pairs.collect::<Option<Vec<_>>>()?.join(", ")))
+        }
+        other => Some(jinja_literal(other)),
+    }
+}
+
+pub fn jinja_literal(value: &Json) -> String {
     match value {
         Json::Null => "none".into(),
         Json::String(s) => {
@@ -1105,8 +1196,10 @@ fn read_profile(root: &Path, name: &str, notices: &mut Vec<String>) -> Result<Pr
             if path.canonicalize().unwrap_or(path.clone()).starts_with(root.join(".gremlin")) {
                 bail!("profiles.yml points at {}, which is Gremlin's own folder", path.display());
             }
-            if alias.eq_ignore_ascii_case(WORKSHOP) {
-                bail!("profiles.yml has a database called '{alias}', but that's the name of Gremlin's own. Give yours another name.");
+            if [WORKSHOP, TRIAL, CONTROL].iter().any(|own| alias.eq_ignore_ascii_case(own)) {
+                bail!(
+                    "profiles.yml has a database called '{alias}', but that's the name of one of Gremlin's own. Give yours another name."
+                );
             }
             if main {
                 result.main = Some(alias.clone());
@@ -1173,7 +1266,7 @@ fn fingerprint(node: &Node) -> String {
 }
 
 /// FNV-1a: small, and the same in every version, so saved results stay valid.
-fn hash(parts: &[&str]) -> String {
+pub fn hash(parts: &[&str]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for byte in part.bytes().chain([0]) {

@@ -53,12 +53,73 @@ export interface Run {
   done: number;
   stopped: boolean;
   ms: number;
+  /** The raw table that the gremlin is attacking. Null for a normal run. */
+  raid: string | null;
+}
+
+/** Something the gremlin can do to a copy of a raw table. */
+export interface Attack {
+  id: string;
+  trick: "twice" | "lost" | "nothing" | "empty" | "gone" | "strange" | "wild" | "ahead";
+  column: string | null;
+  text: string;
+}
+
+export interface Alarm {
+  node: string;
+  /** Null when the machine couldn't be built at all. */
+  check: string | null;
+  stops: boolean;
+  failures: number | null;
+  message: string | null;
+}
+
+/** What an attack did to one machine. */
+export interface Fate {
+  /** Held means that it wasn't rebuilt, so its last good version is still there. */
+  state: "clean" | "broken" | "held";
+  before: number | null;
+  rows: number | null;
+  columns: string[];
+  readable: boolean;
+}
+
+export type Outcome = "caught" | "too_late" | "missed" | "harmless";
+
+export interface Report extends Attack {
+  node: string;
+  outcome: Outcome;
+  /** How many rows were broken, out of how many. */
+  broken: number;
+  total: number;
+  alarms: Alarm[];
+  nodes: Record<string, Fate>;
+  /** The ends of the line that got broken data. */
+  reached: string[];
+  outdated: boolean;
+  /** Another number for every time the gremlin was let loose. */
+  raid: number;
+}
+
+export interface Trial {
+  reports: Report[];
+  notes: string[];
+}
+
+/** By raw table. */
+export type Trials = Record<string, Trial>;
+
+export interface Evidence {
+  sample: Rows | null;
+  changes: { node: string; before: Rows; now: Rows }[];
+  advice: { text: string; file: string | null; code: string | null } | null;
 }
 
 export type ServerEvent =
-  | { type: "snapshot"; project: Project; states: States; run: Run }
+  | { type: "snapshot"; project: Project; states: States; run: Run; trials: Trials }
   | { type: "node"; id: string; state: NodeState }
   | { type: "run"; run: Run }
+  | { type: "attack"; report: Report; notes: string[] }
   | { type: "trouble"; message: string };
 
 export interface Rows {
@@ -129,6 +190,10 @@ export const api = {
   failures: (node: string, check: string) => ask<Rows>(`/api/failures?${query({ node, check })}`),
   run: (options: { node?: string; downstream?: boolean; full_refresh?: boolean } = {}) => post("/api/run", options),
   stop: () => post("/api/stop", {}),
+  attacks: (node: string) => ask<Attack[]>(`/api/attacks?${query({ node })}`),
+  evidence: (node: string, attack: string) => ask<Evidence>(`/api/evidence?${query({ node, attack })}`),
+  /** Every attack there is when none are named. */
+  attack: (node: string, attacks: string[] = []) => post("/api/attack", { node, attacks }),
 };
 
 /** Everything that happens, as it happens. Resolves when Gremlin doesn't recognise the key. */

@@ -22,5 +22,11 @@ The factory notices as soon as you save. Press `R` again.
 
 `stg_bikes` also has a warning: three bikes have never been serviced. Warnings don't stop anything.
 
+## What nobody would notice
+
+Once the factory runs, walk to `operations.trips` and press `X`. The gremlin breaks copies of the
+trips and shows which mistakes would reach the city dashboard without a single check going off, such
+as trips without an end time.
+
 It's an ordinary dbt project, so `dbt build` works here too, with the
 [dbt-duckdb](https://github.com/duckdb/dbt-duckdb) adapter.

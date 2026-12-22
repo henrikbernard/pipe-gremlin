@@ -9,7 +9,7 @@ If you discover a security vulnerability in Pipe Gremlin, please open a private 
 - It listens on `127.0.0.1` only, and answers only to a random key that changes on every start. The key is in the printed link, after the `#`, so the browser never sends it as part of an address. The page keeps it for that tab only and not in a cookie, because browsers share cookies between all ports of a computer. Don't share the link. The browser that Gremlin opens itself goes through `.gremlin/open.html`, a page that only you can read, with a link that works only once. Links on a command line would be visible to other users of the computer.
 - Requests with another host name or from another website are refused.
 - **Opening a project runs its SQL** with your own rights, just like `dbt build`. DuckDB can read and write files, so only run projects you trust. Opening the world runs nothing until you press `R`.
-- The database in `profiles.yml` is attached read-only. Results are stored in `.gremlin/` in the project, in a folder only you can open.
+- The database in `profiles.yml` is attached read-only. Results are stored in `.gremlin/` in the project, in a folder only you can open. The gremlin's attacks only change copies in that same folder, and those are deleted afterwards. A check it suggests never contains a value from your data that dbt would run as code.
 
 ## The Python App: Operational Security Notes
 

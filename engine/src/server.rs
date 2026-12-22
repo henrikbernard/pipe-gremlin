@@ -22,13 +22,13 @@ use axum::{
     routing::{get, post},
 };
 use rust_embed::RustEmbed;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use walkdir::WalkDir;
 
 use crate::{
-    engine::{Engine, RunRequest},
+    engine::{Engine, RaidRequest, RunRequest},
     warehouse::lock,
 };
 
@@ -61,7 +61,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/rows", get(rows))
         .route("/api/columns", get(columns))
         .route("/api/failures", get(failures))
+        .route("/api/attacks", get(attacks))
+        .route("/api/evidence", get(evidence))
         .route("/api/run", post(run))
+        .route("/api/attack", post(attack))
         .route("/api/stop", post(stop))
         .route("/api/enter", post(enter))
         .fallback(world)
@@ -184,6 +187,12 @@ struct CheckQuery {
     check: String,
 }
 
+#[derive(Deserialize)]
+struct AttackQuery {
+    node: String,
+    attack: String,
+}
+
 /// Database work happens off the async threads, and errors become a readable message.
 async fn answer<T: serde::Serialize + Send + 'static>(app: Arc<App>, work: impl FnOnce(&Engine) -> Result<T> + Send + 'static) -> Response {
     match tokio::task::spawn_blocking(move || work(&app.engine)).await {
@@ -220,9 +229,33 @@ async fn failures(State(app): State<Arc<App>>, Query(q): Query<CheckQuery>) -> R
     answer(app, move |engine| engine.failing_rows(&q.node, &q.check, ROWS)).await
 }
 
+async fn attacks(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
+    answer(app, move |engine| engine.attacks(&q.node)).await
+}
+
+async fn evidence(State(app): State<Arc<App>>, Query(q): Query<AttackQuery>) -> Response {
+    answer(app, move |engine| engine.details(&q.node, &q.attack)).await
+}
+
 async fn run(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    start(app, headers, body, |engine: &Engine, request: RunRequest| engine.plan(&request), |engine, plan| engine.execute(plan)).await
+}
+
+async fn attack(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    start(app, headers, body, |engine: &Engine, request: RaidRequest| engine.plan_raid(&request), |engine, raid| engine.execute_raid(raid))
+        .await
+}
+
+/// Plans what was asked for and answers. The work itself goes on in the background.
+async fn start<Asked: DeserializeOwned + Send + 'static, Plan: Send + 'static, Done>(
+    app: Arc<App>,
+    headers: HeaderMap,
+    body: String,
+    plan: impl FnOnce(&Engine, Asked) -> Result<Plan> + Send + 'static,
+    execute: impl FnOnce(&Engine, Plan) -> Result<Done> + Send + 'static,
+) -> Response {
     let json = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("application/json"));
-    let request: RunRequest = match serde_json::from_str(&body) {
+    let request: Asked = match serde_json::from_str(&body) {
         Ok(request) if json => request,
         _ => return problem(StatusCode::BAD_REQUEST, "The run request wasn't valid JSON"),
     };
@@ -230,11 +263,11 @@ async fn run(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> R
     let started = tokio::task::spawn_blocking(move || {
         // What's on disk right now is what runs, also when it was saved a moment ago.
         engine.reload()?;
-        let plan = engine.plan(&request)?;
+        let plan = plan(&engine, request)?;
         // Started right here: a plan that nobody runs would keep the factory occupied for good, and
         // whoever asked may be gone by the time this is answered.
         thread::spawn(move || {
-            if let Err(error) = engine.execute(plan) {
+            if let Err(error) = execute(&engine, plan) {
                 eprintln!("The run failed: {error:#}");
                 engine.publish(json!({"type": "trouble", "message": error.to_string()}));
             }

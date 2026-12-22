@@ -16,13 +16,15 @@ use serde::Serialize;
 
 use crate::{
     jinja::{Relation, quote_ident, quote_text},
-    project::{Kind, NOTEBOOK, Node, WORKSHOP},
+    project::{CONTROL, Kind, NOTEBOOK, Node, TRIAL, WORKSHOP},
 };
 
 /// Looking at data must never tie up the machine for long.
 const LOOK_LIMIT: Duration = Duration::from_secs(15);
 /// Cells are cut to this many characters before they leave the database.
 const CELL_LIMIT: usize = 400;
+/// The files of the throwaway databases.
+const THROWAWAY: [&str; 2] = ["trial-1.duckdb", "trial-2.duckdb"];
 
 pub struct Warehouse {
     root: PathBuf,
@@ -58,14 +60,49 @@ impl Drop for Lease<'_> {
     }
 }
 
-#[derive(Serialize)]
+/// Two databases to break things in. They are gone when this is.
+pub struct Arena<'a> {
+    folder: PathBuf,
+    warehouse: &'a Warehouse,
+}
+
+impl Arena<'_> {
+    /// Sets what was built so far apart as the good version, and starts again with an empty trial.
+    pub fn keep_as_control(&self) -> Result<()> {
+        let conn = self.warehouse.connect()?;
+        let [good, next] = THROWAWAY.map(|name| quote_text(&self.folder.join(name).to_string_lossy()));
+        conn.execute_batch(&format!("DETACH {TRIAL}; ATTACH {good} AS {CONTROL} (READ_ONLY); ATTACH {next} AS {TRIAL}")).map_err(tidy_error)
+    }
+}
+
+impl Drop for Arena<'_> {
+    fn drop(&mut self) {
+        if let Ok(conn) = self.warehouse.connect() {
+            for name in [TRIAL, CONTROL] {
+                let _ = conn.execute_batch(&format!("DETACH DATABASE IF EXISTS {name}"));
+            }
+        }
+        sweep(&self.folder);
+    }
+}
+
+/// Removes what a trial left behind. This removes a link itself, never what it points at.
+fn sweep(folder: &Path) {
+    for name in THROWAWAY {
+        for end in ["", ".wal"] {
+            let _ = fs::remove_file(folder.join(format!("{name}{end}")));
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
 pub struct Column {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Rows {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Option<String>>>,
@@ -112,6 +149,8 @@ impl Warehouse {
                 anyhow!("Can't open Gremlin's workshop database: {text}")
             }
         })?;
+        // From a trial that was cut short. Only now, because this Gremlin is the only one in here.
+        sweep(&folder);
         let gate = Gate { conn: conn.try_clone()?, users: 0, databases: Vec::new(), attached: Vec::new(), errors: HashMap::new() };
         Ok(Self { root: root.into(), base: Mutex::new(conn), gate: Mutex::new(gate) })
     }
@@ -151,6 +190,15 @@ impl Warehouse {
         }
         gate.users += 1;
         Lease { warehouse: self, errors: gate.errors.clone() }
+    }
+
+    /// Makes room for a trial. Only one can be open at a time.
+    pub fn arena(&self) -> Result<Arena<'_>> {
+        let folder = self.root.join(".gremlin");
+        sweep(&folder);
+        let first = quote_text(&folder.join(THROWAWAY[0]).to_string_lossy());
+        self.connect()?.execute_batch(&format!("ATTACH {first} AS {TRIAL}")).map_err(tidy_error)?;
+        Ok(Arena { folder, warehouse: self })
     }
 
     pub fn load_state(&self) -> Option<String> {
@@ -255,11 +303,11 @@ const GUESS: &str = r"CASE
     WHEN bool_and(lower(v) IN ('true', 'false')) THEN 'BOOLEAN'
     ELSE 'VARCHAR' END";
 
-fn count(conn: &Connection, from: &str) -> Result<u64> {
+pub fn count(conn: &Connection, from: &str) -> Result<u64> {
     conn.query_row(&format!("SELECT count(*) FROM {from}"), [], |r| r.get(0)).map_err(tidy_error)
 }
 
-fn table_type(conn: &Connection, relation: &Relation) -> Result<Option<String>> {
+pub fn table_type(conn: &Connection, relation: &Relation) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT table_type FROM information_schema.tables
@@ -271,7 +319,7 @@ fn table_type(conn: &Connection, relation: &Relation) -> Result<Option<String>> 
 }
 
 /// Swaps in the new version in one step: if anything fails, the old one is still there.
-fn replace(conn: &Connection, relation: &Relation, wanted: &str, sql: &str) -> Result<u64> {
+pub fn replace(conn: &Connection, relation: &Relation, wanted: &str, sql: &str) -> Result<u64> {
     in_transaction(conn, || {
         // DuckDB won't replace a table with a view or the other way around.
         match table_type(conn, relation)?.as_deref() {
@@ -347,9 +395,7 @@ fn merge(conn: &Connection, place: &str, keys: &[&str], columns: &[String]) -> R
 }
 
 fn column_names(conn: &Connection, from: &str) -> Result<Vec<String>> {
-    let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {from}")).map_err(tidy_error)?;
-    let names = describe.query_map([], |r| r.get(0)).map_err(tidy_error)?.collect::<Result<Vec<_>, _>>();
-    names.map_err(tidy_error)
+    Ok(columns(conn, from)?.into_iter().map(|column| column.name).collect())
 }
 
 /// A downloaded project could point at files that have nothing to do with it, either with a symbolic
@@ -383,15 +429,16 @@ pub fn failures(conn: &Connection, sql: &str) -> Result<u64> {
     count(conn, &format!("({sql}\n)"))
 }
 
+pub fn columns(conn: &Connection, from: &str) -> Result<Vec<Column>> {
+    let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {from}")).map_err(tidy_error)?;
+    let columns = describe.query_map([], |r| Ok(Column { name: r.get(0)?, kind: r.get(1)? })).map_err(tidy_error)?;
+    columns.collect::<Result<Vec<_>, _>>().map_err(tidy_error)
+}
+
 /// The first rows of a table, or of a query in brackets.
 pub fn look(conn: &Connection, from: &str, limit: usize) -> Result<Rows> {
     within_limit(conn, || {
-        let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {from}")).map_err(tidy_error)?;
-        let columns = describe
-            .query_map([], |r| Ok(Column { name: r.get(0)?, kind: r.get(1)? }))
-            .map_err(tidy_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(tidy_error)?;
+        let columns = columns(conn, from)?;
         let sql = format!("SELECT left(COLUMNS(*)::VARCHAR, {CELL_LIMIT}) FROM {from} LIMIT {}", limit + 1);
         let mut rows = table(conn, &sql, columns.len())?;
         let more = rows.len() > limit;
@@ -411,7 +458,7 @@ pub fn profile(conn: &Connection, from: &str) -> Result<Vec<Vec<Option<String>>>
     })
 }
 
-fn table(conn: &Connection, sql: &str, width: usize) -> Result<Vec<Vec<Option<String>>>> {
+pub fn table(conn: &Connection, sql: &str, width: usize) -> Result<Vec<Vec<Option<String>>>> {
     let mut statement = conn.prepare(sql).map_err(tidy_error)?;
     let rows = statement
         .query_map([], |r| (0..width).map(|i| r.get::<_, Option<String>>(i)).collect::<Result<Vec<_>, _>>())
@@ -421,7 +468,7 @@ fn table(conn: &Connection, sql: &str, width: usize) -> Result<Vec<Vec<Option<St
     Ok(rows)
 }
 
-fn within_limit<T>(conn: &Connection, work: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn within_limit<T>(conn: &Connection, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let handle = conn.interrupt_handle();
     let (done, waiting) = mpsc::channel::<()>();
     let timer = thread::spawn(move || {
@@ -442,7 +489,7 @@ fn within_limit<T>(conn: &Connection, work: impl FnOnce() -> Result<T>) -> Resul
     result
 }
 
-fn tidy_error(error: duckdb::Error) -> anyhow::Error {
+pub fn tidy_error(error: duckdb::Error) -> anyhow::Error {
     anyhow!(tidy(&error.to_string()))
 }
 

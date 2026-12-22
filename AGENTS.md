@@ -9,16 +9,16 @@ Instructions for AI coding agents working in the **Pipe Gremlin** repository.
 
 ## The rebuild
 
-- `engine/` — Rust. `project.rs` reads a dbt project, `jinja.rs` renders its templates, `warehouse.rs` talks to DuckDB, `engine.rs` plans and runs builds, `server.rs` serves the world on 127.0.0.1, `main.rs` is the `gremlin` command.
-- `world/` — TypeScript and three.js, bundled by Vite into `world/dist`, which the engine embeds. `layout.ts`, `walk.ts`, `flow.ts` and `health.ts` decide where things go and what they mean, without any drawing, so they can be tested.
+- `engine/` — Rust. `project.rs` reads a dbt project, `jinja.rs` renders its templates, `warehouse.rs` talks to DuckDB, `engine.rs` plans and runs builds and attacks, `attack.rs` decides what the gremlin breaks and what came of it, `server.rs` serves the world on 127.0.0.1, `main.rs` is the `gremlin` command.
+- `world/` — TypeScript and three.js, bundled by Vite into `world/dist`, which the engine embeds. `layout.ts`, `walk.ts`, `flow.ts`, `health.ts` and `trial.ts` decide where things go and what they mean, without any drawing, so they can be tested.
 - `examples/harbour-bikes/` — a dbt project with a deliberate mistake in its data. Don't fix it.
 - Run `make check` before committing. Engine tests build small real projects in temp folders.
 
 Rules:
 
 1. **dbt decides.** The project on disk is the only source of truth, and what Gremlin builds must match what `dbt build` gives. Say so when something isn't supported. Never guess.
-2. **The user's database is read-only** and attached only during a lease (`Warehouse::lease`). Builds go to `.gremlin/workshop.duckdb`.
-3. **The world shows real things only.** Belts, lamps and counts come from the last run, never from decoration.
+2. **The user's database is read-only** and attached only during a lease (`Warehouse::lease`). Builds go to `.gremlin/workshop.duckdb`. Attacks only touch copies in `.gremlin/trial-*.duckdb`, which don't outlive the raid.
+3. **The world shows real things only.** Belts, lamps and counts come from the last run, never from decoration. While you watch an attack they come from that trial, and a banner says so.
 4. **The server trusts nobody.** Every request goes through `admit()` in `server.rs`. The world puts data on the page as text, never as HTML.
 5. Dependencies are allowed here. Add one only when it clearly earns its place.
 

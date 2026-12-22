@@ -1,5 +1,7 @@
 //! Builds small real projects and looks at what ends up in the database.
 
+mod common;
+
 use std::{
     fs,
     path::Path,
@@ -8,39 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use common::{cells, project, run, state, write};
 use duckdb::Connection;
-use gremlin::engine::{CheckStatus, Engine, NodeState, RunRequest, RunState, Status};
+use gremlin::engine::{CheckStatus, Engine, RunRequest, Status};
 use tempfile::TempDir;
-
-fn project(files: &[(&str, &str)]) -> TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "dbt_project.yml", "name: shop\nprofile: shop\n");
-    write(dir.path(), "profiles.yml", "shop: {target: dev, outputs: {dev: {type: duckdb, path: shop.duckdb}}}\n");
-    for (path, text) in files {
-        write(dir.path(), path, text);
-    }
-    dir
-}
-
-fn write(root: &Path, path: &str, text: &str) {
-    let path = root.join(path);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn run(engine: &Engine, request: RunRequest) -> RunState {
-    engine.execute(engine.plan(&request).unwrap()).unwrap()
-}
-
-fn state(engine: &Engine, id: &str) -> NodeState {
-    engine.states()[id].clone()
-}
-
-fn cells(engine: &Engine, id: &str) -> Vec<Vec<Option<String>>> {
-    let mut rows = engine.rows(id, 100).unwrap().rows;
-    rows.sort();
-    rows
-}
 
 #[test]
 fn bad_data_stops_before_it_spreads() {
@@ -901,4 +874,31 @@ fn yml_merges_equal_test_names_and_unknown_databases() {
     let mut failures: Vec<_> = state(&engine, "model.a").checks.values().map(|c| c.failures).collect();
     failures.sort();
     assert_eq!(failures, [Some(0), Some(1)]);
+}
+
+/// dbt runs these too, wherever they are in the arguments, and with or without curly braces.
+#[test]
+fn arguments_of_a_check_can_be_code() {
+    let checks = "models:
+  - name: a
+    columns:
+      - name: kind
+        data_tests:
+          - accepted_values: {name: in_list, arguments: {values: [\"var('kind')\", b]}}
+          - accepted_values: {name: in_braces, arguments: {values: \"{{ var('kinds') }}\"}}
+          - accepted_values: {name: with_dicts, arguments: {values: \"{{ var('gone', {'x': {'y': ['a', 'b']}})['x']['y'] }}\"}}
+          - accepted_values: {name: as_text, arguments: {values: [\"var(kind\", a, b]}}
+          - accepted_values: {name: wrong, arguments: {values: [\"var('kind')\"]}}
+          - accepted_values: {name: mixed, arguments: {values: [\"{{ var('kind') }}!\", b]}}\n";
+    let dir = project(&[
+        ("dbt_project.yml", "name: shop\nprofile: shop\nvars: {kind: a, kinds: [a, b]}\n"),
+        ("models/a.sql", "select 'a' as kind union all select 'b'"),
+        ("models/s.yml", checks),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let (project, results) = (engine.project(), state(&engine, "model.a").checks);
+    let status = |name: &str| results[&project.node("model.a").unwrap().checks.iter().find(|c| c.name == name).unwrap().id].status;
+    assert_eq!(["in_list", "in_braces", "with_dicts", "as_text"].map(status), [CheckStatus::Passed; 4]);
+    assert_eq!((status("wrong"), status("mixed")), (CheckStatus::Failed, CheckStatus::Error));
 }

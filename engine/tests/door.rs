@@ -41,6 +41,12 @@ async fn send(app: &Router, method: &str, path: &str, headers: &[(&str, &str)], 
     (parts.status, parts.headers, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// The test program may only end when nothing is running any more. DuckDB is gone by then.
+async fn stop(app: &Router) {
+    let headers = [HERE, KEY, JSON, ("origin", "http://127.0.0.1:4747")];
+    assert_eq!(send(app, "POST", "/api/stop", &headers, "{}").await.0, StatusCode::OK);
+}
+
 const KEY: (&str, &str) = ("authorization", "Bearer secret");
 const HERE: (&str, &str) = ("host", HOST);
 const JSON: (&str, &str) = ("content-type", "application/json");
@@ -56,7 +62,14 @@ async fn only_the_key_opens_the_door() {
     // Never by cookie or address: browsers share cookies between ports, and addresses end up in histories.
     assert_eq!(send(&app, "GET", sql, &[HERE, ("cookie", "key=secret; gremlin_4747=secret")], "").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(send(&app, "GET", "/api/sql?node=model.a&key=secret", &[HERE], "").await.0, StatusCode::UNAUTHORIZED);
-    for path in ["/api/events", "/api/rows?node=model.a", "/api/columns?node=model.a", "/api/failures?node=model.a&check=x"] {
+    for path in [
+        "/api/events",
+        "/api/rows?node=model.a",
+        "/api/columns?node=model.a",
+        "/api/failures?node=model.a&check=x",
+        "/api/attacks?node=model.a",
+        "/api/evidence?node=model.a&attack=x",
+    ] {
         assert_eq!(send(&app, "GET", path, &[HERE], "").await.0, StatusCode::UNAUTHORIZED, "{path}");
     }
 }
@@ -99,6 +112,7 @@ async fn other_websites_are_kept_out() {
     assert_eq!(send(&app, "POST", "/api/run", &plain, "{}").await.0, StatusCode::BAD_REQUEST);
     assert_eq!(send(&app, "POST", "/api/run", &[HERE, KEY, JSON, here], "{\"nod\": 1}").await.0, StatusCode::BAD_REQUEST);
     assert_eq!(send(&app, "POST", "/api/run", &[HERE, KEY, JSON, here], "{}").await.0, StatusCode::ACCEPTED);
+    stop(&app).await;
 }
 
 #[tokio::test]
@@ -113,6 +127,48 @@ async fn a_run_uses_what_is_on_disk_right_now() {
     fs::write(dir.path().join("models/a.sql"), "select 2 as x").unwrap();
     assert_eq!(send(&app, "POST", "/api/run", &headers, "{}").await.0, StatusCode::ACCEPTED);
     assert!(send(&app, "GET", "/api/sql?node=model.a", &[HERE, KEY], "").await.2.contains("select 2 as x"));
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn only_the_key_lets_the_gremlin_loose() {
+    let (dir, app) = app();
+    let here = ("origin", "http://127.0.0.1:4747");
+    fs::create_dir_all(dir.path().join("seeds")).unwrap();
+    fs::write(dir.path().join("seeds/s.csv"), "x\n1\n").unwrap();
+    fs::write(dir.path().join("models/a.sql"), "select * from {{ ref('s') }}").unwrap();
+    let attack = "{\"node\": \"seed.s\", \"attacks\": [\"twice\"]}";
+    assert_eq!(send(&app, "POST", "/api/attack", &[HERE, JSON, here], attack).await.0, StatusCode::UNAUTHORIZED);
+    let foreign = [HERE, KEY, JSON, ("origin", "https://evil.example")];
+    assert_eq!(send(&app, "POST", "/api/attack", &foreign, attack).await.0, StatusCode::FORBIDDEN);
+    let headers = [HERE, KEY, JSON, here];
+    assert_eq!(send(&app, "POST", "/api/attack", &headers, "{}").await.0, StatusCode::BAD_REQUEST);
+    let (status, _, body) = send(&app, "POST", "/api/attack", &headers, attack).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("Run the factory first"));
+
+    let get = async |path: &str| send(&app, "GET", path, &[HERE, KEY], "").await;
+    let post = async |path: &str, body: &str| {
+        // The last one may still be finishing.
+        for _ in 0..200 {
+            if send(&app, "POST", path, &headers, body).await.0 == StatusCode::ACCEPTED {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{path} never started");
+    };
+    post("/api/run", "{}").await;
+    post("/api/attack", attack).await;
+    assert!(get("/api/attacks?node=seed.s").await.2.contains("Some rows arrive twice"));
+    for _ in 0..200 {
+        if get("/api/evidence?node=seed.s&attack=twice").await.0 == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    stop(&app).await;
+    assert!(get("/api/evidence?node=seed.s&attack=twice").await.2.contains("- unique"));
 }
 
 #[tokio::test]
@@ -125,7 +181,7 @@ async fn a_browser_that_leaves_early_does_not_block_the_factory() {
         if send(&app, "GET", "/api/rows?node=model.a", &[HERE, KEY], "").await.0 == StatusCode::OK
             && send(&app, "POST", "/api/run", &headers, "{}").await.0 == StatusCode::ACCEPTED
         {
-            return;
+            return stop(&app).await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

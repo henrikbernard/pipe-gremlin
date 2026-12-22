@@ -1,3 +1,4 @@
+pub mod attack;
 pub mod engine;
 pub mod jinja;
 pub mod project;

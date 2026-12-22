@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, IsTerminal, Write},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -13,7 +13,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 use gremlin::{
-    engine::{CheckStatus, Engine, RunRequest, Status},
+    attack::Outcome,
+    engine::{CheckStatus, Engine, Raid, RaidRequest, RunRequest, Status},
+    project::{Kind, Project},
     server::{self, App},
 };
 
@@ -40,6 +42,15 @@ enum Action {
     },
     /// Build a dbt project and check its data, without the world
     Run(RunArgs),
+    /// Let the gremlin break copies of your raw data, and see what your checks notice
+    Attack {
+        /// The folder with dbt_project.yml. Build it first with "gremlin run"
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// Only this source or seed
+        #[arg(long, value_name = "NAME")]
+        select: Option<String>,
+    },
 }
 
 #[derive(Args)]
@@ -62,6 +73,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Action::Open { project, port, no_browser } => open(project, port, no_browser),
         Action::Run(args) => run(args),
+        Action::Attack { project, select } => attack(project, select),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -219,6 +231,99 @@ fn run(args: RunArgs) -> Result<bool> {
     let open = if open > 0 { format!(", {open} not checked") } else { String::new() };
     println!("\nFinished in {:.1} s. {passed} checks passed, {failed} failed{broken}{open}.", run.ms as f64 / 1000.0);
     Ok(good && !run.stopped)
+}
+
+/// Attacks every raw table. Returns false when broken data got through without anyone noticing.
+fn attack(folder: PathBuf, select: Option<String>) -> Result<bool> {
+    let engine = Arc::new(Engine::open(&folder)?);
+    let project = engine.project();
+    let raw = |n: &&gremlin::project::Node| matches!(n.kind, Kind::Source | Kind::Seed);
+    let tables: Vec<&gremlin::project::Node> = match &select {
+        None => project.nodes.iter().filter(raw).filter(|n| !project.after(&n.id).is_empty()).collect(),
+        Some(name) => match project.nodes.iter().find(|n| n.name == *name || n.id == *name) {
+            Some(node) => vec![node],
+            None => bail!("There is no '{name}' in {}", project.name),
+        },
+    };
+    let (mut totals, mut unsure) = ([0; 4], 0);
+    for table in tables {
+        println!("\n{}", table.name);
+        if let Err(error) =
+            engine.plan_raid(&RaidRequest { node: table.id.clone(), attacks: Vec::new() }).and_then(|raid| watched(&engine, raid))
+        {
+            println!("  {error:#}");
+            unsure += 1;
+            continue;
+        }
+        let (reports, notes) = engine.reports(&table.id);
+        let width = reports.iter().map(|r| r.attack.text.chars().count()).max().unwrap_or(0);
+        for report in reports {
+            let names = |ids: &[String]| list(&project, ids);
+            let (mark, slot, what) = match report.verdict.outcome {
+                Outcome::Caught => ("✓", 0, format!("noticed by {}", alarms(&project, &report))),
+                Outcome::TooLate => {
+                    ("!", 1, format!("noticed by {}, but already in {}", alarms(&project, &report), names(&report.verdict.reached)))
+                }
+                Outcome::Missed => ("✗", 2, format!("nothing noticed, and it's in {}", names(&report.verdict.reached))),
+                Outcome::Harmless if report.verdict.nodes.is_empty() => ("-", 3, "there was nothing to break".into()),
+                Outcome::Harmless => ("-", 3, "nothing that people look at changed".into()),
+            };
+            totals[slot] += 1;
+            println!("{mark} {:<width$}  {what}", report.attack.text);
+        }
+        for note in notes {
+            println!("  Note: {note}");
+        }
+    }
+    let [caught, late, missed, harmless] = totals;
+    if totals != [0; 4] {
+        println!("\n{caught} caught, {late} noticed too late, {missed} missed, {harmless} harmless.");
+    }
+    if missed + late > 0 {
+        println!("Open the project with \"gremlin open\" to see what got through, and which check would have noticed.");
+    }
+    Ok(missed + unsure == 0)
+}
+
+/// Shows how far it is, unless the output goes to a file or to another program.
+fn watched(engine: &Engine, raid: Raid) -> Result<()> {
+    let mut events = engine.subscribe();
+    thread::scope(|scope| {
+        if std::io::stderr().is_terminal() {
+            scope.spawn(move || {
+                while let Ok(event) = events.blocking_recv() {
+                    let Ok(event) = serde_json::from_str::<serde_json::Value>(&event) else { continue };
+                    let run = &event["run"];
+                    if run["running"] == false {
+                        break;
+                    }
+                    if event["type"] == "run" {
+                        eprint!("\r  {} of {} ", run["done"], run["total"]);
+                    }
+                }
+                eprint!("\r{:20}\r", "");
+            });
+        }
+        engine.execute_raid(raid).map(drop)
+    })
+}
+
+fn list(project: &Project, ids: &[String]) -> String {
+    ids.iter().map(|id| project.node(id).map_or(id.as_str(), |n| n.name.as_str())).collect::<Vec<_>>().join(", ")
+}
+
+/// The first thing that noticed, and how many more did.
+fn alarms(project: &Project, report: &gremlin::attack::Report) -> String {
+    let alarms = &report.verdict.alarms;
+    let Some(first) = alarms.first() else { return String::new() };
+    let node = project.node(&first.node);
+    let name = node.map_or(first.node.as_str(), |n| n.name.as_str());
+    let check = node.and_then(|n| n.checks.iter().find(|c| Some(&c.id) == first.check.as_ref()));
+    let what = match check {
+        Some(check) => format!("{} on {name}", check.name),
+        None => format!("{name}, which can't be built"),
+    };
+    if alarms.len() > 1 { format!("{what} and {} more", alarms.len() - 1) } else { what }
 }
 
 fn group(n: u64) -> String {

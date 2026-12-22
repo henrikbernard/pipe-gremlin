@@ -1,6 +1,6 @@
 # Pipe Gremlin
 
-This branch holds two versions: [the rebuild](#the-rebuild), where you walk around inside your own dbt project, and [the Python app](#the-python-app) it will replace.
+This repository holds two versions: [the rebuild](#the-rebuild), where you walk around inside your own dbt project, and [the Python app](#the-python-app) it will replace.
 
 ## The rebuild
 
@@ -21,15 +21,33 @@ The [example](examples/harbour-bikes/README.md) has a mistake in its data for yo
 | `E` | Look inside the machine next to you: rows, checks, SQL and columns |
 | `R` | Run the factory, or stop it |
 | `G` | Ask the gremlin for the next problem |
+| `X` | At raw data: let the gremlin break a copy, or see what got through |
 | `/` | Find a machine and travel to it |
 
 Keep your own editor open next to it. The factory follows every file you save.
 
 `gremlin run <path>` builds and checks a project without the world, and exits with 1 when something fails.
 
+### What the gremlin is for
+
+A green check only tells you that today's data is fine. Would you notice if tomorrow's isn't? Walk up to a raw table and press `X`. The gremlin breaks a copy of it: rows that arrive twice or not at all, columns that disappear, empty values, numbers that are 100 times too big. After each attack it rebuilds everything that comes after the table and compares the result with an undamaged run.
+
+| Result | |
+| --- | --- |
+| Nobody noticed | Broken data reached the end of the line and no check went off |
+| Noticed too late | A check went off, but a table, view or dashboard at the end already had the broken data |
+| Caught | A check or a failed build kept it away from the end of the line |
+| Harmless | Nothing at the end of the line changed |
+
+Open an attack to see the broken rows, what changed because of them and, where Gremlin has one, a check to paste into your project. Every check it suggests was tried on both versions: it's quiet on your real data and goes off on the broken copy. **Show on the map** lets you follow the broken data through the factory.
+
+Incremental tables are built from scratch for every attack. In real life they keep the rows they already have, so there an attack can do less, or stay longer.
+
+After you change a table, run the factory again before you attack it. The results are gone when you close Gremlin. `gremlin attack <path>` does the same in the terminal after a `gremlin run`, for every raw table or for one with `--select <name>`. It exits with 1 when something went unnoticed, or when a table couldn't be tried.
+
 ### What happens to your data
 
-Gremlin runs your project on DuckDB and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. It opens the database in your `profiles.yml` read-only, and only while it needs it. `dbt build` keeps working on the same project. Deploying to production isn't here yet.
+Gremlin runs your project on DuckDB and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. It opens the database in your `profiles.yml` read-only, and only while it needs it. `dbt build` keeps working on the same project. The gremlin's attacks happen in two more databases in that folder, which are deleted afterwards. Deploying to production isn't here yet.
 
 ### What it understands
 

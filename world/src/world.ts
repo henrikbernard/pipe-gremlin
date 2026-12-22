@@ -1,6 +1,6 @@
 // The place itself: camera, light, walking around, and the gremlin at your side.
 import * as THREE from "three";
-import type { Project, States } from "./api";
+import type { Project, Report, States } from "./api";
 import { rowsText } from "./flow";
 import type { Remark } from "./health";
 import { arrange, MACHINE, type Layout, type Spot } from "./layout";
@@ -9,6 +9,7 @@ import { brackets, Floor } from "./scene/floor";
 import { land, releaseLand } from "./scene/land";
 import { COLORS } from "./scene/palette";
 import { Engineer, Gremlin } from "./scene/people";
+import { rowsIn } from "./trial";
 import { h } from "./ui/dom";
 
 const WALK = 8.5;
@@ -40,6 +41,11 @@ export class World {
   private spots: Spot[] = [];
   private shape = "";
   private project: Project | null = null;
+  private states: States = {};
+  /** The attack that's on show instead of how things really are. */
+  private report: Report | null = null;
+  /** The table that the gremlin is breaking copies of right now. */
+  private target: string | null = null;
 
   private readonly keys = new Set<string>();
   private yaw = 0.3;
@@ -112,14 +118,26 @@ export class World {
     this.setStates(states);
   }
 
+  watch(report: Report | null): void {
+    if (report === this.report) return;
+    this.report = report;
+    this.setStates(this.states);
+  }
+
+  raid(target: string | null): void {
+    this.target = target;
+  }
+
   setStates(states: States): void {
-    this.floor?.setStates(states);
+    this.states = states;
+    this.floor?.setStates(states, this.report);
     for (const [id, label] of this.labels) {
       const state = states[id];
       const placed = this.floor!.placed.get(id)!;
       label.root.dataset.health = placed.health;
       const rows = state?.rows;
-      label.rows.textContent = placed.health === "working" ? "working" : rows == null ? "" : rowsText(rows);
+      const fate = this.report?.nodes[id];
+      label.rows.textContent = fate ? rowsIn(fate) : placed.health === "working" ? "working" : rows == null ? "" : rowsText(rows);
     }
   }
 
@@ -145,6 +163,8 @@ export class World {
     this.engineer.group.rotation.y = Math.PI;
     this.gremlin.position.set(spot.x + 2.4, 0, spot.z + MACHINE / 2 + 1.7);
     if (this.calm.matches) this.focus.copy(this.engineer.position);
+    // Not in the next frame: a key pressed right now is already about this machine.
+    this.lookAround();
   }
 
   release(): void {
@@ -285,7 +305,12 @@ export class World {
       position.z = THREE.MathUtils.clamp(position.z, minZ - 30, maxZ + 30);
     }
     pushOut(this.spots, position, 0.45);
+    this.lookAround();
+  }
 
+  /** Which machine you're standing at. */
+  private lookAround(): void {
+    const { position } = this.engineer;
     let nearest: string | null = null;
     let best = REACH;
     for (const { node, spot } of this.floor?.placed.values() ?? []) {
@@ -325,8 +350,9 @@ export class World {
       this.bubbleUntil = this.time + 12;
     }
     // Once you've left again, it comes along.
-    if (spot && this.arrived && !together) this.goal = null;
-    me.excited = spot !== null && spot !== undefined && !this.arrived && speed === 0;
+    const busy = this.target !== null && this.target === this.goal;
+    if (spot && this.arrived && !together && !busy) this.goal = null;
+    me.excited = !!spot && speed === 0 && (busy || !this.arrived);
     // It turns to you while it talks, and you're the one behind the camera.
     if (speed === 0) {
       const talking = this.time < this.bubbleUntil;
