@@ -31,6 +31,14 @@ tower = { version = "0.5", features = ["util"] }
 [profile.dev.package."*"]
 opt-level = 1
 
+# Without this, linting and testing each compile DuckDB from scratch.
+[profile.dev.build-override]
+debug = false
+
+[profile.dev.package.libduckdb-sys]
+opt-level = 1
+debug = false
+
 [profile.release]
 lto = "thin"
 strip = true

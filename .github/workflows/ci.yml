@@ -53,7 +53,7 @@ jobs:
           path: |
             ~/.cargo/registry
             engine/target
-          key: engine-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock') }}
+          key: engine-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml') }}
 
       - name: Build and check the engine and the world
         run: make check
