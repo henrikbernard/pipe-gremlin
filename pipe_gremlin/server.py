@@ -144,6 +144,26 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
                 return None
             return role, actor
 
+        def _trusted_request(self, check_origin: bool = True) -> bool:
+            """Stop other websites from using this server through the user's browser."""
+            allowed = app.settings.allowed_origins
+            proxy_hosts = {urlparse(o).netloc for o in allowed}
+            host = (self.headers.get("Host") or "").strip().lower()
+            bound = str(self.server.server_address[0])
+            # A loopback server reached under another name means DNS rebinding.
+            ok = (
+                not bound.startswith("127.")
+                or host in proxy_hosts
+                or urlparse(f"//{host}").hostname in {"localhost", "127.0.0.1", bound}
+            )
+            origin = (self.headers.get("Origin") or "").lower()
+            if ok and check_origin and origin:
+                # This server only speaks HTTP. An HTTPS origin means a proxy, which must be listed.
+                ok = origin in allowed or (host not in proxy_hosts and origin == f"http://{host}")
+            if not ok:
+                self._send_json({"error": "Use the pipeline editor on this server."}, status=HTTPStatus.FORBIDDEN)
+            return ok
+
         def _is_safe_segment(self, seg: str) -> bool:
             return bool(seg) and seg not in (".", "..") and "/" not in seg and "\\" not in seg
 
@@ -176,7 +196,8 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if self._is_webhook():
+                self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
 
@@ -195,11 +216,17 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(content)
 
+        def _is_webhook(self) -> bool:
+            """Webhooks come from other systems and sites, so they are the one open route."""
+            return urlparse(self.path).path.startswith("/api/webhooks/")
+
         def do_OPTIONS(self) -> None:
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET,POST,PATCH,PUT,DELETE,OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type,X-PG-Role,X-PG-Actor")
+            self.send_response(204 if self._is_webhook() else 403)
+            if self._is_webhook():
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "POST")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self) -> None:
@@ -208,6 +235,8 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
 
             try:
+                if not self._trusted_request(check_origin=False):
+                    return
                 if path == "/" or path == "/index.html":
                     self._send_file(app.static_dir / "index.html")
                     return
@@ -581,9 +610,11 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
 
             try:
                 body = self._read_json()
+                if not self._is_webhook() and not self._trusted_request():
+                    return
 
                 # Webhook ingestion endpoint (accepts JSON object or array)
-                if len(parts) == 3 and parts[0] == "api" and parts[1] == "webhooks":
+                if self._is_webhook() and len(parts) == 3:
                     nid = parts[2]
                     node = app.store.get_node(nid)
                     if not node:
@@ -1074,6 +1105,8 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
 
             try:
                 body = self._read_json()
+                if not self._trusted_request():
+                    return
                 if not isinstance(body, dict):
                     self._send_json({"error": "Request body must be a JSON object."}, status=400)
                     return
@@ -1162,6 +1195,8 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
             parts = [p for p in path.strip("/").split("/") if p]
 
             try:
+                if not self._trusted_request():
+                    return
                 auth = self._require("delete")
                 if not auth:
                     return
@@ -1195,7 +1230,6 @@ def make_handler(app: PipeGremlinApp) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
             q = app.bus.subscribe()

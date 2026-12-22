@@ -428,7 +428,7 @@ class WarehouseManager:
             finally:
                 conn.close()
 
-    def read_all_rows(self, workspace_id: str, env: str, table_name: str, cap: int = 50000) -> list[dict[str, Any]]:
+    def read_all_rows(self, workspace_id: str, env: str, table_name: str) -> list[dict[str, Any]]:
         tbl = sanitize_table_name(table_name)
         lock = self._get_lock(f"{workspace_id}:{env}")
         with lock:
@@ -439,7 +439,7 @@ class WarehouseManager:
                 ).fetchone()
                 if not exists:
                     return []
-                rows = conn.execute(f'SELECT * FROM "{tbl}" LIMIT ?', (cap,)).fetchall()
+                rows = conn.execute(f'SELECT * FROM "{tbl}"').fetchall()
                 return [dict(r) for r in rows]
             finally:
                 conn.close()

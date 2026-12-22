@@ -117,6 +117,74 @@ class BugfixRegressionTests(unittest.TestCase):
         )
         self.assertEqual(st, 403)
 
+    def test_other_websites_cannot_read_or_drive_the_server(self) -> None:
+        def send(method: str, path: str, body: Any = None, **headers: str) -> tuple[int, Any]:
+            # text/plain without custom headers is what a page can send with no CORS preflight
+            req = urllib.request.Request(
+                f"{self.base}{path}",
+                data=json.dumps(body).encode("utf-8") if body is not None else None,
+                method=method,
+                headers={"Content-Type": "text/plain", **headers},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.status, resp.headers
+            except urllib.error.HTTPError as e:
+                e.close()
+                return e.code, e.headers
+
+        graph = "/api/workspaces/ws_aether/graph?env=dev"
+        node = self.app.store.list_nodes("ws_aether", "dev")[0]
+        count = len(self.app.store.list_nodes("ws_aether", "dev"))
+        runs = len(self.app.store.list_runs("ws_aether", "dev"))
+        for origin in ("https://evil.example", "http://127.0.0.1:1", "null"):
+            for method, path, body in (
+                ("POST", "/api/workspaces/ws_aether/nodes", {"name": "x", "node_type": "python"}),
+                ("POST", "/api/workspaces/ws_aether/run", {}),
+                ("PATCH", f"/api/nodes/{node['id']}", {"code": "SELECT 1"}),
+                ("DELETE", f"/api/nodes/{node['id']}", None),
+            ):
+                st, _ = send(method, path, body, Origin=origin)
+                self.assertEqual(st, 403, msg=f"{method} {path} from {origin}")
+        self.assertEqual(len(self.app.store.list_nodes("ws_aether", "dev")), count)
+        self.assertEqual(len(self.app.store.list_runs("ws_aether", "dev")), runs)
+        self.assertEqual(self.app.store.get_node(node["id"])["code"], node["code"])
+
+        # Responses must not be readable by other origins, directly or through DNS rebinding
+        st, headers = send("GET", graph, Origin="https://evil.example")
+        self.assertEqual(st, 200)
+        self.assertIsNone(headers["Access-Control-Allow-Origin"])
+        self.assertEqual(send("GET", graph, Host="evil.example")[0], 403)
+        self.assertEqual(send("POST", "/api/workspaces/ws_aether/run", {}, Host="evil.example", Origin="http://evil.example")[0], 403)
+
+        # The editor itself, a listed proxy origin and incoming webhooks keep working
+        self.assertEqual(send("PATCH", f"/api/nodes/{node['id']}", {"x": 1}, Origin=self.base)[0], 200)
+        self.assertEqual(send("POST", f"/api/webhooks/{node['id']}", {"a": 1}, Host="tunnel.example", Origin="https://shop.example")[0], 202)
+        self.assertEqual(send("OPTIONS", f"/api/webhooks/{node['id']}", Origin="https://shop.example")[0], 204)
+        self.assertEqual(send("OPTIONS", f"/api/nodes/{node['id']}", Origin="https://shop.example")[0], 403)
+        self.settings.allowed_origins = frozenset({"https://pipes.example"})
+        for host in ("pipes.example", f"127.0.0.1:{self.port}"):  # proxies may keep or rewrite Host
+            for origin, expected in (
+                ("https://pipes.example", 200),
+                ("http://pipes.example", 403),
+                ("https://pipes.example:8443", 403),
+            ):
+                st, _ = send("PATCH", f"/api/nodes/{node['id']}", {"x": 2}, Host=host, Origin=origin)
+                self.assertEqual(st, expected, msg=f"{origin} via {host}")
+
+    def test_export_writes_every_row(self) -> None:
+        ws = self.app.store.create_workspace(name="big export")["id"]
+        source = self.settings.data_dir / "big.csv"
+        source.write_text("id\n" + "\n".join(str(i) for i in range(50_001)), encoding="utf-8")
+        src = self.app.store.create_node(ws, "dev", {
+            "name": "big", "node_type": "ingestion", "subtype": "file", "config": {"file_path": str(source)},
+        })
+        sink = self.app.store.create_node(ws, "dev", {"name": "big_out", "node_type": "sink", "config": {"format": "csv"}})
+        self.app.store.create_edge(ws, "dev", {"source_id": src["id"], "target_id": sink["id"]})
+        self.assertEqual(self.app.engine.execute_factory(ws, "dev")["status"], "success")
+        exported = self.settings.exports_dir / f"{ws}_dev_{sink['table_name']}.csv"
+        self.assertEqual(len(exported.read_text(encoding="utf-8").splitlines()) - 1, 50_001)
+
     def test_pii_masking_closed_across_preview_profile_sql_and_overrides(self) -> None:
         st, graph = self._req("GET", "/api/workspaces/ws_aether/graph?env=dev")
         self.assertEqual(st, 200)
