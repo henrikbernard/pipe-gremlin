@@ -296,9 +296,9 @@ fn seeds_get_the_same_types_as_in_dbt() {
         ("dbt_project.yml", "name: shop\nprofile: shop\nseeds: {shop: {typed: {+column_types: {CODE: varchar}}}}\n"),
         (
             "seeds/kinds.csv",
-            "small,big,huge,padded,dec,round,mixed,day,moment,flag,yesno,blank,spaced,txt\n\
-             1,3000000000,12345678901234567890,007,1.50,1e3,1,2026-01-02,2026-01-02 03:04:05,true,yes,, a ,hello\n\
-             -2,4,5,010,2,2.0,x,2026-02-03,2026-01-02,False,no,,b,NULL\n\
+            "small,odd,under,padded,dec,round,mixed,day,moment,flag,yesno,blank,spaced,txt\n\
+             1,1.5,1_000,007,1.50,1e3,1,2026-01-02,2026-01-02 03:04:05,true,yes,, a ,hello\n\
+             -2,nan,5,010,2,2.0,x,2026-02-03,2026-01-02,False,no,,b,NULL\n\
              ,,,,,,,,,,,,,\n",
         ),
         ("seeds/typed.csv", "code,n\n007,1\n"),
@@ -312,8 +312,8 @@ fn seeds_get_the_same_types_as_in_dbt() {
         types,
         [
             "small INTEGER",
-            "big BIGINT",
-            "huge VARCHAR",
+            "odd DOUBLE",
+            "under INTEGER",
             "padded INTEGER",
             "dec DOUBLE",
             "round INTEGER",
@@ -328,10 +328,7 @@ fn seeds_get_the_same_types_as_in_dbt() {
         ]
     );
     let text = |row: usize, column: usize| rows.rows[row][column].as_deref();
-    assert_eq!(
-        (text(0, 1), text(0, 2), text(0, 3), text(0, 5)),
-        (Some("3000000000"), Some("12345678901234567890"), Some("7"), Some("1000"))
-    );
+    assert_eq!((text(0, 1), text(0, 2), text(0, 3), text(0, 5)), (Some("1.5"), Some("1000"), Some("7"), Some("1000")));
     assert_eq!((text(0, 10), text(0, 12), text(1, 13)), (Some("yes"), Some(" a "), None));
     assert!(rows.rows[2].iter().all(|cell| cell.is_none()));
     assert_eq!(cells(&engine, "seed.typed"), [[Some("007".to_string()), Some("1".to_string())]]);
@@ -372,14 +369,18 @@ fn a_project_cannot_make_gremlin_write_elsewhere() {
     let victim = other.path().join("victim");
     fs::write(&victim, "mine").unwrap();
     fs::create_dir(dir.path().join(".gremlin")).unwrap();
-    std::os::unix::fs::symlink(&victim, dir.path().join(".gremlin/.gitignore")).unwrap();
-    assert!(Engine::open(dir.path()).is_err());
-    assert_eq!(fs::read_to_string(&victim).unwrap(), "mine");
-    // A second name for the same file isn't recognisable as a link.
-    fs::remove_file(dir.path().join(".gremlin/.gitignore")).unwrap();
-    fs::hard_link(&victim, dir.path().join(".gremlin/.gitignore")).unwrap();
+    // DuckDB writes to the .wal file by itself.
+    for name in [".gitignore", "workshop.duckdb.wal"] {
+        let planted = dir.path().join(".gremlin").join(name);
+        let kinds: [fn(&Path, &Path) -> std::io::Result<()>; 2] = [|a, b| std::os::unix::fs::symlink(a, b), |a, b| fs::hard_link(a, b)];
+        for link in kinds {
+            link(&victim, &planted).unwrap();
+            assert!(Engine::open(dir.path()).is_err_and(|e| e.to_string().contains("is a link")));
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "mine");
+            fs::remove_file(&planted).unwrap();
+        }
+    }
     Engine::open(dir.path()).unwrap();
-    assert_eq!(fs::read_to_string(&victim).unwrap(), "mine");
 }
 
 #[cfg(target_os = "linux")]
@@ -699,18 +700,81 @@ fn a_semicolon_at_the_end_is_refused_as_in_dbt() {
     assert!(state(&engine, "model.a").message.unwrap().contains("syntax error at or near \";\""));
 }
 
+/// dbt sees a number in each of these and then can't load it. So a seed that works here works there.
 #[test]
-fn seeds_never_lose_digits() {
-    let dir = project(&[("seeds/n.csv", "b,c\n9007199254740993.5,1.0\n2,2\n"), ("seeds/huge.csv", "a\n1\n1e400\n")]);
+fn seeds_that_dbt_refuses_are_refused() {
+    let refused = [("big", "3000000000"), ("huge", "1e400"), ("percent", "5%"), ("money", "$5"), ("comma", "\"1,000\""), ("nan", "nan")];
+    let files: Vec<_> = refused.iter().map(|(name, value)| (format!("seeds/{name}.csv"), format!("a\n1\n{value}\n"))).collect();
+    let mut files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    files.push(("seeds/exact.csv", "a\n1\n9007199254740993.5e0\n"));
+    files.push(("seeds/told.csv", "a\n1\n5%\n"));
+    files.push(("seeds/s.yml", "seeds: [{name: told, config: {column_types: {a: varchar}}}]"));
+    let dir = project(&files);
     let engine = Engine::open(dir.path()).unwrap();
     run(&engine, RunRequest::default());
-    let kinds: Vec<_> = engine.rows("seed.n", 5).unwrap().columns.iter().map(|c| c.kind.clone()).collect();
-    assert_eq!(kinds, ["DOUBLE", "INTEGER"]);
-    // Too large for any number type: either kept as text or refused, never changed in silence.
-    match engine.rows("seed.huge", 5) {
-        Ok(rows) => assert_eq!(rows.columns[0].kind, "VARCHAR"),
-        Err(_) => assert_eq!(state(&engine, "seed.huge").status, Status::Error),
+    for (name, _) in refused {
+        let state = state(&engine, &format!("seed.{name}"));
+        assert_eq!(state.status, Status::Error, "{name}");
+        assert!(state.message.unwrap().contains("set column_types"), "{name}");
     }
+    assert_eq!(engine.rows("seed.exact", 5).unwrap().columns[0].kind, "DOUBLE");
+    assert_eq!(cells(&engine, "seed.told")[1], [Some("5%".to_string())]);
+}
+
+#[test]
+fn settings_mean_what_they_mean_in_dbt() {
+    let dir = project(&[
+        (
+            "dbt_project.yml",
+            "name: shop\nprofile: shop\nmodels:\n  shop:\n    off: {+enabled: no}\n    odd: {+alias: \"{{ '007' }}\"}\n    later: {+enabled: \"{{ target.name == 'prod' }}\"}\n",
+        ),
+        ("models/off.sql", "select 1 as x"),
+        ("models/later.sql", "select 1 as x"),
+        ("models/odd.sql", "select 'yes' as answer"),
+        (
+            "models/s.yml",
+            "sources: [{name: gone, config: {enabled: \"{{ target.name == 'prod' }}\"}, tables: [{name: t}]}]
+models:
+  - name: odd
+    columns:
+      - name: answer
+        data_tests:
+          - accepted_values: {values: [yes, no]}
+          - accepted_values: {name: quoted, values: ['yes', 'no'], severity: \"{{ 'warn' }}\"}
+          - not_null: {enabled: \"{{ target.name == 'prod' }}\"}
+",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    let project = engine.project();
+    assert_eq!(project.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["model.odd"]);
+    assert_eq!(project.nodes[0].relation.as_ref().unwrap().name, "007");
+    run(&engine, RunRequest::default());
+    // Without quotes these are true and false, which the text 'yes' isn't. A trap, and the same one as in dbt.
+    let failures: Vec<_> = state(&engine, "model.odd").checks.values().map(|c| c.failures).collect();
+    assert_eq!(failures, [Some(1), Some(0)]);
+}
+
+#[test]
+fn only_macros_count_in_a_macro_file() {
+    let dir = project(&[
+        (
+            "macros/m.sql",
+            "{% set y = twice(1) %}\n{# {% macro old() %} #}\n{% macro twice(n) %}{{ n * 2 }}{% endmacro %}\nnotes {{ nope() }}\n",
+        ),
+        ("models/a.sql", "select {{ twice(2) }} as x"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(cells(&engine, "model.a"), [[Some("4".to_string())]]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_editor_does_not_break_the_project() {
+    let dir = project(&[("models/a.sql", "select 1 as x")]);
+    std::os::unix::fs::symlink("someone@somewhere.1234", dir.path().join("models/.#a.sql")).unwrap();
+    assert_eq!(Engine::open(dir.path()).unwrap().project().nodes.len(), 1);
 }
 
 #[test]

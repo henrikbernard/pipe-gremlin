@@ -93,7 +93,8 @@ export function remark(project: Project, states: States, run: Run, index = 0): R
   if (node) {
     const state = states[node.id];
     const failed = failedChecks(node, state);
-    const worst = failed.find((f) => f.result.stops) ?? failed[0];
+    const halted = node.checks.some((c) => state?.checks[c.id]?.status === "error" && state.checks[c.id]!.stops);
+    const worst = failed.find((f) => f.result.stops) ?? (halted ? undefined : failed[0]);
     const more = found.length > 1 ? ` (${(index % found.length) + 1} of ${found.length})` : "";
     const why = worst ? failureText(worst.check, worst.result.failures ?? 0) : node.error || state?.status === "error" ? "it can't be built" : "a check couldn't run";
     return { node: node.id, text: `${node.name}: ${why}.${more}` };

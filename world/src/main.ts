@@ -140,7 +140,8 @@ function drawHud(): void {
   const left = project.nodes.filter((n) => states[n.id]?.status !== "built").length;
   const unchecked = project.nodes.filter((n) => healthOf(n, states[n.id]) === "unchecked").length;
   const mood = broken ? `${broken} need${broken === 1 ? "s" : ""} attention`
-    : left ? (left === project.nodes.length ? "nothing built yet" : `${left} to build`)
+    : left === project.nodes.length ? "nothing built yet"
+    : left ? `${left} to build`
     : unchecked ? `${unchecked} not checked yet` : "all working";
   summary.textContent = `${machines} · ${mood}`;
   runButton.replaceChildren(run.running ? "Stop " : "Run the factory ", h("kbd", {}, "R"));

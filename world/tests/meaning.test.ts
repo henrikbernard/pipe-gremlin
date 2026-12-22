@@ -55,6 +55,10 @@ describe("the gremlin", () => {
     expect(remark(project, states, idle)).toEqual({ node: "b", text: "b: 3 values of bike_id appear more than once. (1 of 2)" });
     expect(remark(project, states, idle, 1).text).toBe("c: 1 row has no bike_id. (2 of 2)");
   });
+  it("puts the check that holds everything up before a warning", () => {
+    const both = { ...project, nodes: [node("a", { checks: [check("not_null"), check("unique")] })] };
+    expect(remark(both, { a: built({ not_null: failed(1, false), unique: broke(true) }) }, idle).text).toBe("a: a check couldn't run.");
+  });
   it("never claims checks passed that didn't run", () => {
     expect(remark(project, { a: built(), b: built(), c: built() }, idle).text).toContain("2 checks haven't run");
     const bare = { ...project, nodes: [node("a")] };

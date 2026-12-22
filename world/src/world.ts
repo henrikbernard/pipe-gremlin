@@ -3,7 +3,7 @@ import * as THREE from "three";
 import type { Project, States } from "./api";
 import { rowsText } from "./flow";
 import type { Remark } from "./health";
-import { arrange, MACHINE, type Layout, type Spot } from "./layout";
+import { arrange, DOCK, MACHINE, type Layout } from "./layout";
 import { brackets, Floor } from "./scene/floor";
 import { land, releaseLand } from "./scene/land";
 import { COLORS } from "./scene/palette";
@@ -19,6 +19,12 @@ export interface WorldEvents {
   /** The machine you're standing at changed. */
   onNear(id: string | null): void;
   onPick(id: string): void;
+}
+
+interface Wall {
+  x: number;
+  z: number;
+  along: "x" | "z";
 }
 
 export class World {
@@ -87,7 +93,7 @@ export class World {
   }
 
   setProject(project: Project, states: States): void {
-    const shape = JSON.stringify(project.nodes.map((n) => [n.id, n.kind, n.parents, n.checks.map((c) => c.id)]));
+    const shape = JSON.stringify(project.nodes.map((n) => [n.id, n.name, n.kind, n.parents, n.checks.map((c) => c.id)]));
     const first = this.project === null;
     this.project = project;
     if (shape !== this.shape) {
@@ -299,15 +305,22 @@ export class World {
   }
 
   /** Nobody walks through machines. */
-  private bump(position: THREE.Vector3, radius: number): Spot | null {
-    let wall: Spot | null = null;
-    const reach = MACHINE / 2 - 0.1 + radius;
+  /** Pushes someone out of the machines. Returns what they ran into, and along which axis its wall runs. */
+  private bump(position: THREE.Vector3, radius: number): Wall | null {
+    let wall: Wall | null = null;
+    const push = (x: number, z: number, width: number, depth: number) => {
+      const [dx, dz] = [position.x - x, position.z - z];
+      const [inX, inZ] = [width + radius - Math.abs(dx), depth + radius - Math.abs(dz)];
+      if (inX <= 0 || inZ <= 0) return;
+      const along = inX < inZ ? "z" : "x";
+      if (along === "z") position.x += (Math.sign(dx) || 1) * inX;
+      else position.z += (Math.sign(dz) || 1) * inZ;
+      wall = { x, z, along };
+    };
     for (const { spot } of this.floor?.placed.values() ?? []) {
-      const [dx, dz] = [position.x - spot.x, position.z - spot.z];
-      if (Math.abs(dx) >= reach || Math.abs(dz) >= reach) continue;
-      wall = spot;
-      if (Math.abs(dx) > Math.abs(dz)) position.x = spot.x + Math.sign(dx) * reach;
-      else position.z = spot.z + (Math.sign(dz) || 1) * reach;
+      if (Math.abs(position.x - spot.x) > MACHINE || Math.abs(position.z - spot.z) > MACHINE + spot.dock) continue;
+      push(spot.x, spot.z, MACHINE / 2 - 0.1, MACHINE / 2 - 0.1);
+      if (spot.dock) push(spot.x - DOCK.x, spot.z, DOCK.width / 2, spot.dock);
     }
     return wall;
   }
@@ -336,8 +349,7 @@ export class World {
     const wall = this.bump(me.position, 0.35);
     if (wall && speed > 0) {
       // Around the machine, along the wall towards the corner on the side of the goal.
-      const side = Math.abs(me.position.x - wall.x) > Math.abs(me.position.z - wall.z) ? "z" : "x";
-      me.position[side] += (Math.sign(goal[side] - wall[side]) || 1) * speed * 0.8 * dt;
+      me.position[wall.along] += (Math.sign(goal[wall.along] - wall[wall.along]) || 1) * speed * 0.8 * dt;
     }
     const together = Math.hypot(you.x - me.position.x, you.z - me.position.z) < 6.5;
     if (spot && together && !this.arrived && speed === 0) {
@@ -420,7 +432,10 @@ export class World {
       const { x: youX } = this.project2d(this.engineer.position.x, 1, this.engineer.position.z);
       const tail = youX < at.x ? 0.2 : 0.8;
       // When the gremlin is out of sight, its words wait at the edge of the screen.
-      const [bx, by] = [THREE.MathUtils.clamp(at.x, 14 + width * tail, right - 14 - width * (1 - tail)), THREE.MathUtils.clamp(at.y, this.bubble.offsetHeight + 76, height - 110)];
+      const bx = THREE.MathUtils.clamp(at.x, 14 + width * tail, right - 14 - width * (1 - tail));
+      // The map is in the bottom right corner.
+      const floor = height - (bx + width * (1 - tail) > w - 262 ? 184 : 110);
+      const by = THREE.MathUtils.clamp(at.y, this.bubble.offsetHeight + 76, floor);
       this.bubble.classList.toggle("away", Math.abs(bx - at.x) > 4 || Math.abs(by - at.y) > 4);
       this.bubble.style.setProperty("--tail", `${tail * 100}%`);
       this.bubble.style.transform = `translate(${bx.toFixed(1)}px, ${by.toFixed(1)}px) translate(${-tail * 100}%, -100%)`;

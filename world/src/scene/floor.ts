@@ -3,7 +3,7 @@ import * as THREE from "three";
 import type { Kind, Project, ProjectNode, States } from "../api";
 import { flowOf } from "../flow";
 import { healthOf, type Health } from "../health";
-import { MACHINE, type Layout, type Spot } from "../layout";
+import { DOCK, MACHINE, type Layout, type Spot } from "../layout";
 import { Belts, makeBelt } from "./belts";
 import { gate, MODELS, type Model } from "./models";
 import { COLORS, LAMPS, ORES } from "./palette";
@@ -58,8 +58,11 @@ export class Floor {
       this.placed.set(node.id, placed);
       const at = this.m.makeTranslation(placed.spot.x, 0, placed.spot.z);
       line.body.setMatrixAt(placed.index, at);
+      const [x, y, z] = line.model.rotorAt;
+      line.rotor.setMatrixAt(placed.index, at.setPosition(placed.spot.x + x, y, placed.spot.z + z));
     }
-    for (const line of this.lines.values()) line.body.computeBoundingSphere();
+    // Now, because the first click would otherwise measure machines that aren't there yet.
+    for (const { body, rotor } of this.lines.values()) for (const mesh of [body, rotor]) mesh.computeBoundingSphere();
 
     const all = [...this.placed.values()];
     const pads = this.instanced(solid(part(box(6.1, 0.12, 6.1, 0.05), COLORS.concreteEdge, { at: [0, 0.04, 0] }), part(box(5.6, 0.12, 5.6, 0.05), COLORS.concrete, { at: [0, 0.08, 0] })), paint({ roughness: 0.95 }), all.length);
@@ -68,8 +71,8 @@ export class Floor {
 
     // Machines with many inputs get a loading dock, so every belt has its own place.
     const docked = all.filter((p) => p.spot.dock > 0);
-    const docks = this.instanced(solid(part(box(1.3, 0.95, 1, 0.04), COLORS.steel)), paint(), docked.length);
-    docked.forEach((p, i) => docks.setMatrixAt(i, this.m.makeScale(1, 1, p.spot.dock * 2).setPosition(p.spot.x - MACHINE / 2 + 0.35, 0.475, p.spot.z)));
+    const docks = this.instanced(solid(part(box(DOCK.width, 0.95, 1, 0.04), COLORS.steel)), paint(), docked.length);
+    docked.forEach((p, i) => docks.setMatrixAt(i, this.m.makeScale(1, 1, p.spot.dock * 2).setPosition(p.spot.x - DOCK.x, 0.475, p.spot.z)));
 
     const glow = (opacity: number) => new THREE.MeshBasicMaterial({ toneMapped: false, transparent: opacity < 1, opacity, depthWrite: opacity === 1 });
     this.lamps = this.instanced(ball(0.26), glow(1), all.length);
@@ -164,7 +167,7 @@ export class Floor {
     }
   }
 
-  /** Takes over names, errors and check settings that changed without moving anything. */
+  /** Takes over errors and descriptions that changed without moving anything. */
   refresh(project: Project): void {
     for (const node of project.nodes) this.placed.get(node.id)!.node = node;
   }

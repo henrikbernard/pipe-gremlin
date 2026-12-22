@@ -451,15 +451,22 @@ fn explain(error: &Error) -> String {
 }
 
 /// Lists the macros in a file, and turns dbt's {% test %} blocks into macros, which is what they are.
+/// As in dbt, whatever stands between macros is left out.
 fn macro_tags(text: &str) -> (String, Vec<String>) {
     let (mut out, mut names, mut rest) = (String::with_capacity(text.len()), Vec::new(), text);
+    let mut inside = false;
     loop {
         let Some(at) = rest.find(['{']) else {
-            out.push_str(rest);
+            if inside {
+                out.push_str(rest);
+            }
             return (out, names);
         };
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
+        let (before, from) = rest.split_at(at);
+        // Line breaks stay, so that messages name the right line.
+        let kept: String = if inside { before.into() } else { before.matches('\n').collect() };
+        out.push_str(&kept);
+        rest = from;
         if rest.starts_with("{#") {
             let end = rest.find("#}").map_or(rest.len(), |i| i + 2);
             out.push_str(&rest[..end]);
@@ -467,7 +474,9 @@ fn macro_tags(text: &str) -> (String, Vec<String>) {
             continue;
         }
         if !rest.starts_with("{%") {
-            out.push('{');
+            if inside {
+                out.push('{');
+            }
             rest = &rest[1..];
             continue;
         }
@@ -481,15 +490,30 @@ fn macro_tags(text: &str) -> (String, Vec<String>) {
         let lead = &tag[..tag.len() - tag[2..].trim_start_matches(['-', '+']).len()];
         match word {
             "macro" => {
+                inside = true;
                 out.push_str(&format!("{lead} macro {PREFIX}{after}"));
                 names.push(name);
             }
             "test" | "data_test" => {
+                inside = true;
                 out.push_str(&format!("{lead} macro {PREFIX}test_{after}"));
                 names.push(format!("test_{name}"));
             }
-            "endtest" | "enddata_test" => out.push_str(&format!("{lead} endmacro {after}")),
-            _ => out.push_str(tag),
+            "endtest" | "enddata_test" => {
+                inside = false;
+                out.push_str(&format!("{lead} endmacro {after}"));
+            }
+            // Can't be used, which has to be said. So it stays, and then the file doesn't parse.
+            "materialization" => {
+                inside = true;
+                out.push_str(tag);
+            }
+            "endmacro" => {
+                inside = false;
+                out.push_str(tag);
+            }
+            _ if inside => out.push_str(tag),
+            _ => out.extend(tag.matches('\n')),
         }
     }
 }

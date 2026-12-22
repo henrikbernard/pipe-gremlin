@@ -82,17 +82,15 @@ impl Warehouse {
         let folder = root.join(".gremlin");
         let file = folder.join(format!("{WORKSHOP}.duckdb"));
         let ignore = folder.join(".gitignore");
-        // A downloaded project could point these at files that have nothing to do with it.
-        for path in [&folder, &file, &ignore] {
-            if path.is_symlink() {
-                bail!("{} is a link to somewhere else. Remove it first.", path.display());
-            }
-        }
+        refuse_link(&folder)?;
         fs::create_dir_all(&folder).with_context(|| format!("Can't create {}", folder.display()))?;
+        // Everything in here, because DuckDB also writes to files next to the database.
+        for entry in fs::read_dir(&folder)? {
+            refuse_link(&entry?.path())?;
+        }
         // The workshop holds copies of real data: keep it private and out of git.
         #[cfg(unix)]
         fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        // Only if it isn't there yet: what is there could be a second name for a file elsewhere.
         match fs::OpenOptions::new().write(true).create_new(true).open(&ignore) {
             Ok(mut file) => file.write_all(b"*\n")?,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -180,7 +178,8 @@ pub fn build(conn: &Connection, node: &Node, full_refresh: bool) -> Result<u64> 
         Kind::Ephemeral => count(conn, &format!("({}\n)", node.compiled)),
         Kind::View => replace(conn, relation, "VIEW", &format!("CREATE OR REPLACE VIEW {place} AS ({}\n)", node.compiled)),
         Kind::Table => replace(conn, relation, "BASE TABLE", &format!("CREATE OR REPLACE TABLE {place} AS ({}\n)", node.compiled)),
-        Kind::Seed => replace(conn, relation, "BASE TABLE", &format!("CREATE OR REPLACE TABLE {place} AS {}", seed_query(conn, node)?)),
+        Kind::Seed => replace(conn, relation, "BASE TABLE", &format!("CREATE OR REPLACE TABLE {place} AS {}", seed_query(conn, node)?))
+            .map_err(|e| anyhow!("{e}\nIf dbt takes a column for something it isn't, set column_types for this seed.")),
         Kind::Incremental => {
             // A model can protect its history with full_refresh: false.
             let full_refresh = node.config.get("full_refresh").and_then(|f| f.as_bool()).unwrap_or(full_refresh);
@@ -210,7 +209,10 @@ fn seed_query(conn: &Connection, node: &Node) -> Result<String> {
         let name = quote_ident(name);
         format!("CASE WHEN lower(trim({name})) IN ('', 'null') THEN NULL ELSE {name} END")
     };
-    let guesses = names.iter().map(|name| format!("(SELECT {GUESS} FROM (SELECT {} AS v FROM seed) WHERE v IS NOT NULL)", value(name)));
+    let guesses = names.iter().map(|name| {
+        let known = format!("SELECT {} AS v FROM seed", value(name));
+        format!("(SELECT {GUESS} FROM (SELECT v, {NUMBER} AS n FROM ({known}) WHERE v IS NOT NULL))")
+    });
     let types = conn
         .prepare(&format!("WITH seed AS MATERIALIZED (SELECT * FROM {file}) SELECT unnest([{}])", guesses.collect::<Vec<_>>().join(", ")))
         .map_err(tidy_error)?
@@ -223,7 +225,7 @@ fn seed_query(conn: &Connection, node: &Node) -> Result<String> {
         let value = match (chosen(name), guess.as_str()) {
             (Some(kind), _) => format!("CAST({value} AS {kind})"),
             // By way of a decimal, so that 1e3 also works.
-            (None, "INTEGER" | "BIGINT") => format!("CAST(CAST({value} AS DECIMAL(38, 0)) AS {guess})"),
+            (None, "INTEGER") => format!("CAST(CAST({value} AS DECIMAL(38, 0)) AS INTEGER)"),
             (None, _) => format!("CAST({value} AS {guess})"),
         };
         format!("{value} AS {}", quote_ident(name))
@@ -231,15 +233,20 @@ fn seed_query(conn: &Connection, node: &Node) -> Result<String> {
     Ok(format!("SELECT {} FROM {file}", columns.collect::<Vec<_>>().join(", ")))
 }
 
-/// dbt only knows INTEGER and fails on larger numbers. Those become BIGINT here, or stay text.
+/// What dbt sees when it looks for numbers: without percent signs, currencies and separators. The
+/// text itself is what gets loaded, so "5%" is taken for a number and then refused, there and here.
+const NUMBER: &str = r"replace(replace(regexp_replace(trim(trim(trim(v), '%'), '$¢£¥€₡₤₦₩₪₫₭₮₱฿៛﷼؋ƒ'),
+    '^-[$¢£¥€₡₤₦₩₪₫₭₮₱฿៛﷼؋ƒ]+', '-'), ',', ''), '_', '')";
+
+/// Whole numbers are always INTEGER in dbt. It fails when one doesn't fit, so this does too. A number
+/// is whole when its digits end in at least as many zeros as there are places behind the dot.
 const GUESS: &str = r"CASE
     WHEN count(v) = 0 THEN 'INTEGER'
-    WHEN bool_and(regexp_full_match(trim(v), '[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?')) THEN CASE
-        WHEN NOT bool_and(regexp_full_match(trim(v), '[+-]?\d+(\.0*)?')
-            OR (contains(lower(v), 'e') AND coalesce(TRY_CAST(v AS DOUBLE) = trunc(TRY_CAST(v AS DOUBLE)), false))) THEN 'DOUBLE'
-        WHEN bool_and(coalesce(abs(TRY_CAST(v AS DOUBLE)) <= 2147483647, false)) THEN 'INTEGER'
-        WHEN bool_and(coalesce(abs(TRY_CAST(v AS DOUBLE)) < 9e18, false)) THEN 'BIGINT'
-        ELSE 'VARCHAR' END
+    WHEN bool_and(regexp_full_match(n, '[+-]?((\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|(?i:nan|inf|infinity))')) THEN
+        CASE WHEN bool_and(length(regexp_extract(n, '\.(\d*)', 1))
+            - coalesce(TRY_CAST(replace(regexp_extract(n, '[eE]([+-]?\d+)$', 1), '+', '') AS INTEGER), 0)
+            <= length(regexp_extract(regexp_replace(regexp_replace(n, '[eE].*$', ''), '\D', '', 'g'), '0*$'))
+            OR NOT regexp_matches(regexp_replace(n, '[eE].*$', ''), '[1-9]')) THEN 'INTEGER' ELSE 'DOUBLE' END
     WHEN bool_and(regexp_full_match(v, '\d{4}-\d{2}-\d{2}') AND TRY_CAST(v AS DATE) IS NOT NULL) THEN 'DATE'
     WHEN bool_and(regexp_full_match(v, '\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}.*)?') AND TRY_CAST(v AS TIMESTAMP) IS NOT NULL) THEN 'TIMESTAMP'
     WHEN bool_and(lower(v) IN ('true', 'false')) THEN 'BOOLEAN'
@@ -340,6 +347,20 @@ fn column_names(conn: &Connection, from: &str) -> Result<Vec<String>> {
     let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {from}")).map_err(tidy_error)?;
     let names = describe.query_map([], |r| r.get(0)).map_err(tidy_error)?.collect::<Result<Vec<_>, _>>();
     names.map_err(tidy_error)
+}
+
+/// A downloaded project could point at files that have nothing to do with it, either with a symbolic
+/// link or with a second name for the same file.
+fn refuse_link(path: &Path) -> Result<()> {
+    let Ok(about) = fs::symlink_metadata(path) else { return Ok(()) };
+    #[cfg(unix)]
+    let shared = about.is_file() && std::os::unix::fs::MetadataExt::nlink(&about) > 1;
+    #[cfg(not(unix))]
+    let shared = false;
+    if about.is_symlink() || shared {
+        bail!("{} is a link to somewhere else. Remove it first.", path.display());
+    }
+    Ok(())
 }
 
 fn in_transaction<T>(conn: &Connection, work: impl FnOnce() -> Result<T>) -> Result<T> {

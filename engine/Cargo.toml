@@ -16,9 +16,9 @@ getrandom = "0.3"
 minijinja = { version = "3", features = ["fuel", "loop_controls", "serde"] }
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 rust-embed = "8"
+saphyr-parser = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 walkdir = "2"

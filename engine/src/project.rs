@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -11,7 +12,10 @@ use serde::Serialize;
 use serde_json::{Map, Value as Json};
 use walkdir::WalkDir;
 
-use crate::jinja::{Jinja, NOT_YET, Relation, Seen, Target, quote_ident, quote_text, render_profile_text};
+use crate::{
+    jinja::{Jinja, NOT_YET, Relation, Seen, Target, quote_ident, quote_text, render_profile_text},
+    yaml,
+};
 
 /// The catalog name of Gremlin's own database, .gremlin/workshop.duckdb.
 pub const WORKSHOP: &str = "workshop";
@@ -260,7 +264,8 @@ impl Loader {
                     *value = match rendered.as_str() {
                         "true" | "True" => true.into(),
                         "false" | "False" => false.into(),
-                        text => text.parse::<i64>().map_or_else(|_| text.into(), Json::from),
+                        // Only when nothing is lost: "007" stays as it is.
+                        text => text.parse::<i64>().ok().filter(|n| n.to_string() == text).map_or_else(|| text.into(), Json::from),
                     }
                 }
                 // Going on with the raw text could switch off a setting that protects data.
@@ -287,10 +292,15 @@ impl Loader {
             let Some(group) = text(&source["name"]) else { continue };
             for table in source["tables"].as_array().into_iter().flatten() {
                 let Some(name) = text(&table["name"]) else { continue };
-                if setting(table, "enabled").or(setting(source, "enabled")) == Some(&Json::Bool(false)) {
+                let mut switch = Map::new();
+                if let Some(enabled) = setting(table, "enabled").or(setting(source, "enabled")) {
+                    switch.insert("enabled".into(), enabled.clone());
+                }
+                self.render_config(&mut switch);
+                let mut unreadable = self.take_trouble();
+                if switch.get("enabled") == Some(&Json::Bool(false)) {
                     continue;
                 }
-                let mut unreadable = None;
                 let mut render = |v: Option<String>| {
                     v.map(|raw| {
                         self.jinja.text(&raw).unwrap_or_else(|why| {
@@ -388,6 +398,9 @@ impl Loader {
             let mut all_tags = tags(&config);
             all_tags.extend(tags(&seen.config));
             config.extend(seen.config.clone());
+            if !all_tags.is_empty() {
+                config.insert("tags".into(), all_tags.clone().into());
+            }
             if config.get("enabled") == Some(&Json::Bool(false)) {
                 continue;
             }
@@ -668,15 +681,15 @@ impl Loader {
             args.extend(inner);
         }
         let mut own = args.remove("config").and_then(|c| c.as_object().cloned()).unwrap_or_default();
+        for key in ["severity", "where", "enabled", "error_if", "warn_if", "fail_calc", "limit", "tags", "store_failures"] {
+            if let Some(value) = args.remove(key) {
+                own.insert(key.into(), value);
+            }
+        }
         self.render_config(&mut own);
         let mut config = self.check_defaults(file);
         config.extend(own);
         let trouble = self.take_trouble();
-        for key in ["severity", "where", "enabled", "error_if", "warn_if", "fail_calc", "limit", "tags", "store_failures"] {
-            if let Some(value) = args.remove(key) {
-                config.insert(key.into(), value);
-            }
-        }
         if config.get("enabled") == Some(&Json::Bool(false)) {
             return None;
         }
@@ -1045,16 +1058,11 @@ fn read(path: &Path) -> Result<String> {
 }
 
 fn read_yaml(path: &Path) -> Result<Json> {
-    let parse = |text: &str| -> Result<Json, serde_yaml_ng::Error> {
-        let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)?;
-        // "<<: *defaults" copies settings from elsewhere in the file.
-        yaml.apply_merge()?;
-        serde_yaml_ng::from_value(yaml)
-    };
-    parse(&read(path)?).with_context(|| format!("{} isn't valid YAML", path.display()))
+    yaml::parse(&read(path)?).with_context(|| format!("{} isn't valid YAML", path.display()))
 }
 
-/// Follows symbolic links, as dbt does. A link that leads back into itself is skipped.
+/// Follows symbolic links, as dbt does. A link that leads back into itself or to nothing is skipped.
+/// Emacs makes the second kind for every file that's being edited.
 fn walk(folder: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
     if !folder.is_dir() {
         return Ok(Vec::new());
@@ -1062,7 +1070,7 @@ fn walk(folder: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in WalkDir::new(folder).follow_links(true).sort_by_file_name() {
         let path = match entry {
-            Err(e) if e.loop_ancestor().is_some() => continue,
+            Err(e) if e.loop_ancestor().is_some() || e.io_error().is_some_and(|e| e.kind() == ErrorKind::NotFound) => continue,
             entry => entry?.into_path(),
         };
         let matches = path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.contains(&e));

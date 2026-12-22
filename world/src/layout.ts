@@ -30,6 +30,8 @@ export interface Layout {
 
 /** Machines are this wide and deep. */
 export const MACHINE = 4.4;
+/** Where a loading dock stands, seen from the middle of its machine. */
+export const DOCK = { x: MACHINE / 2 - 0.35, width: 1.3 };
 export const BELT = 1;
 
 const GATE = 3.2; // Room for the check gate behind a machine.
