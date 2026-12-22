@@ -59,7 +59,8 @@ pub struct Seen {
 }
 
 /// How every message about something that dbt can do and Gremlin can't (yet) ends.
-pub const NOT_YET: &str = "supported yet";
+/// Has a no-break space, so a project's own message that happens to say the same isn't taken for this.
+pub const NOT_YET: &str = "supported\u{a0}yet";
 
 #[derive(Debug, Clone)]
 pub struct Relation {
@@ -328,7 +329,13 @@ impl Jinja {
     pub fn add_macros(&mut self, files: Vec<(String, String)>) -> Vec<(String, String)> {
         let (mut all, mut bad) = (String::new(), Vec::new());
         for (path, text) in files {
-            let (text, names) = macro_tags(&text);
+            let (text, names) = match macro_tags(&text) {
+                Ok(read) => read,
+                Err(why) => {
+                    bad.push((path, why));
+                    continue;
+                }
+            };
             match self.env.template_from_str(&text) {
                 Ok(_) => {
                     all.push_str(&text);
@@ -451,8 +458,8 @@ fn explain(error: &Error) -> String {
 }
 
 /// Lists the macros in a file, and turns dbt's {% test %} blocks into macros, which is what they are.
-/// As in dbt, whatever stands between macros is left out.
-fn macro_tags(text: &str) -> (String, Vec<String>) {
+/// As in dbt, whatever stands between macros is left out, and a macro inside another one is an error.
+fn macro_tags(text: &str) -> Result<(String, Vec<String>), String> {
     let (mut out, mut names, mut rest) = (String::with_capacity(text.len()), Vec::new(), text);
     let mut inside = false;
     loop {
@@ -460,7 +467,7 @@ fn macro_tags(text: &str) -> (String, Vec<String>) {
             if inside {
                 out.push_str(rest);
             }
-            return (out, names);
+            return Ok((out, names));
         };
         let (before, from) = rest.split_at(at);
         // Line breaks stay, so that messages name the right line.
@@ -489,6 +496,21 @@ fn macro_tags(text: &str) -> (String, Vec<String>) {
         let name: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
         let lead = &tag[..tag.len() - tag[2..].trim_start_matches(['-', '+']).len()];
         match word {
+            "macro" | "test" | "data_test" if inside => {
+                let line = text[..text.len() - rest.len()].matches('\n').count() + 1;
+                return Err(format!("Line {line}: the macro before '{name}' has to end first"));
+            }
+            // What's raw is only text, even if it looks like the end of a macro.
+            "raw" => {
+                let (raw, after) = rest.split_at(end_of_raw(rest));
+                if inside {
+                    out.push_str(tag);
+                    out.push_str(raw);
+                } else {
+                    out.extend(raw.matches('\n'));
+                }
+                rest = after;
+            }
             "macro" => {
                 inside = true;
                 out.push_str(&format!("{lead} macro {PREFIX}{after}"));
@@ -516,6 +538,18 @@ fn macro_tags(text: &str) -> (String, Vec<String>) {
             _ => out.extend(tag.matches('\n')),
         }
     }
+}
+
+/// Just behind {% endraw %}.
+fn end_of_raw(text: &str) -> usize {
+    let mut at = 0;
+    while let Some(found) = text[at..].find("{%") {
+        at += found + 2;
+        if text[at..].trim_start_matches(['-', '+']).trim_start().starts_with("endraw") {
+            return text[at..].find("%}").map_or(text.len(), |end| at + end + 2);
+        }
+    }
+    text.len()
 }
 
 pub fn quote_ident(name: &str) -> String {
@@ -559,9 +593,16 @@ mod tests {
                 "{% test positive(model, column_name) %}select * from {{ model }} where {{ column_name }} <= 0{% endtest %}".into(),
             ),
             ("d.sql".into(), "{% materialization x %}{% endmaterialization %}".into()),
+            ("e.sql".into(), "{% macro outer() %}1\n{% macro inner() %}2{% endmacro %}3{% endmacro %}".into()),
+            (
+                "f.sql".into(),
+                "{% raw %}\n{% macro no() %}{% endraw %}{% macro raw() %}{% raw %}{% endmacro %}{% endraw %}!{% endmacro %}".into(),
+            ),
         ]);
-        assert_eq!(bad.len(), 1);
-        assert_eq!(bad[0].0, "d.sql");
+        assert_eq!(bad.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>(), ["d.sql", "e.sql"]);
+        assert_eq!(bad[1].1, "Line 2: the macro before 'inner' has to end first");
+        let this = Relation::table("w", "main", "t");
+        assert_eq!(j.compile("{{ raw() }}", &this, Map::new(), false).unwrap(), "{% endmacro %}!");
         let this = Relation::table("w", "main", "t");
         assert_eq!(j.compile("{{ cents('amount') }}", &this, Map::new(), false).unwrap(), "(round(amount) / 100)");
         assert!(j.has_macro("test_positive") && !j.has_macro("no"));
@@ -611,7 +652,7 @@ mod tests {
         let mut j = jinja();
         let this = Relation::table("w", "main", "t");
         let error = j.compile("select {% if graph.nodes %}1{% else %}2{% endif %}", &this, Map::new(), false).unwrap_err();
-        assert_eq!(error, "graph.nodes isn't supported yet");
+        assert_eq!(error, format!("graph.nodes isn't {NOT_YET}"));
         let error = j.compile("{{ run_query(sql='select 1') }}", &this, Map::new(), false).unwrap_err();
         assert!(error.contains("isn't supported"), "{error}");
         // One template's problem never sticks to the next.

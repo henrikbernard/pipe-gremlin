@@ -10,14 +10,15 @@ use anyhow::{Context, Result, bail};
 use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
 use serde_json::{Map, Number, Value as Json};
 
-/// More than any project needs. It stops files that repeat parts of themselves into the billions.
-const MAX_VALUES: usize = 2_000_000;
+/// Roughly how many bytes a file may add by repeating parts of itself. More than any project needs.
+const MAX_REPEATED: usize = 100_000_000;
 const MAX_DEPTH: usize = 200;
+const TOO_DEEP: &str = "lists and mappings are nested too deeply";
 
 /// A list or mapping that isn't finished yet, with the number of its anchor (0 for none).
 enum Open {
     List(usize, Vec<Json>),
-    Map(usize, Map<String, Json>, Option<Key>, Vec<Json>),
+    Map(usize, Map<String, Json>, Option<Key>, Vec<Map<String, Json>>),
 }
 
 enum Key {
@@ -29,12 +30,12 @@ enum Key {
 pub fn parse(text: &str) -> Result<Json> {
     let mut open: Vec<Open> = Vec::new();
     let mut anchors: HashMap<usize, Json> = HashMap::new();
-    let (mut result, mut documents, mut total) = (Json::Null, 0, 0);
+    let (mut result, mut documents, mut repeated) = (Json::Null, 0, 0);
     // A byte order mark is allowed, but the parser counts it as text.
     for event in Parser::new_from_str(text.trim_start_matches('\u{feff}')) {
         let (event, _) = event?;
         if open.len() > MAX_DEPTH {
-            bail!("lists and mappings are nested too deeply");
+            bail!(TOO_DEEP);
         }
         let (anchor, value) = match event {
             Event::DocumentStart(_) => {
@@ -44,27 +45,45 @@ pub fn parse(text: &str) -> Result<Json> {
                 }
                 continue;
             }
-            Event::SequenceStart(anchor, _) => {
+            Event::SequenceStart(anchor, tag) => {
+                expect(tag.as_deref(), "seq")?;
                 open.push(Open::List(anchor, Vec::new()));
                 continue;
             }
-            Event::MappingStart(anchor, _) => {
+            Event::MappingStart(anchor, tag) => {
+                expect(tag.as_deref(), "map")?;
                 open.push(Open::Map(anchor, Map::new(), None, Vec::new()));
                 continue;
             }
             Event::Scalar(text, style, anchor, tag) => {
-                let plain = style == ScalarStyle::Plain && !tag.as_deref().is_some_and(is_text);
+                let plain = style == ScalarStyle::Plain;
+                let value = match tag.as_deref().filter(|tag| !says_nothing(tag)) {
+                    Some(tag) => tagged(&text, tag)?,
+                    None if plain => plain_value(&text),
+                    None => Json::String(text.clone().into_owned()),
+                };
                 if let Some(Open::Map(_, _, key @ None, _)) = open.last_mut() {
-                    *key = Some(if plain && text == "<<" { Key::Merge } else { Key::Name(text.into_owned()) });
+                    *key = Some(if plain && tag.is_none() && text == "<<" { Key::Merge } else { Key::Name(text.into_owned()) });
+                    if anchor > 0 {
+                        anchors.insert(anchor, value);
+                    }
                     continue;
                 }
-                (anchor, if plain { plain_value(&text) } else { Json::String(text.into_owned()) })
+                (anchor, value)
             }
             Event::Alias(anchor) => {
                 let value = anchors.get(&anchor).context("an alias (*) needs a finished anchor (&) before it")?;
-                total += size(value);
-                if total > MAX_VALUES {
+                if let (Some(Open::Map(_, _, key @ None, _)), Json::String(name)) = (open.last_mut(), value) {
+                    *key = Some(Key::Name(name.clone()));
+                    continue;
+                }
+                let (size, depth) = measure(value);
+                repeated += size;
+                if repeated > MAX_REPEATED {
                     bail!("this file repeats itself too often");
+                }
+                if open.len() + depth > MAX_DEPTH {
+                    bail!(TOO_DEEP);
                 }
                 (0, value.clone())
             }
@@ -73,18 +92,16 @@ pub fn parse(text: &str) -> Result<Json> {
                 _ => bail!("a list ends where none began"),
             },
             Event::MappingEnd => match open.pop() {
-                Some(Open::Map(anchor, mut map, _, merges)) => {
-                    // A mapping's own settings win, and so does the first of several merges.
-                    for (key, value) in merges.into_iter().filter_map(|m| if let Json::Object(m) = m { Some(m) } else { None }).flatten() {
-                        map.entry(key).or_insert(value);
-                    }
+                Some(Open::Map(anchor, own, _, merges)) => {
+                    // The last merge wins from the ones before it, and the mapping's own settings from all.
+                    let mut map = Map::new();
+                    merges.into_iter().chain([own]).for_each(|part| map.extend(part));
                     (anchor, Json::Object(map))
                 }
                 _ => bail!("a mapping ends where none began"),
             },
             _ => continue,
         };
-        total += 1;
         if anchor > 0 {
             anchors.insert(anchor, value.clone());
         }
@@ -93,8 +110,13 @@ pub fn parse(text: &str) -> Result<Json> {
             Some(Open::List(_, list)) => list.push(value),
             Some(Open::Map(_, map, key, merges)) => match (key.take(), value) {
                 (Some(Key::Name(name)), value) => drop(map.insert(name, value)),
-                (Some(Key::Merge), Json::Array(list)) => merges.extend(list),
-                (Some(Key::Merge), value) => merges.push(value),
+                // In a list it's the first one that wins.
+                (Some(Key::Merge), Json::Array(list)) => {
+                    for value in list.into_iter().rev() {
+                        merges.push(mapping(value)?);
+                    }
+                }
+                (Some(Key::Merge), value) => merges.push(mapping(value)?),
                 (None, _) => bail!("only text can be the name of a setting"),
             },
         }
@@ -102,15 +124,59 @@ pub fn parse(text: &str) -> Result<Json> {
     Ok(result)
 }
 
-fn is_text(tag: &Tag) -> bool {
-    tag.suffix == "str"
+fn mapping(value: Json) -> Result<Map<String, Json>> {
+    match value {
+        Json::Object(map) => Ok(map),
+        _ => bail!("<<: needs a mapping, or a list of them"),
+    }
 }
 
-fn size(value: &Json) -> usize {
+/// A lone "!" is allowed and changes nothing.
+fn says_nothing(tag: &Tag) -> bool {
+    tag.handle.is_empty() && tag.suffix == "!"
+}
+
+/// Lists and mappings can only be tagged as what they are.
+fn expect(tag: Option<&Tag>, kind: &str) -> Result<()> {
+    match tag {
+        Some(tag) if !says_nothing(tag) && !(tag.is_yaml_core_schema() && tag.suffix == kind) => unknown(tag),
+        _ => Ok(()),
+    }
+}
+
+fn unknown<T>(tag: &Tag) -> Result<T> {
+    bail!("the tag '{}' can't be used here", tag.suffix)
+}
+
+/// A value that says what it is, like !!bool "false".
+fn tagged(text: &str, tag: &Tag) -> Result<Json> {
+    if !tag.is_yaml_core_schema() {
+        return unknown(tag);
+    }
+    let value = match tag.suffix.as_str() {
+        "str" => Some(text.into()),
+        "null" => Some(Json::Null),
+        "bool" => Some(plain_value(&text.to_lowercase())).filter(Json::is_boolean),
+        "int" => whole(text).map(Json::Number),
+        "float" => text.replace('_', "").parse().ok().and_then(Number::from_f64).map(Json::Number),
+        _ => return unknown(tag),
+    };
+    value.with_context(|| format!("'{text}' isn't what its tag '{}' says", tag.suffix))
+}
+
+/// Roughly the memory a value takes, and how deeply it's nested.
+fn measure(value: &Json) -> (usize, usize) {
+    let within = |parts: &mut dyn Iterator<Item = (usize, &Json)>| {
+        parts.fold((64, 1), |(size, depth), (name, part)| {
+            let (more, deeper) = measure(part);
+            (size + name + more, depth.max(deeper + 1))
+        })
+    };
     match value {
-        Json::Array(list) => 1 + list.iter().map(size).sum::<usize>(),
-        Json::Object(map) => 1 + map.values().map(size).sum::<usize>(),
-        _ => 1,
+        Json::Array(list) => within(&mut list.iter().map(|part| (0, part))),
+        Json::Object(map) => within(&mut map.iter().map(|(name, part)| (name.len(), part))),
+        Json::String(text) => (64 + text.len(), 0),
+        _ => (64, 0),
     }
 }
 
@@ -119,33 +185,38 @@ fn plain_value(text: &str) -> Json {
         "" | "~" | "null" | "Null" | "NULL" => Json::Null,
         "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => true.into(),
         "false" | "False" | "FALSE" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => false.into(),
-        _ => whole(text).map(Json::from).or_else(|| fraction(text).map(Json::Number)).unwrap_or_else(|| text.into()),
+        _ => whole(text).or_else(|| fraction(text)).map(Json::Number).unwrap_or_else(|| text.into()),
     }
 }
 
 /// 12, 1_000, 0x1F, 0b101, 017 (which is 15) and 1:30 (which is 90).
-fn whole(text: &str) -> Option<i64> {
+fn whole(text: &str) -> Option<Number> {
     let (sign, digits) = signed(text);
     if !digits.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
     let clean = digits.replace('_', "");
+    // Only digits, because Rust would also take a second sign.
+    let read = |digits: &str, base: u32| {
+        let only = digits.chars().all(|c| c.is_digit(base));
+        if only { i128::from_str_radix(digits, base).ok() } else { None }
+    };
     let value = if let Some(hex) = clean.strip_prefix("0x") {
-        i64::from_str_radix(hex, 16).ok()?
+        read(hex, 16)?
     } else if let Some(binary) = clean.strip_prefix("0b") {
-        i64::from_str_radix(binary, 2).ok()?
+        read(binary, 2)?
     } else if clean.len() > 1 && clean.starts_with('0') {
-        i64::from_str_radix(&clean, 8).ok()?
+        read(&clean, 8)?
     } else if let Some((first, rest)) = clean.split_once(':') {
-        rest.split(':').try_fold(first.parse::<i64>().ok()?, |sum, part| {
-            let small = matches!(part.len(), 1 | 2) && part.bytes().all(|b| b.is_ascii_digit());
-            let part = part.parse::<i64>().ok().filter(|n| small && *n < 60)?;
+        rest.split(':').try_fold(read(first, 10)?, |sum, part| {
+            let part = read(part, 10).filter(|n| part.len() <= 2 && *n < 60)?;
             sum.checked_mul(60)?.checked_add(part)
         })?
     } else {
-        clean.parse().ok()?
+        read(&clean, 10)?
     };
-    Some(sign * value)
+    let value = i128::from(sign) * value;
+    i64::try_from(value).map(Number::from).or_else(|_| u64::try_from(value).map(Number::from)).ok()
 }
 
 /// 1.5, .5 and 1.5e+3. An exponent needs both a dot and a sign, so 1e3 is text.
@@ -233,13 +304,20 @@ mod tests {
             ("-010", json!(-8)),
             ("+.5", json!("+.5")),
         ];
+        let cases = cases.into_iter().chain([
+            ("9223372036854775808", json!(9223372036854775808_u64)),
+            ("-9223372036854775808", json!(i64::MIN)),
+            ("0x-1", json!("0x-1")),
+            ("-0x-8000000000000000", json!("-0x-8000000000000000")),
+        ]);
         for (text, expected) in cases {
             assert_eq!(parse(&format!("a: {text}")).unwrap()["a"], expected, "{text:?}");
             if !text.is_empty() {
                 assert_eq!(parse(&format!("['{text}']")).unwrap(), json!([text]));
             }
         }
-        assert_eq!(parse("a: !!str no").unwrap(), json!({"a": "no"}));
+        let text = "[!!str no, !!bool 'False', !!int '5', !!float 2, !!null x, ! 5, !!seq [1], !!map {b: 1}]";
+        assert_eq!(parse(text).unwrap(), json!(["no", false, 5, 2.0, null, 5, [1], {"b": 1}]));
         assert_eq!(parse("on: |\n  no\n").unwrap(), json!({"on": "no\n"}));
     }
 
@@ -250,11 +328,25 @@ mod tests {
         assert_eq!(yaml["one"], json!({"a": 9, "b": 1}));
         assert_eq!(yaml["two"], json!({"a": 1, "b": 1, "c": 2, "d": {"a": 1, "b": 1}}));
         assert_eq!(yaml["list"], json!([{"b": 2, "c": 2}]));
+        assert_eq!(parse("{<<: {a: 1}, <<: {a: 2, b: 2}, b: 3}").unwrap(), json!({"a": 2, "b": 3}));
+        assert_eq!(parse("&k foo: *k\na: &n bar\n*n : 1\n").unwrap(), json!({"foo": "foo", "a": "bar", "bar": 1}));
+        assert_eq!(parse("{'<<': {a: 1}}").unwrap(), json!({"<<": {"a": 1}}));
     }
 
     #[test]
     fn broken_files_are_errors() {
-        for text in ["a: [", "a: *nowhere", "---\na: 1\n---\nb: 2\n", "? [1, 2]\n: x\n", "a: b: c"] {
+        for text in [
+            "a: [",
+            "a: *nowhere",
+            "---\na: 1\n---\nb: 2\n",
+            "? [1, 2]\n: x\n",
+            "a: b: c",
+            "{<<: no}",
+            "{<<: [1]}",
+            "!!bool maybe",
+            "!mine 5",
+            "!!map [1]",
+        ] {
             assert!(parse(text).is_err(), "{text:?}");
         }
         assert_eq!(parse("").unwrap(), json!(null));
@@ -264,6 +356,15 @@ mod tests {
             laughs += &format!("a{i}: &a{i} [{}]\n", vec![format!("*a{}", i - 1); 10].join(", "));
         }
         assert!(parse(&laughs).unwrap_err().to_string().contains("repeats itself"));
+        // Each of these is shallow, but together they'd be 15,000 levels deep.
+        let wrap = |inner: &str| format!("{}{inner}{}", "[".repeat(150), "]".repeat(150));
+        let mut chain = format!("a0: &a0 {}\n", wrap("x"));
+        for i in 1..100 {
+            chain += &format!("a{i}: &a{i} {}\n", wrap(&format!("*a{}", i - 1)));
+        }
+        assert!(parse(&chain).unwrap_err().to_string().contains("nested too deeply"));
+        let long = format!("a: &a {}\nb: [{}]\n", "x".repeat(1_000_000), vec!["*a"; 1000].join(", "));
+        assert!(parse(&long).unwrap_err().to_string().contains("repeats itself"));
         assert!(parse(&format!("{}{}", "[".repeat(100_000), "]".repeat(100_000))).is_err());
     }
 }

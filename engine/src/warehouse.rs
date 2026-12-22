@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{ErrorKind, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, mpsc},
     thread,
@@ -91,10 +91,11 @@ impl Warehouse {
         // The workshop holds copies of real data: keep it private and out of git.
         #[cfg(unix)]
         fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        match fs::OpenOptions::new().write(true).create_new(true).open(&ignore) {
-            Ok(mut file) => file.write_all(b"*\n")?,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).with_context(|| format!("Can't create {}", ignore.display())),
+        if !fs::read(&ignore).is_ok_and(|text| text == b"*\n") {
+            // Made anew instead of written to, so it can't end up in a file elsewhere.
+            let _ = fs::remove_file(&ignore);
+            let file = fs::OpenOptions::new().write(true).create_new(true).open(&ignore);
+            file.and_then(|mut file| file.write_all(b"*\n")).with_context(|| format!("Can't create {}", ignore.display()))?;
         }
 
         let config = Config::default()

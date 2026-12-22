@@ -10,7 +10,7 @@ Instructions for AI coding agents working in the **Pipe Gremlin** repository.
 ## The rebuild
 
 - `engine/` — Rust. `project.rs` reads a dbt project, `jinja.rs` renders its templates, `warehouse.rs` talks to DuckDB, `engine.rs` plans and runs builds, `server.rs` serves the world on 127.0.0.1, `main.rs` is the `gremlin` command.
-- `world/` — TypeScript and three.js, bundled by Vite into `world/dist`, which the engine embeds. `layout.ts`, `flow.ts` and `health.ts` decide where things go and what they mean, without any drawing, so they can be tested.
+- `world/` — TypeScript and three.js, bundled by Vite into `world/dist`, which the engine embeds. `layout.ts`, `walk.ts`, `flow.ts` and `health.ts` decide where things go and what they mean, without any drawing, so they can be tested.
 - `examples/harbour-bikes/` — a dbt project with a deliberate mistake in its data. Don't fix it.
 - Run `make check` before committing. Engine tests build small real projects in temp folders.
 

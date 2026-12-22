@@ -1,0 +1,64 @@
+import { describe, expect, it } from "vitest";
+import { arrange, DOCK, type Spot } from "../src/layout";
+import { pushOut, step, type Place } from "../src/walk";
+
+const RADIUS = 0.35;
+
+/** Nine tables going into one machine, which gives it a loading dock, and two machines behind it. */
+const parents = Array.from({ length: 9 }, (_, i) => `p${i}`);
+const layout = arrange([...parents.map((id) => ({ id, parents: [] })), { id: "mart", parents }, { id: "after", parents: ["mart"] }, { id: "other", parents: ["p0"] }]);
+const spots = [...layout.spots.values()];
+const mart = layout.spots.get("mart")!;
+
+/** How long it takes to get there at 60 frames a second, or null if it doesn't. */
+function walk(from: Place, to: Place, among: Spot[] = spots): number | null {
+  const [me, velocity, goal] = [{ ...from }, { x: 0, z: 0 }, { ...to }];
+  pushOut(among, me, RADIUS);
+  pushOut(among, goal, RADIUS);
+  for (let frame = 0; frame < 60 * 20; frame++) {
+    const distance = Math.hypot(goal.x - me.x, goal.z - me.z);
+    if (distance < 0.7) return frame / 60;
+    step(among, me, velocity, goal, Math.min(17, 1.5 + distance * 3.2), 1 / 60, RADIUS);
+  }
+  return null;
+}
+
+describe("walking", () => {
+  it("stops at a loading dock", () => {
+    expect(mart.dock).toBeGreaterThan(3);
+    const left = mart.x - DOCK.x - DOCK.width / 2;
+    const you = { x: left - 2, z: mart.z + mart.dock - 0.5 };
+    for (let i = 0; i < 100; i++) {
+      you.x += 0.1;
+      pushOut(spots, you, RADIUS);
+    }
+    expect(you.x).toBeCloseTo(left - RADIUS);
+    // And past the end of it, the way is free.
+    const free = { x: mart.x - DOCK.x, z: mart.z + mart.dock + RADIUS + 0.1 };
+    expect(pushOut(spots, { ...free }, RADIUS)).toBeNull();
+  });
+
+  it("finds the way out of the corner between a dock and its machine", () => {
+    for (const side of [1, -1]) {
+      const corner = { x: mart.x - 0.5, z: mart.z + side * 2.6 };
+      for (const goal of [
+        { x: mart.x - 6, z: mart.z - side * 6 },
+        { x: mart.x - 6, z: mart.z },
+        { x: mart.x - 4, z: mart.z + side * 3 },
+        { x: mart.x - 0.6, z: mart.z - side * 3 },
+        { x: mart.x + 5, z: mart.z - side * 2 },
+      ]) {
+        expect(walk(corner, goal), JSON.stringify({ side, goal })).toBeLessThan(5);
+      }
+    }
+  });
+
+  it("gets anywhere from anywhere", () => {
+    let s = 7;
+    const random = () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const { minX, maxX, minZ, maxZ } = layout.bounds;
+    const anywhere = () => ({ x: minX - 3 + random() * (maxX - minX + 6), z: minZ - 3 + random() * (maxZ - minZ + 6) });
+    const stuck = Array.from({ length: 2000 }, () => [anywhere(), anywhere()] as const).filter(([from, to]) => walk(from, to) === null);
+    expect(stuck).toEqual([]);
+  });
+});

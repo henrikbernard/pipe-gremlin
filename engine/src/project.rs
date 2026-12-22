@@ -297,7 +297,7 @@ impl Loader {
                     switch.insert("enabled".into(), enabled.clone());
                 }
                 self.render_config(&mut switch);
-                let mut unreadable = self.take_trouble();
+                let mut unreadable = self.take_trouble().or_else(|| mistyped(&switch));
                 if switch.get("enabled") == Some(&Json::Bool(false)) {
                     continue;
                 }
@@ -357,7 +357,7 @@ impl Loader {
             let mut config = self.folder_config("seeds", &folders, &path);
             let prop = props.named.get(&name);
             self.merge_props(&mut config, prop);
-            let trouble = self.take_trouble();
+            let trouble = self.take_trouble().or_else(|| mistyped(&config));
             if config.get("enabled") == Some(&Json::Bool(false)) {
                 continue;
             }
@@ -400,6 +400,9 @@ impl Loader {
             config.extend(seen.config.clone());
             if !all_tags.is_empty() {
                 config.insert("tags".into(), all_tags.clone().into());
+            }
+            if let Some(why) = mistyped(&config) {
+                error.get_or_insert(why);
             }
             if config.get("enabled") == Some(&Json::Bool(false)) {
                 continue;
@@ -547,10 +550,7 @@ impl Loader {
                 let sql = self.jinja.compile(&node.raw, &relation, node.config.clone(), incremental);
                 // First, because a model that nothing waits for may not even be known yet.
                 if let Some(name) = unannounced(&self.jinja.seen(), &node.parents).filter(|name| names.contains(name)) {
-                    return Err(format!(
-                        "ref('{name}') only turns up while this runs, so dbt can't plan for it. \
-                         Put this at the top of the file: -- depends_on: {{{{ ref('{name}') }}}}"
-                    ));
+                    return Err(announce(&name));
                 }
                 let sql = sql?;
                 if sql.len() > MAX_SQL {
@@ -623,7 +623,7 @@ impl Loader {
                 let (seen, _) = self.jinja.scan(&raw);
                 let mut config = self.check_defaults(&path);
                 config.extend(seen.config.clone());
-                let trouble = self.take_trouble();
+                let trouble = self.take_trouble().or_else(|| mistyped(&config));
                 if config.get("enabled") == Some(&Json::Bool(false)) {
                     continue;
                 }
@@ -631,6 +631,7 @@ impl Loader {
                 let this = Relation::table(WORKSHOP, &self.profile.schema, &name);
                 let blocking = !is_warning(config.get("severity"));
                 let sql = trouble.map_or_else(|| self.jinja.compile(&raw, &this, config, false), Err);
+                let sql = sql.and_then(|sql| unannounced(&self.jinja.seen(), &needs).map_or(Ok(sql), |name| Err(announce(&name))));
                 let mut id = format!("test.{name}");
                 while !used.insert(id.clone()) {
                     id.push('_');
@@ -645,7 +646,8 @@ impl Loader {
         Ok(())
     }
 
-    /// Settings for checks from dbt_project.yml. A check in a .yml file belongs to the folder of that file.
+    /// Settings for checks from dbt_project.yml, by folder and by name. A check in a .yml file belongs to
+    /// the folder of that file.
     fn check_defaults(&mut self, path: &Path) -> Map<String, Json> {
         let mut folders = self.folders("test-paths", "tests");
         folders.extend(self.folders("model-paths", "models"));
@@ -687,17 +689,18 @@ impl Loader {
             }
         }
         self.render_config(&mut own);
-        let mut config = self.check_defaults(file);
+        let custom_name = args.remove("name").as_ref().and_then(text);
+        args.remove("description");
+        let full_name = custom_name.clone().unwrap_or_else(|| dbt_name(&test, node, column.as_ref(), &args));
+        let mut config = self.check_defaults(&file.with_file_name(format!("{}.yml", full_name.replace('/', "_"))));
         config.extend(own);
-        let trouble = self.take_trouble();
+        let trouble = self.take_trouble().or_else(|| mistyped(&config));
         if config.get("enabled") == Some(&Json::Bool(false)) {
             return None;
         }
         if ["error_if", "warn_if", "fail_calc"].iter().any(|key| config.contains_key(*key)) {
             self.notices.push("error_if, warn_if and fail_calc are ignored. Any failing row fails the check.".into());
         }
-        let custom_name = args.remove("name").as_ref().and_then(text);
-        args.remove("description");
 
         let model = match node.kind {
             Kind::Ephemeral => format!("(\n{}\n)", node.compiled),
@@ -740,10 +743,10 @@ impl Loader {
             };
             let source = format!("{{% set gremlin_model = {} %}}{{{{ {macro_name}({call}) }}}}", jinja_literal(&Json::String(model)));
             let this = node.relation.clone().unwrap_or_else(|| Relation::table("", "", ""));
-            let sql = self.jinja.compile(&source, &this, Map::new(), false);
             // The check's own macro can read other models too.
-            needs.extend(resolve(&self.jinja.seen()));
-            sql
+            needs.extend(resolve(&self.jinja.scan(&source).0));
+            let sql = self.jinja.compile(&source, &this, Map::new(), false);
+            sql.and_then(|sql| unannounced(&self.jinja.seen(), &needs).map_or(Ok(sql), |name| Err(announce(&name))))
         };
         let mut once = HashSet::new();
         needs.retain(|id| once.insert(id.clone()));
@@ -879,7 +882,32 @@ const CONFIG_KEYS: [&str; 11] = [
 ];
 
 /// Settings that change which rows end up in the table. Ignoring them would give a wrong result.
+/// Settings of the wrong kind, which dbt refuses. A guess could switch off what protects the data.
+fn mistyped(config: &Map<String, Json>) -> Option<String> {
+    let set = |key: &str| config.get(key).filter(|value| !value.is_null());
+    for key in ["enabled", "full_refresh"] {
+        if let Some(value) = set(key).filter(|value| !value.is_boolean()) {
+            return Some(format!("{key} has to be true or false, without quotes. It is {value}."));
+        }
+    }
+    if let Some(value) = set("severity")
+        && !value.as_str().is_some_and(|s| ["warn", "error"].iter().any(|known| s.eq_ignore_ascii_case(known)))
+    {
+        return Some(format!("severity has to be warn or error. It is {value}."));
+    }
+    let wrong = set("materialized").filter(|value| !value.is_string());
+    wrong.map(|value| format!("materialized has to be a name, like view or table. It is {value}."))
+}
+
 fn unsupported_incremental(config: &Map<String, Json>) -> Option<String> {
+    let names = match config.get("unique_key") {
+        None | Some(Json::Null | Json::String(_)) => true,
+        Some(Json::Array(keys)) => keys.iter().all(Json::is_string),
+        _ => false,
+    };
+    if !names {
+        return Some("unique_key has to be the name of a column, or a list of names. Without quotes, yes and no aren't names.".into());
+    }
     let strategy = config.get("incremental_strategy").and_then(Json::as_str);
     if let Some(other) = strategy.filter(|s| !["append", "delete+insert", "merge"].contains(s)) {
         return Some(format!("The incremental strategy '{other}' isn't supported yet"));
@@ -894,7 +922,6 @@ fn unsupported_incremental(config: &Map<String, Json>) -> Option<String> {
     special.map(|(key, _)| format!("The setting '{key}' isn't supported yet"))
 }
 
-/// The folders between models or seeds and a file, and then the name of the file.
 /// As in dbt, a file has to show what it reads from before it runs. A ref() inside
 /// "if is_incremental()" doesn't, so nothing would wait for that model.
 fn unannounced(seen: &Seen, parents: &[String]) -> Option<String> {
@@ -902,6 +929,48 @@ fn unannounced(seen: &Seen, parents: &[String]) -> Option<String> {
     seen.refs.iter().find(|name| !known(name)).cloned()
 }
 
+fn announce(name: &str) -> String {
+    format!(
+        "ref('{name}') only turns up while this runs, so dbt can't plan for it. \
+         Put this at the top of the file: -- depends_on: {{{{ ref('{name}') }}}}"
+    )
+}
+
+/// What dbt calls a check. In dbt_project.yml, that name can have settings of its own.
+fn dbt_name(test: &str, node: &Node, column: Option<&String>, args: &Map<String, Json>) -> String {
+    let mut values: BTreeMap<&str, Json> = args.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
+    if let Some(column) = column {
+        values.insert("column_name", column.clone().into());
+    }
+    let parts = values.into_values().flat_map(|value| match value {
+        Json::Array(list) => list,
+        Json::Object(map) => map.into_iter().map(|(_, value)| value).collect(),
+        value => vec![value],
+    });
+    let words = parts.map(|part| match part {
+        Json::String(text) => text,
+        Json::Bool(yes) => if yes { "True" } else { "False" }.into(),
+        Json::Null => "None".into(),
+        other => other.to_string(),
+    });
+    // Everything but letters, digits and underscores turns into one underscore.
+    let clean = |text: String| {
+        let mut out = String::new();
+        for c in text.chars() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                out.push(c);
+            } else if !out.ends_with('\u{0}') {
+                out.push('\u{0}');
+            }
+        }
+        out.replace('\u{0}', "_")
+    };
+    let words: Vec<String> = words.map(clean).collect();
+    let prefix = if node.kind == Kind::Source { "source_" } else { "" };
+    format!("{prefix}{}_{}_{}", test.replace('.', "_"), node.name.replace('.', "_"), words.join("__"))
+}
+
+/// The folders between models or seeds and a file, and then the name of the file.
 fn inside(path: &Path, folders: &[PathBuf]) -> Vec<String> {
     let inside = folders.iter().find_map(|f| path.strip_prefix(f).ok()).unwrap_or(path).with_extension("");
     inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()

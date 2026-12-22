@@ -3,7 +3,8 @@ import * as THREE from "three";
 import type { Project, States } from "./api";
 import { rowsText } from "./flow";
 import type { Remark } from "./health";
-import { arrange, DOCK, MACHINE, type Layout } from "./layout";
+import { arrange, MACHINE, type Layout, type Spot } from "./layout";
+import { pushOut, step } from "./walk";
 import { brackets, Floor } from "./scene/floor";
 import { land, releaseLand } from "./scene/land";
 import { COLORS } from "./scene/palette";
@@ -21,12 +22,6 @@ export interface WorldEvents {
   onPick(id: string): void;
 }
 
-interface Wall {
-  x: number;
-  z: number;
-  along: "x" | "z";
-}
-
 export class World {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
@@ -42,6 +37,7 @@ export class World {
   private floor: Floor | null = null;
   private ground: THREE.Group | null = null;
   private layout: Layout | null = null;
+  private spots: Spot[] = [];
   private shape = "";
   private project: Project | null = null;
 
@@ -101,6 +97,7 @@ export class World {
       this.floor?.dispose();
       if (this.ground) releaseLand(this.ground);
       this.layout = arrange(project.nodes);
+      this.spots = [...this.layout.spots.values()];
       this.floor = new Floor(project, this.layout);
       this.ground = land(this.layout);
       this.scene.add(this.floor.group, this.ground);
@@ -287,7 +284,7 @@ export class World {
       position.x = THREE.MathUtils.clamp(position.x, minX - 30, maxX + 30);
       position.z = THREE.MathUtils.clamp(position.z, minZ - 30, maxZ + 30);
     }
-    this.bump(position, 0.45);
+    pushOut(this.spots, position, 0.45);
 
     let nearest: string | null = null;
     let best = REACH;
@@ -305,26 +302,6 @@ export class World {
   }
 
   /** Nobody walks through machines. */
-  /** Pushes someone out of the machines. Returns what they ran into, and along which axis its wall runs. */
-  private bump(position: THREE.Vector3, radius: number): Wall | null {
-    let wall: Wall | null = null;
-    const push = (x: number, z: number, width: number, depth: number) => {
-      const [dx, dz] = [position.x - x, position.z - z];
-      const [inX, inZ] = [width + radius - Math.abs(dx), depth + radius - Math.abs(dz)];
-      if (inX <= 0 || inZ <= 0) return;
-      const along = inX < inZ ? "z" : "x";
-      if (along === "z") position.x += (Math.sign(dx) || 1) * inX;
-      else position.z += (Math.sign(dz) || 1) * inZ;
-      wall = { x, z, along };
-    };
-    for (const { spot } of this.floor?.placed.values() ?? []) {
-      if (Math.abs(position.x - spot.x) > MACHINE || Math.abs(position.z - spot.z) > MACHINE + spot.dock) continue;
-      push(spot.x, spot.z, MACHINE / 2 - 0.1, MACHINE / 2 - 0.1);
-      if (spot.dock) push(spot.x - DOCK.x, spot.z, DOCK.width / 2, spot.dock);
-    }
-    return wall;
-  }
-
   private lead(dt: number): void {
     const me = this.gremlin;
     const you = this.engineer.position;
@@ -337,20 +314,11 @@ export class World {
       target.set(you.x - Math.sin(angle) * 1.5 + Math.cos(angle) * 1.6, 0, you.z - Math.cos(angle) * 1.5 - Math.sin(angle) * 1.6);
     }
     // Beside you can be inside a machine. Then the nearest spot along its wall will do.
-    this.bump(target, 0.35);
-    const [dx, dz] = [target.x - me.position.x, target.z - me.position.z];
-    const goal = { x: target.x, z: target.z };
-    const distance = Math.hypot(dx, dz);
+    pushOut(this.spots, target, 0.35);
+    const distance = Math.hypot(target.x - me.position.x, target.z - me.position.z);
     if (!spot && distance > 40) me.position.copy(target);
     const speed = distance < (spot ? 0.2 : 0.7) ? 0 : Math.min(spot ? 14 : 17, 1.5 + distance * 3.2);
-    this.v.set((dx / (distance || 1)) * speed, 0, (dz / (distance || 1)) * speed);
-    me.velocity.lerp(this.v, 1 - Math.exp(-dt * 10));
-    me.position.addScaledVector(me.velocity, dt);
-    const wall = this.bump(me.position, 0.35);
-    if (wall && speed > 0) {
-      // Around the machine, along the wall towards the corner on the side of the goal.
-      me.position[wall.along] += (Math.sign(goal[wall.along] - wall[wall.along]) || 1) * speed * 0.8 * dt;
-    }
+    step(this.spots, me.position, me.velocity, target, speed, dt, 0.35);
     const together = Math.hypot(you.x - me.position.x, you.z - me.position.z) < 6.5;
     if (spot && together && !this.arrived && speed === 0) {
       this.arrived = true;

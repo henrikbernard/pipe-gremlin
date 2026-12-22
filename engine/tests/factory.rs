@@ -755,6 +755,111 @@ models:
     assert_eq!(failures, [Some(1), Some(0)]);
 }
 
+/// dbt stops at each of these. Going on would mean guessing, and full_refresh protects data.
+#[test]
+fn settings_of_the_wrong_kind_are_errors() {
+    let wrong = [
+        ("enabled: 'false'", "enabled"),
+        ("full_refresh: 'false'", "full_refresh"),
+        ("full_refresh: 0", "full_refresh"),
+        ("materialized: yes", "materialized"),
+        ("materialized: incremental, unique_key: [id, no]", "unique_key"),
+        ("materialized: incremental, unique_key: [id, null]", "unique_key"),
+        ("materialized: incremental, unique_key: 5", "unique_key"),
+    ];
+    for (config, named) in wrong {
+        let yml = format!("models: [{{name: a, config: {{{config}}}}}]");
+        let dir = project(&[("models/a.sql", "select 1 as id"), ("models/s.yml", &yml)]);
+        let project = Engine::open(dir.path()).unwrap().project();
+        assert!(project.nodes[0].error.as_ref().is_some_and(|e| e.contains(named)), "{config}: {:?}", project.nodes[0].error);
+    }
+    let fine = "models: [{name: a, config: {enabled: null, full_refresh: !!bool 'false', materialized: incremental, unique_key: []}}]";
+    let dir = project(&[("models/a.sql", "select 1 as id"), ("models/s.yml", fine)]);
+    let engine = Engine::open(dir.path()).unwrap();
+    assert_eq!(engine.project().nodes[0].error, None);
+    run(&engine, RunRequest::default());
+    run(&engine, RunRequest { full_refresh: true, ..Default::default() });
+    assert_eq!(cells(&engine, "model.a").len(), 2, "full_refresh: false keeps what's there");
+
+    let checked = "models: [{name: a, columns: [{name: id, data_tests: [{unique: {severity: loud}}, {not_null: {enabled: 'false'}}]}]}]";
+    let dir = project(&[("models/a.sql", "select 1 as id"), ("models/s.yml", checked)]);
+    let project = Engine::open(dir.path()).unwrap().project();
+    assert!(project.nodes[0].checks.iter().all(|c| c.sql.is_err()) && project.nodes[0].checks.len() == 2);
+}
+
+/// Only what Gremlin can't do yet lets the rest go on. A check of the project that refuses doesn't.
+#[test]
+fn a_check_that_talks_like_gremlin_still_stops_the_line() {
+    let refuses = "{% test refuses(model) %}{{ exceptions.raise_compiler_error('This is not supported yet') }}{% endtest %}";
+    let dir = project(&[
+        ("macros/t.sql", refuses),
+        ("models/a.sql", "select 1 as id"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+        ("models/s.yml", "models: [{name: a, data_tests: [refuses]}]"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert_ne!(state(&engine, "model.b").status, Status::Built);
+}
+
+#[test]
+fn the_workshop_stays_out_of_git() {
+    let dir = project(&[("models/a.sql", "select 1 as id"), (".gremlin/.gitignore", "")]);
+    Engine::open(dir.path()).unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join(".gremlin/.gitignore")).unwrap(), "*\n");
+}
+
+/// A check in marts.yml doesn't belong to the folder marts, but dbt_project.yml can name one check.
+#[test]
+fn checks_get_settings_by_folder_and_by_name() {
+    let dir = project(&[
+        (
+            "dbt_project.yml",
+            "name: shop\nprofile: shop\ndata_tests:\n  shop:\n    marts: {+severity: warn}\n    folder: {+severity: warn}\n    \
+             mine: {+severity: warn}\n    unique_c_id: {+severity: warn}\n    accepted_values_c_id__5_5__True: {+severity: warn}\n    \
+             source_not_null_raw_t_x: {+severity: warn}\n",
+        ),
+        ("models/a.sql", "select null as id"),
+        ("models/marts.yml", "models: [{name: a, columns: [{name: id, data_tests: [not_null]}]}]"),
+        ("models/folder/b.sql", "select null as id"),
+        ("models/folder/x.yml", "models: [{name: b, columns: [{name: id, data_tests: [not_null]}]}]"),
+        ("models/c.sql", "select 1 as id"),
+        (
+            "models/y.yml",
+            "sources: [{name: raw, tables: [{name: t, columns: [{name: x, data_tests: [not_null, unique]}]}]}]
+models: [{name: c, columns: [{name: id, data_tests: [unique, {accepted_values: {values: ['5.5', yes]}}, {not_null: {name: mine}}, not_null]}]}]",
+        ),
+    ]);
+    let project = Engine::open(dir.path()).unwrap().project();
+    let blocking =
+        |id: &str| -> Vec<bool> { project.nodes.iter().find(|n| n.id == id).unwrap().checks.iter().map(|c| c.blocking).collect() };
+    assert_eq!(blocking("model.a"), [true]);
+    assert_eq!(blocking("model.b"), [false]);
+    assert_eq!(blocking("model.c"), [false, false, false, true]);
+    assert_eq!(blocking("source.raw.t"), [false, true]);
+}
+
+#[test]
+fn a_check_has_to_show_what_it_reads_too() {
+    let late = "{% if execute %} union all select * from {{ ref('b') }} where id = 5{% endif %}";
+    let by_hand = format!("select * from {{{{ ref('a') }}}} where id = 5{late}");
+    let generic = format!("{{% test late(model) %}}select * from {{{{ model }}}} where id = 5{late}{{% endtest %}}");
+    let hinted = format!("-- depends_on: {{{{ ref('b') }}}}\n{by_hand}");
+    let dir = project(&[
+        ("models/a.sql", "select 1 as id"),
+        ("models/b.sql", "select 1 as id"),
+        ("models/s.yml", "models: [{name: a, data_tests: [late]}]"),
+        ("macros/t.sql", &generic),
+        ("tests/by_hand.sql", &by_hand),
+        ("tests/hinted.sql", &hinted),
+    ]);
+    let project = Engine::open(dir.path()).unwrap().project();
+    let checks: Vec<_> = project.nodes.iter().flat_map(|n| &n.checks).collect();
+    let refused: Vec<_> =
+        checks.iter().filter(|c| c.sql.as_ref().is_err_and(|e| e.contains("depends_on"))).map(|c| c.name.as_str()).collect();
+    assert_eq!((checks.len(), refused), (3, vec!["late", "by_hand"]));
+}
+
 #[test]
 fn only_macros_count_in_a_macro_file() {
     let dir = project(&[
