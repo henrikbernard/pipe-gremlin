@@ -11,6 +11,7 @@ Instructions for AI coding agents working in the **Pipe Gremlin** repository.
 
 - `engine/` — Rust. `project.rs` reads a dbt project, `jinja.rs` renders its templates, `warehouse.rs` talks to DuckDB, `engine.rs` plans and runs builds and attacks, `attack.rs` decides what the gremlin breaks and what came of it, `release.rs` rehearses a release and compares it with production, `production.rs` holds the only code that writes to production, `server.rs` serves the world on 127.0.0.1, `main.rs` is the `gremlin` command.
 - `world/` — TypeScript and three.js, bundled by Vite into `world/dist`, which the engine embeds. `layout.ts`, `walk.ts`, `flow.ts`, `health.ts`, `trial.ts` and `launch.ts` decide where things go and what they mean, without any drawing, so they can be tested.
+- `art/` — Python scripts for Blender that make every model and texture in `world/src/models`. Both are in git, so building Gremlin doesn't need Blender. See `docs/models.md`.
 - `examples/harbour-bikes/` — a dbt project with a deliberate mistake in its data. Don't fix it.
 - `docs/deploying.md` — what a release does, step by step, and what it promises. Keep it true.
 - Run `make check` before committing. Engine tests build small real projects in temp folders.
@@ -21,7 +22,8 @@ Rules:
 2. **The user's databases are read-only** and attached only during a lease (`Warehouse::lease`). Builds go to `.gremlin/workshop.duckdb`, rehearsals to `.gremlin/rehearsals/`. Attacks only touch copies in `.gremlin/trial-*.duckdb`, which don't outlive the raid. The one exception is `production::change`: it carries out a release that someone confirmed by typing the name of the target, an undo, or a refresh of the version that's live. Nothing else may write to production, and `Warehouse::unlock` makes sure that nothing else in Gremlin reads it meanwhile. Never open the file of a production database with `std::fs`: closing it would also drop the lock that DuckDB has on it.
 3. **The world shows real things only.** Belts, lamps and counts come from the last run, never from decoration. While you watch an attack they come from that trial, and while you look at a release from that rehearsal. A banner says so. The rocket on the launch pad is as far as the rehearsal is.
 4. **The server trusts nobody.** Every request goes through `admit()` in `server.rs`. The world puts data on the page as text, never as HTML.
-5. Dependencies are allowed here. Add one only when it clearly earns its place.
+5. **Never edit the files in `world/src/models` by hand.** Change the script in `art/`, run `make models MODELS="<name>"`, look at the result in the world, and commit both.
+6. Dependencies are allowed here. Add one only when it clearly earns its place.
 
 ## Project Overview
 

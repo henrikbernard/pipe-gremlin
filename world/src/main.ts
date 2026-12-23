@@ -8,6 +8,7 @@ import { count } from "./flow";
 import { healthOf, problems, remark, type Remark } from "./health";
 import { EMPTY, LAUNCH_PAD, lastText, padHealth, padRemark, platesOf, rocketOn, STAGE_TEXT, waitingText, working } from "./launch";
 import { attackable, openAttacks, raidRemark, rawFor, verdictText } from "./trial";
+import { loadArt } from "./scene/assets";
 import { h, isTyping } from "./ui/dom";
 import { Finder } from "./ui/finder";
 import { LaunchPanel } from "./ui/launch";
@@ -89,6 +90,10 @@ const finder = new Finder((id) => {
   if (panel.open || launchPanel.open) lookInside(id);
 });
 
+const art = await loadArt().catch((error: Error) => {
+  app.replaceChildren(h("p", { class: "opening" }, "The world's models didn't load. Is Gremlin still running in the terminal? Then reload this page."));
+  throw error;
+});
 const world = createWorld();
 
 app.replaceChildren(
@@ -107,7 +112,7 @@ app.replaceChildren(
 
 function createWorld(): World {
   try {
-    return new World(stage, {
+    return new World(stage, art, {
       onNear: (id) => {
         near = id;
         drawPrompt();

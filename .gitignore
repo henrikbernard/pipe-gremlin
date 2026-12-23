@@ -27,6 +27,7 @@ build/
 .ruff_cache/
 
 # Blender local outputs & backups
+art/look/
 blender/out/
 *.blend1
 *.blend2

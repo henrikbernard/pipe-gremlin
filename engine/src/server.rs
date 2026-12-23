@@ -169,6 +169,7 @@ fn content_type(path: &str) -> &'static str {
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
         Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
         Some("glb") => "model/gltf-binary",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",

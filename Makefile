@@ -2,7 +2,11 @@
 CARGO ?= cargo
 PROJECT ?= examples/harbour-bikes
 
-.PHONY: build open check
+# Only these, such as MODELS="table gremlin". Without it, all of them.
+MODELS ?=
+BLENDER ?= blender
+
+.PHONY: build open check models look
 
 build: world/node_modules
 	cd world && npm run build
@@ -17,6 +21,14 @@ check: world/node_modules
 	cd engine && $(CARGO) fmt --check
 	cd engine && $(CARGO) clippy --all-targets -- -D warnings
 	cd engine && $(CARGO) test
+
+# The results are in git, so you only need Blender after changing something in art/.
+models:
+	$(BLENDER) -b --factory-startup --python-exit-code 1 -P art/build.py -- $(MODELS)
+
+# Takes quick pictures, without changing the models in the world.
+look:
+	$(BLENDER) -b --factory-startup --python-exit-code 1 -P art/build.py -- $(MODELS) --draft --look $(CURDIR)/art/look
 
 world/node_modules: world/package-lock.json
 	cd world && npm ci

@@ -6,8 +6,10 @@ import type { Remark } from "./health";
 import { LAUNCH_PAD, type Rocket } from "./launch";
 import { arrange, MACHINE, PAD, type Layout, type Spot } from "./layout";
 import { pushOut, step } from "./walk";
+import type { Art } from "./scene/assets";
 import { brackets, Floor } from "./scene/floor";
-import { land, releaseLand } from "./scene/land";
+import { skyLight } from "./scene/light";
+import { Land } from "./scene/land";
 import { LaunchPad } from "./scene/pad";
 import { COLORS } from "./scene/palette";
 import { Engineer, Gremlin } from "./scene/people";
@@ -18,6 +20,8 @@ const WALK = 8.5;
 const RUN = 15;
 const REACH = 5;
 const LABELS = 70;
+/** Half of what a machine stands on. */
+const FOUNDATION = 3.05;
 
 export interface WorldEvents {
   /** The machine you're standing at changed. The launch pad counts as one. */
@@ -30,17 +34,17 @@ export class World {
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(32, 1, 1, 420);
   private readonly sun = new THREE.DirectionalLight(0xffe3b8, 3.1);
-  private readonly sky = new THREE.HemisphereLight(0xe6ecf2, 0x8a7a55, 1.65);
-  private readonly engineer = new Engineer();
-  private readonly gremlin = new Gremlin();
+  private readonly sky = new THREE.HemisphereLight(0xe6ecf2, 0x8a7a55, 0.9);
+  private readonly engineer: Engineer;
+  private readonly gremlin: Gremlin;
   private readonly frame = brackets();
-  private readonly pad = new LaunchPad();
+  private readonly pad: LaunchPad;
   private readonly calm = matchMedia("(prefers-reduced-motion: reduce)");
   private readonly labels = new Map<string, { root: HTMLElement; rows: HTMLElement }>();
   private readonly labelLayer = h("div", { class: "labels", "aria-hidden": "true" });
   private readonly bubble = h("div", { class: "bubble", role: "status" });
   private floor: Floor | null = null;
-  private ground: THREE.Group | null = null;
+  private land: Land | null = null;
   private layout: Layout | null = null;
   /** Everything solid. */
   private spots: Spot[] = [];
@@ -76,8 +80,14 @@ export class World {
   /** How far the camera looks up after a rocket. */
   private lift = 0;
   private readonly v = new THREE.Vector3();
+  private readonly v4 = new THREE.Matrix4();
+  /** What the camera can see. */
+  private readonly sight = new THREE.Frustum();
 
-  constructor(private readonly host: HTMLElement, private readonly events: WorldEvents) {
+  constructor(private readonly host: HTMLElement, private readonly art: Art, private readonly events: WorldEvents) {
+    this.engineer = new Engineer(art.models);
+    this.gremlin = new Gremlin(art.models);
+    this.pad = new LaunchPad(art.models);
     this.renderer = new THREE.WebGLRenderer({ antialias: true, stencil: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
@@ -88,6 +98,8 @@ export class World {
     canvas.tabIndex = -1;
     host.append(canvas, this.labelLayer, this.bubble);
 
+    this.scene.environment = skyLight(this.renderer);
+    this.scene.environmentIntensity = 0.85;
     this.scene.background = new THREE.Color(COLORS.sky);
     this.scene.fog = new THREE.Fog(COLORS.sky, 70, 260);
     this.scene.add(this.sky, this.sun, this.sun.target);
@@ -114,12 +126,12 @@ export class World {
     if (shape !== this.shape) {
       this.shape = shape;
       this.floor?.dispose();
-      if (this.ground) releaseLand(this.ground);
+      this.land?.dispose();
       this.layout = arrange(project.nodes);
       this.spots = [...this.layout.spots.values(), ...this.pad.place(this.layout)];
-      this.floor = new Floor(project, this.layout);
-      this.ground = land(this.layout);
-      this.scene.add(this.floor.group, this.ground);
+      this.floor = new Floor(project, this.layout, this.art.models);
+      this.land = new Land(this.layout, this.art);
+      this.scene.add(this.floor.group, this.land.group);
       this.makeLabels(project);
       this.setRocket(this.rocket, this.leaving);
       this.near = null;
@@ -325,12 +337,27 @@ export class World {
     this.walk(dt);
     this.lead(dt);
     this.look(dt);
-    this.floor?.update(dt, this.time, this.focus, this.calm.matches ? 0 : 1);
+    this.camera.updateMatrixWorld();
+    this.sight.setFromProjectionMatrix(this.v4.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse));
+    this.floor?.update(dt, this.time, this.focus, this.calm.matches ? 0 : 1, this.sight, this.camera.position);
+    this.land?.update(this.sight, this.camera.position);
     this.pad.update(dt, this.time, this.calm.matches ? 0 : 1);
-    this.engineer.animate(dt, this.time);
-    this.gremlin.animate(dt, this.time);
+    for (const walker of [this.engineer, this.gremlin]) {
+      this.stepUp(walker.position, dt);
+      walker.animate(dt, this.time);
+    }
     this.renderer.render(this.scene, this.camera);
     this.annotate();
+  }
+
+  /** Belts, foundations and the launch pad are a little higher than the ground. */
+  private stepUp(position: THREE.Vector3, dt: number): void {
+    const { x, z } = position;
+    const on = (at: { x: number; z: number }, reach: number) => Math.max(Math.abs(at.x - x), Math.abs(at.z - z)) < reach;
+    let height = this.floor?.belts.height(x, z) ?? 0;
+    if (!height && this.spots.some((spot) => spot.layer >= 0 && on(spot, FOUNDATION))) height = 0.14;
+    if (!height && this.layout && Math.hypot(this.layout.pad.x - x, this.layout.pad.z - z) < PAD) height = 0.12;
+    position.y += (height - position.y) * (1 - Math.exp(-dt * 16));
   }
 
   private walk(dt: number): void {
@@ -414,7 +441,7 @@ export class World {
   }
 
   private look(dt: number): void {
-    const you = this.v.copy(this.engineer.position);
+    const you = this.v.copy(this.engineer.position).setY(0);
     // On the launch pad, the rocket is what you came for.
     if (this.near === LAUNCH_PAD) you.lerp(new THREE.Vector3(this.layout!.pad.x, 0, this.layout!.pad.z), 0.6);
     this.focus.lerp(you, 1 - Math.exp(-dt * 6));

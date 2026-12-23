@@ -6,6 +6,8 @@ This repository holds two versions: [the rebuild](#the-rebuild), where you walk 
 
 Your dbt project becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
 
+![A dbt project as a factory. The gremlin stands next to a table with a red lamp and says that 51 of its rows have a station_id that matches nothing.](docs/world.webp)
+
 You need [Rust](https://rustup.rs) 1.90 or newer, Node.js 22 and a C++ compiler. The first build also compiles DuckDB, which takes several minutes.
 
 ```bash
@@ -68,6 +70,10 @@ Only a release that you confirm, an undo or a refresh changes production. That a
 ### What it understands
 
 Models (view, table, incremental with `append`, `delete+insert` or a plain `merge`, ephemeral), seeds, sources, exposures, your own macros, variables, and generic and singular tests with `where` and `severity`. It says so when a project uses something it can't run yet: dbt packages, snapshots, Python models, hooks, unit tests, some incremental settings, or a warehouse other than DuckDB. Where dbt refuses something, so does Gremlin: a green factory should also be green in production.
+
+### What it looks like is code, too
+
+Scripts for Blender make all the machines, plants and people. You don't need Blender to use or build Gremlin, only to change them. [The models in the world](docs/models.md) says how.
 
 ## The Python app
 
