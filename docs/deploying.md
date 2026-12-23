@@ -8,7 +8,7 @@ Gremlin turns it around. It builds and checks everything next to production firs
 rehearse  →  attack  →  look and confirm  →  swap  →  undo, if you want
 ```
 
-This works for projects on DuckDB files.
+This works for dbt projects on DuckDB files. For [your own code on Postgres](custom-code.md) it's [planned](postgres.md#releasing).
 
 ## How a deploy goes
 

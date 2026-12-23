@@ -63,7 +63,7 @@ After you change a table, run the factory again before you attack it. The result
 
 ### Without dbt
 
-Is your pipeline a pile of Python and SQL that fills tables in Postgres? Describe its steps in a small file called `gremlin.yml`. Gremlin then runs your own commands in a database that it can throw away, and asks Postgres what every step read and wrote. That's how it knows which machines there are and which belts go where. You don't have to change your code, as long as it gets its connection from a setting.
+Is your pipeline a pile of Python and SQL that fills tables in Postgres (15 or newer)? Describe its steps in a small file called `gremlin.yml`. Gremlin then runs your own commands in a database that it can throw away, and asks Postgres what every step read and wrote. That's how it knows which machines there are and which belts go where. You don't have to change your code, as long as it gets its connection from a setting.
 
 [A pipeline of your own code](docs/custom-code.md) says how. [Harbour Café](examples/harbour-cafe/README.md) is an example, from SQL Server by way of bronze and silver to views in `marts`. The gremlin's attacks and the launch pad only work for dbt projects so far. They're [next](docs/postgres.md).
 

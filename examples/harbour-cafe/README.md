@@ -41,4 +41,6 @@ a warning, so the marts are still made. Go there and press `E` to see which ones
 - Take `WHERE s.voided = 0` out of `sql/silver/3_sales.sql`. Everything stays green, and the café suddenly
   sells more. Which check would have noticed?
 
+Done? `docker rm -f gremlin-postgres` throws that Postgres away, with everything in it.
+
 [A pipeline of your own code](../../docs/custom-code.md) says how to do this with your own.

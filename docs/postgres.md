@@ -9,7 +9,7 @@ It's about pipelines without dbt. For example: a Python script copies tables fro
 | 3. **Release,** undo and the daily refresh | Planned |
 | 4. **dbt on Postgres,** and then packages such as `dbt_utils` | Planned |
 
-Everything below is a plan. Nothing in here is built yet.
+Everything below is a plan. The only part that's there already is `only: release` in `gremlin.yml`: Gremlin leaves such a step out.
 
 ## Attacks
 
@@ -34,9 +34,9 @@ Views that other people made on your tables keep working. If Gremlin can't do th
 - **Slow steps.** Every attack runs all steps after the load again. You can pick one table, set a time limit or skip the attacks.
 - **Large tables.** A release copies them twice: out for the rehearsal and back in if they changed. That takes time and space.
 
-## What I tried
+## What was tried first
 
-A small pipeline of this shape in Python and SQL, with 200,000 orders and made-up data instead of SQL Server, on a throwaway Postgres 17:
+Before step 1 was built: a small pipeline of this shape in Python and SQL, with 200,000 orders and made-up data instead of SQL Server, on a throwaway Postgres 17:
 
 | Question | Result |
 | --- | --- |
@@ -52,4 +52,4 @@ Not tried yet: a real SQL Server, large tables, and a swap while something else 
 
 With dbt, Gremlin can build in schemas of its own on your dev server, because dbt puts the schema in front of every name itself.
 
-The part that talks to Postgres knows nothing about dbt or `gremlin.yml`. Projects on dbt and DuckDB keep working the way they do now. Every step gets its own tests and both reviews, and `make check` runs them on a throwaway Postgres.
+The part that talks to Postgres knows nothing about dbt or `gremlin.yml`. Projects on dbt and DuckDB keep working the way they do now. Every step gets its own tests, and `make check` runs them on a throwaway Postgres.

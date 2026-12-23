@@ -53,6 +53,7 @@ Then:
 gremlin open <path>         # the world
 gremlin run <path>          # the same without the world: exits with 1 when something fails
 gremlin run <path> --load   # also loads new raw data
+gremlin run <path> --full-refresh   # starts over with a new, empty database
 ```
 
 ### Steps
@@ -71,7 +72,7 @@ A step that was stopped or failed halfway runs again the next time. If it's one 
 
 ### Checks
 
-These are the four that dbt has, and they look for the same rows: `unique`, `not_null`, `accepted_values` and `relationships`. For anything else, write a query that finds the rows that are wrong, and say which table it's about. With `severity: warn`, a check only warns.
+These are the four that dbt has, and they look for the same rows: `unique`, `not_null`, `accepted_values` and `relationships`. For anything else, write a query that finds the rows that are wrong, and say which table it's about. With `severity: warn`, a check only warns. For a query of your own, that's `checks/no_negative_amounts.sql: {table: silver.orders, severity: warn}`.
 
 A check waits until no later step writes in the tables that it looks at.
 
@@ -103,7 +104,14 @@ And a step really does what it does. If it calls another system or sends mail, t
 
 ## What it leaves behind
 
-- On the Postgres in `build_on`: one database for each copy of a project, called `gremlin_`, the name of the project and eight letters and numbers. It stays there, so the next run can go on from the raw data. Gremlin only removes a database that has its own mark in it, and only to make a new one. To get rid of it, drop it yourself.
-- In the project: `.gremlin/pipeline.json` with what every step read and wrote, and how it went. Passwords from your settings are taken out of everything that Gremlin shows or saves.
+- On the Postgres in `build_on`: one database for each copy of a project, called `gremlin_`, the name of the project and eight letters and numbers. It stays there, so the next run can go on from the raw data. After you move or rename the folder of the project, it gets a new one. Gremlin only removes a database that has its own mark in it, and only to make a new one. To get rid of it, drop it yourself.
+- In the project: `.gremlin/pipeline.json` with what every step read and wrote, and how it went. The passwords in your settings are taken out of the errors, output and code that Gremlin shows or saves.
 
-Your raw data ends up in that Postgres. Pick one where it's allowed to be.
+Your raw data ends up in that Postgres. Pick one where it's allowed to be. If it's on another computer, put `sslmode=verify-full` in the connection. [The security notes](../SECURITY.md) say why.
+
+## What it can't do yet
+
+- The gremlin's attacks, the launch pad, `deploy`, `undo` and `refresh`. For now they're only for dbt projects.
+- Run two steps at the same time, or start a run by itself every day.
+
+It was tested on Linux with Postgres 17, and with made-up data in place of a SQL Server. Nobody has tried it yet with a real SQL Server, on a Mac or with very large tables.
