@@ -1,0 +1,39 @@
+# Tells Gremlin what your own code does. See docs/custom-code.md.
+name: Harbour Café
+
+# Your code reads its connection from this setting. While Gremlin builds, it leads to a database that Gremlin
+# made and can throw away.
+database: TARGET_DB
+# A Postgres where Gremlin may make databases, such as one on your own computer.
+build_on: GREMLIN_DB
+# The real ones. While a step runs, these lead nowhere.
+targets:
+  prod: PROD_DB
+
+steps:
+  - name: tables
+    run: python3 -m cafe.run_sql sql/tables.sql
+    once: true
+  - name: load
+    run: python3 -m cafe.load
+    from: SQL Server
+  - name: silver
+    run: python3 -m cafe.run_sql sql/silver
+  - name: marts
+    run: python3 -m cafe.run_sql sql/marts
+
+checks:
+  silver.customers:
+    id: [unique, not_null]
+  silver.products:
+    id: [unique, not_null]
+    category:
+      - accepted_values: [coffee, tea, bakery, lunch]
+  silver.sales:
+    id: [unique, not_null]
+    product_id:
+      - relationships: silver.products.id
+    customer_id:
+      # Some people still have the card of a customer who was removed.
+      - relationships: {to: silver.customers, field: id, severity: warn}
+  checks/every_day_has_sales.sql: marts.sales_per_day

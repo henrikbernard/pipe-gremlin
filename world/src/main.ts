@@ -5,7 +5,7 @@ import "@fontsource/ibm-plex-mono/latin-400.css";
 import "./styles.css";
 import { api, enter, listen, type Factory, type Pad, type Report, type Run, type ServerEvent, type Wish } from "./api";
 import { count } from "./flow";
-import { healthOf, problems, remark, type Remark } from "./health";
+import { healthOf, isOwnCode, problems, remark, type Remark } from "./health";
 import { EMPTY, LAUNCH_PAD, lastText, padHealth, padRemark, platesOf, rocketOn, STAGE_TEXT, waitingText, working } from "./launch";
 import { attackable, openAttacks, raidRemark, rawFor, verdictText } from "./trial";
 import { loadArt } from "./scene/assets";
@@ -171,7 +171,7 @@ function ask(): void {
   else {
     // When the factory works, it also talks about what the checks would miss, and about production.
     const works = !run.running && project.nodes.length > 0 && project.nodes.every((n) => ["good", "warning"].includes(healthOf(n, states[n.id])));
-    const idea = works ? [null, openAttacks(project, trials), padRemark(pad, release?.run ?? null)][turn % 3] : null;
+    const idea = works ? [null, openAttacks(project, trials), pad.closed ? null : padRemark(pad, release?.run ?? null)][turn % 3] : null;
     world.say(idea ?? remark(project, states, run, works ? Math.floor(turn / 3) : turn));
   }
   turn++;
@@ -232,7 +232,7 @@ function loose(id: string | null): void {
   const node = here.project.nodes.find((n) => n.id === id);
   if (node && attackable(here.project, node)) return known(node.id) || seesRelease() ? lookInside(node.id, "Attacks") : void begin(() => api.attack(node.id));
   const raw = rawFor(here.project, id);
-  world.say(raw ? { node: raw.id, text: `I only break raw data, like ${raw.name}. Come along!` } : { text: "There's no raw data here that I could break a copy of." });
+  world.say(raw ? { node: raw.id, text: `I only break raw data, like ${raw.name}. Come along!` } : { text: isOwnCode(here.project) ? "I can't break a pipeline of your own code yet. I'm working on it." : "There's no raw data here that I could break a copy of." });
 }
 
 function watch(what: { node: string; attack: string } | null): void {
@@ -325,6 +325,7 @@ function drawHud(): void {
     : unchecked ? `${unchecked} not checked yet` : "all working";
   const raided = run.running && project.nodes.find((n) => n.id === run.raid);
   summary.textContent = raided ? `The gremlin is breaking a copy of ${raided.name}`
+    : run.running && run.now ? `Running ${run.now}`
     : seesRelease() || working(pad) ? `Release for ${pad.target} · ${STAGE_TEXT[pad.stage].toLowerCase()}` : `${machines} · ${mood}`;
   runButton.hidden = seesRelease() && !busy();
   runButton.replaceChildren(busy() ? "Stop " : "Run the factory ", h("kbd", {}, "R"));
@@ -337,7 +338,7 @@ function drawHud(): void {
   notices.hidden = project.notices.length === 0;
   if (!notices.hidden) {
     const many = project.notices.length;
-    swap(notices, h("summary", {}, `${many} thing${many === 1 ? "" : "s"} Gremlin can't use yet`), h("ul", {}, ...project.notices.map((n) => h("li", {}, n))));
+    swap(notices, h("summary", {}, `${many} thing${many === 1 ? "" : "s"} to know about this project`), h("ul", {}, ...project.notices.map((n) => h("li", {}, n))));
   }
   drawPrompt();
 }

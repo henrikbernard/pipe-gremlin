@@ -8,7 +8,7 @@ import { progressIn, type Health, type Remark } from "./health";
 export const LAUNCH_PAD = "launch pad";
 
 export const EMPTY: Pad = {
-  stage: "empty", id: "", target: "", from: null, full_refresh: false, no_attacks: false, file: "", fresh: false, live: null, problems: [], notes: [],
+  closed: null, stage: "empty", id: "", target: "", from: null, full_refresh: false, no_attacks: false, file: "", fresh: false, live: null, problems: [], notes: [],
   cargo: [], others: [], attacks: 0, holes: [], until: null, waiting: null, last: null,
 };
 
@@ -23,10 +23,14 @@ export const STAGE_TEXT: Record<Stage, string> = {
   leaving: "On its way to production",
 };
 
+/** What the launch pad says about itself. */
+export const stageText = (pad: Pad) => (pad.closed ? "Not for this project yet" : STAGE_TEXT[pad.stage]);
+
 /** While one of these goes on, nothing else can start. */
 export const working = (pad: Pad) => ["building", "comparing", "attacking", "leaving"].includes(pad.stage);
 
 export function padHealth(pad: Pad): Health {
+  if (pad.closed) return "idle";
   if (working(pad)) return "working";
   if (pad.stage === "blocked") return "bad";
   return pad.stage === "ready" || pad.stage === "settled" ? "good" : "idle";

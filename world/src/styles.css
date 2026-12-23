@@ -261,9 +261,13 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
 .recipe { display: grid; gap: 6px; min-width: 0; }
 .recipe-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
 
-.switch { display: flex; gap: 6px; }
+.switch { display: flex; flex-wrap: wrap; gap: 6px; }
+.switch button { max-width: 100%; overflow-wrap: anywhere; }
+.switch select { max-width: 100%; padding: 6px 11px; background: var(--ink-2); border: 1px solid var(--line); border-radius: 3px; color: var(--text); font: 600 16px/1.4 var(--body); }
 .switch [aria-pressed="true"] { background: var(--text); color: var(--ink); }
 .sql { flex: 0 1 auto; padding: 13px 15px; overflow: auto; background: #161b18; border: 1px solid var(--line); border-radius: 3px; font: 13.5px/1.6 var(--mono); tab-size: 2; }
+.output { flex: none; max-height: 60vh; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sql code { font: inherit; }
 .sql-comment { color: #93a08f; }
 .sql-jinja { color: #d3a6f2; }
 .sql-string { color: #f0c674; }

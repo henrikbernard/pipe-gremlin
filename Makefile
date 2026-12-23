@@ -20,7 +20,7 @@ check: world/node_modules
 	cd world && npm run build && npm test
 	cd engine && $(CARGO) fmt --check
 	cd engine && $(CARGO) clippy --all-targets -- -D warnings
-	cd engine && $(CARGO) test
+	cd engine && tests/with-postgres.sh $(CARGO) test
 
 # The results are in git, so you only need Blender after changing something in art/.
 models:

@@ -3,14 +3,13 @@
 use std::{
     convert::Infallible,
     net::SocketAddr,
-    ops::Deref,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, Request, State},
@@ -29,10 +28,10 @@ use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use walkdir::WalkDir;
 
 use crate::{
-    engine::{Engine, RaidRequest, RunRequest, Stopped},
+    floor::{Factory, RaidRequest, RunRequest, Stopped},
     production::{What, hex},
     project::Project,
-    release::{Pad, Release, Wish},
+    release::{Pad, State as PadState, Wish},
     warehouse::lock,
 };
 
@@ -44,13 +43,22 @@ const ROWS: usize = 100;
 struct World;
 
 pub struct App {
-    pub engine: Arc<Engine>,
-    pub pad: Arc<Pad>,
+    pub workshop: Arc<dyn Factory>,
+    /// Nothing for a project that Gremlin can't release yet.
+    pub pad: Option<Arc<Pad>>,
     pub key: String,
     /// Can be swapped for the key once, by the browser that Gremlin starts itself. Other users of
     /// this computer can see the arguments of a program, so the real key must not be among them.
     pub ticket: Mutex<Option<String>>,
     pub address: SocketAddr,
+}
+
+const NO_RELEASES: &str = "Gremlin can't release a project with gremlin.yml yet. That's the next thing it learns.";
+
+impl App {
+    fn pad(&self) -> Result<&Arc<Pad>> {
+        self.pad.as_ref().context(NO_RELEASES)
+    }
 }
 
 pub fn new_key() -> Result<String> {
@@ -62,7 +70,8 @@ pub fn new_key() -> Result<String> {
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/events", get(events))
-        .route("/api/sql", get(sql))
+        .route("/api/code", get(code))
+        .route("/api/output", get(output))
         .route("/api/rows", get(rows))
         .route("/api/columns", get(columns))
         .route("/api/failures", get(failures))
@@ -178,13 +187,15 @@ fn content_type(path: &str) -> &'static str {
 
 /// The workshop, the launch pad, and the release that's on it.
 fn everything(app: &App) -> String {
-    let release = app.pad.release().map(|release| release.engine.snapshot());
-    json!({"type": "all", "workshop": app.engine.snapshot(), "pad": app.pad.state(), "release": release}).to_string()
+    let release = app.pad.as_ref().and_then(|pad| pad.release()).map(|release| release.engine.snapshot());
+    let closed = || PadState { closed: Some(NO_RELEASES.into()), ..PadState::default() };
+    let pad = app.pad.as_ref().map_or_else(closed, |pad| pad.state());
+    json!({"type": "all", "workshop": app.workshop.snapshot(), "pad": pad, "release": release}).to_string()
 }
 
 async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     // Subscribe first: anything that happens while the first message is made still arrives.
-    let live = BroadcastStream::new(app.engine.subscribe());
+    let live = BroadcastStream::new(app.workshop.subscribe());
     let first = tokio_stream::once(everything(&app));
     let rest = live.map(move |event| match event {
         Ok(text) => text.to_string(),
@@ -220,29 +231,11 @@ struct TargetQuery {
     target: String,
 }
 
-/// The factory that a question is about.
-enum Factory {
-    Workshop(Arc<Engine>),
-    Release(Arc<Release>),
-}
-
-impl Factory {
-    fn of(app: &App, release: &Option<String>) -> Result<Self> {
-        Ok(match release {
-            None => Self::Workshop(app.engine.clone()),
-            Some(id) => Self::Release(app.pad.this_release(id)?),
-        })
-    }
-}
-
-impl Deref for Factory {
-    type Target = Engine;
-
-    fn deref(&self) -> &Engine {
-        match self {
-            Self::Workshop(engine) => engine,
-            Self::Release(release) => &release.engine,
-        }
+/// Asks the factory that a question is about.
+fn ask<T>(app: &App, release: &Option<String>, question: impl FnOnce(&dyn Factory) -> Result<T>) -> Result<T> {
+    match release {
+        None => question(&*app.workshop),
+        Some(id) => question(&app.pad()?.this_release(id)?.engine),
     }
 }
 
@@ -255,78 +248,68 @@ async fn answer<T: serde::Serialize + Send + 'static>(app: Arc<App>, work: impl 
     }
 }
 
-async fn sql(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    let project = match Factory::of(&app, &q.release) {
-        Ok(factory) => factory.project(),
-        Err(error) => return problem(StatusCode::NOT_FOUND, &error.to_string()),
-    };
-    let Some(node) = project.node(&q.node) else {
-        return problem(StatusCode::NOT_FOUND, "That machine isn't in the project");
-    };
-    let seed = node.kind == crate::project::Kind::Seed;
-    Json(json!({
-        "written": if seed { "" } else { &node.raw },
-        "compiled": node.compiled,
-        "compiled_next": node.compiled_next.as_ref().and_then(|next| next.as_ref().ok()),
-        "relation": node.relation.as_ref().map(|r| &r.sql),
-    }))
-    .into_response()
+async fn code(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
+    answer(app, move |app| ask(app, &q.release, |factory| factory.code(&q.node))).await
+}
+
+async fn output(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
+    answer(app, move |app| ask(app, &q.release, |factory| factory.output(&q.node))).await
 }
 
 async fn rows(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    answer(app, move |app| Factory::of(app, &q.release)?.rows(&q.node, ROWS)).await
+    answer(app, move |app| ask(app, &q.release, |factory| factory.rows(&q.node, ROWS))).await
 }
 
 async fn columns(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    answer(app, move |app| Factory::of(app, &q.release)?.columns(&q.node)).await
+    answer(app, move |app| ask(app, &q.release, |factory| factory.columns(&q.node))).await
 }
 
 async fn failures(State(app): State<Arc<App>>, Query(q): Query<CheckQuery>) -> Response {
-    answer(app, move |app| Factory::of(app, &q.release)?.failing_rows(&q.node, &q.check, ROWS)).await
+    answer(app, move |app| ask(app, &q.release, |factory| factory.failing_rows(&q.node, &q.check, ROWS))).await
 }
 
 async fn attacks(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    answer(app, move |app| Factory::of(app, &q.release)?.attacks(&q.node)).await
+    answer(app, move |app| ask(app, &q.release, |factory| factory.attacks(&q.node))).await
 }
 
 async fn evidence(State(app): State<Arc<App>>, Query(q): Query<AttackQuery>) -> Response {
-    answer(app, move |app| Factory::of(app, &q.release)?.details(&q.node, &q.attack)).await
+    answer(app, move |app| ask(app, &q.release, |factory| factory.details(&q.node, &q.attack))).await
 }
 
 async fn targets(State(app): State<Arc<App>>) -> Response {
-    answer(app, |app| Project::outputs(&app.engine.root)).await
+    answer(app, |app| app.pad().and_then(|_| Project::outputs(&app.workshop.root))).await
 }
 
 async fn releases(State(app): State<Arc<App>>, Query(q): Query<TargetQuery>) -> Response {
-    answer(app, move |app| app.pad.history(&q.target)).await
+    answer(app, move |app| app.pad()?.history(&q.target)).await
 }
 
 /// Some of the rows that the release on the launch pad would change.
 async fn changes(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    answer(app, move |app| app.pad.examples(&q.release.unwrap_or_default(), &q.node)).await
+    answer(app, move |app| app.pad()?.examples(&q.release.unwrap_or_default(), &q.node)).await
 }
 
 async fn run(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
     let plan = |app: &App, request: RunRequest| {
         // What's on disk right now is what runs, also when it was saved a moment ago.
-        app.engine.reload()?;
-        app.engine.plan(&request)
+        app.workshop.reload()?;
+        app.workshop.clone().plan_run(&request)
     };
-    start(app, &headers, &body, plan, |app, plan| app.engine.execute(plan)).await
+    start(app, &headers, &body, plan, |_, job| job()).await
 }
 
 async fn attack(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
     let plan = |app: &App, request: RaidRequest| {
-        app.engine.reload()?;
-        app.engine.plan_raid(&request)
+        app.workshop.reload()?;
+        app.workshop.clone().plan_attack(&request)
     };
-    start(app, &headers, &body, plan, |app, raid| app.engine.execute_raid(raid)).await
+    start(app, &headers, &body, plan, |_, job| job()).await
 }
 
 /// Builds a release and shows what it would change. This never writes in production.
 async fn rehearse(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
-    let plan = |app: &App, wish: Wish| Ok((app.pad.start()?, wish));
-    start(app, &headers, &body, plan, |app, (shift, wish)| app.pad.rehearse(shift, &wish, What::Deploy)).await
+    let plan = |app: &App, wish: Wish| Ok((app.pad()?.start()?, wish));
+    start(app, &headers, &body, plan, |app, (shift, wish)| app.pad()?.rehearse(shift, &wish, What::Deploy)).await
 }
 
 #[derive(Deserialize)]
@@ -340,7 +323,7 @@ struct LaunchRequest {
 /// Puts the release in production, and answers when it's there.
 async fn launch(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
     match asked::<LaunchRequest>(&headers, &body) {
-        Ok(ask) => answer(app, move |app| app.pad.launch(app.pad.start()?, &ask.id, &ask.name)).await,
+        Ok(ask) => answer(app, move |app| app.pad()?.launch(app.pad()?.start()?, &ask.id, &ask.name)).await,
         Err(refused) => *refused,
     }
 }
@@ -358,7 +341,7 @@ struct UndoRequest {
 /// Takes back the last release, and answers when that's done.
 async fn undo(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
     match asked::<UndoRequest>(&headers, &body) {
-        Ok(ask) => answer(app, move |app| app.pad.undo(app.pad.start()?, &ask.target, &ask.id, &ask.name)).await,
+        Ok(ask) => answer(app, move |app| app.pad()?.undo(app.pad()?.start()?, &ask.target, &ask.id, &ask.name)).await,
         Err(refused) => *refused,
     }
 }
@@ -366,8 +349,9 @@ async fn undo(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> 
 /// Throws away the release that's on the launch pad.
 async fn clear(State(app): State<Arc<App>>) -> Response {
     answer(app, |app| {
-        let _shift = app.pad.start()?;
-        app.pad.discard();
+        let pad = app.pad()?;
+        let _shift = pad.start()?;
+        pad.discard();
         Ok(json!({"cleared": true}))
     })
     .await
@@ -403,7 +387,7 @@ async fn start<Asked: DeserializeOwned + Send + 'static, Plan: Send + 'static, D
                 && !error.is::<Stopped>()
             {
                 eprintln!("That didn't work: {error:#}");
-                app.engine.publish(json!({"type": "trouble", "message": format!("{error:#}")}));
+                app.workshop.publish(json!({"type": "trouble", "message": format!("{error:#}")}));
             }
         });
         anyhow::Ok(())
@@ -432,7 +416,7 @@ async fn enter(State(app): State<Arc<App>>, Json(entry): Json<Entry>) -> Respons
 
 async fn stop(State(app): State<Arc<App>>) -> Response {
     answer(app, |app| {
-        app.engine.stop();
+        app.workshop.stop();
         Ok(json!({"stopped": true}))
     })
     .await
@@ -441,32 +425,40 @@ async fn stop(State(app): State<Arc<App>>) -> Response {
 /// Rebuilds the world when files in the project change.
 pub fn watch(app: Arc<App>) {
     thread::spawn(move || {
-        let engine = &app.engine;
-        let mut known = signature(&engine.root);
+        let workshop = &app.workshop;
+        let mut known = signature(&workshop.root, &workshop.sources());
         loop {
             thread::sleep(Duration::from_millis(700));
-            app.pad.tidy();
-            let current = signature(&engine.root);
+            if let Some(pad) = &app.pad {
+                pad.tidy();
+            }
+            let current = signature(&workshop.root, &workshop.sources());
             if current == known {
                 continue;
             }
-            app.pad.project_changed();
-            match engine.reload() {
+            if let Some(pad) = &app.pad {
+                pad.project_changed();
+            }
+            match workshop.reload() {
                 Ok(true) => known = current,
                 // A run is using the old version. Try again when it's done.
                 Ok(false) => {}
                 Err(error) => {
                     known = current;
-                    engine.publish(json!({"type": "trouble", "message": format!("{error:#}")}));
+                    workshop.publish(json!({"type": "trouble", "message": format!("{error:#}")}));
                 }
             }
         }
     });
 }
 
-fn signature(root: &Path) -> Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
+fn signature(root: &Path, more: &[PathBuf]) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
     let skip = ["target", "dbt_packages", "logs", "node_modules", "venv"];
-    WalkDir::new(root)
+    let about = |path: PathBuf| {
+        let meta = path.metadata().ok()?;
+        Some((path, meta.len(), meta.modified().ok()))
+    };
+    let usual = WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
@@ -475,9 +467,6 @@ fn signature(root: &Path) -> Vec<(std::path::PathBuf, u64, Option<std::time::Sys
         })
         .flatten()
         .filter(|e| matches!(e.path().extension().and_then(|x| x.to_str()), Some("sql" | "yml" | "yaml" | "csv" | "py")))
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            Some((e.into_path(), meta.len(), meta.modified().ok()))
-        })
-        .collect()
+        .map(walkdir::DirEntry::into_path);
+    usual.chain(more.iter().cloned()).filter_map(about).collect()
 }

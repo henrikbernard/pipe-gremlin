@@ -4,7 +4,10 @@
 
 use std::{fs, path::Path};
 
-use gremlin::engine::{Engine, NodeState, RunRequest, RunState};
+use gremlin::{
+    engine::Engine,
+    floor::{Factory, NodeState, RunRequest, RunState},
+};
 use tempfile::TempDir;
 
 pub fn project(files: &[(&str, &str)]) -> TempDir {

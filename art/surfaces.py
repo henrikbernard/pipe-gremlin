@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import bpy
 
 #: The colours of the world, the same as in world/src/scene/palette.ts.
-CREAM, BOTTLE, RUST, MUSTARD, SLATE, TEAL = 0xE9DFC3, 0x2C5F4C, 0xB04E2B, 0xCF9A2F, 0x41587D, 0x3C8089
+CREAM, BOTTLE, RUST, MUSTARD, SLATE, TEAL, WINE = 0xE9DFC3, 0x2C5F4C, 0xB04E2B, 0xCF9A2F, 0x41587D, 0x3C8089, 0x7E2F3C
 STEEL, IRON, RUBBER, BRASS, HIVIS, CONCRETE = 0x9AA29D, 0x3C4341, 0x2B2F2E, 0xC7973F, 0xF26A2B, 0xA6A293
 
 Number = "Value | float"
@@ -308,6 +308,7 @@ SURFACES: dict[str, Callable[[Graph], Look]] = {
     "mustard": paint(MUSTARD),
     "slate": paint(SLATE),
     "teal": paint(TEAL),
+    "wine": paint(WINE),
     "orange": paint(HIVIS, wear=0.45),
     "white": paint(0xF4F1E6, wear=0.4),
     "black": paint(0x23282A, wear=0.4),

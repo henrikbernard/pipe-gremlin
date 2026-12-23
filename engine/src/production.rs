@@ -20,7 +20,7 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    engine::Shift,
+    floor::Shift,
     jinja::{Relation, quote_ident, quote_text},
     project::{DRAFT, JOURNAL, Profile, RELEASE, SAVED, leads_to},
     warehouse::{
@@ -1697,14 +1697,14 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let file = dir.path().join("large");
         fs::write(&file, "x").unwrap();
-        let shifts = crate::engine::Shifts::default();
+        let shifts = crate::floor::Shifts::default();
         let shift = shifts.start(true).unwrap();
         assert_eq!(hash_file(&file, &shift).unwrap(), hex(&Sha256::digest("x")));
         let stopping = std::thread::spawn(move || shifts.stop());
         while !shift.cancelled() {
             std::thread::yield_now();
         }
-        assert!(hash_file(&file, &shift).unwrap_err().is::<crate::engine::Stopped>());
+        assert!(hash_file(&file, &shift).unwrap_err().is::<crate::floor::Stopped>());
         drop(shift);
         assert!(stopping.join().unwrap());
     }

@@ -1,10 +1,10 @@
 # Pipe Gremlin
 
-This repository holds two versions: [the rebuild](#the-rebuild), where you walk around inside your own dbt project, and [the Python app](#the-python-app) it will replace.
+This repository holds two versions: [the rebuild](#the-rebuild), where you walk around inside your own data pipeline, and [the Python app](#the-python-app) it will replace.
 
 ## The rebuild
 
-Your dbt project becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
+Your data pipeline becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. It works with dbt projects on DuckDB, and with [your own scripts on Postgres](#without-dbt). You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
 
 ![A dbt project as a factory. The gremlin stands next to a table with a red lamp and says that 51 of its rows have a station_id that matches nothing.](docs/world.webp)
 
@@ -12,7 +12,7 @@ You need [Rust](https://rustup.rs) 1.90 or newer, Node.js 22 and a C++ compiler.
 
 ```bash
 make open                                  # builds everything and opens the example
-engine/target/release/gremlin open <path>  # opens your own dbt project
+engine/target/release/gremlin open <path>  # opens your own project
 ```
 
 The [example](examples/harbour-bikes/README.md) has a mistake in its data for you to find and fix.
@@ -20,7 +20,7 @@ The [example](examples/harbour-bikes/README.md) has a mistake in its data for yo
 | Key | |
 | --- | --- |
 | `W` `A` `S` `D` or arrows | Walk. Hold `Shift` to run |
-| `E` | Look inside the machine next to you: rows, checks, SQL and columns |
+| `E` | Look inside the machine next to you: rows, checks, code and columns |
 | `R` | Run the factory, or stop it |
 | `G` | Ask the gremlin for the next problem |
 | `X` | At raw data: let the gremlin break a copy, or see what got through |
@@ -61,13 +61,21 @@ After you change a table, run the factory again before you attack it. The result
 
 `prod` is an output in your `profiles.yml`. For now it has to be a DuckDB file. [Deploying to production](docs/deploying.md) says what stops a release, how far you can go back, and what Gremlin can't do yet.
 
+### Without dbt
+
+Is your pipeline a pile of Python and SQL that fills tables in Postgres? Describe its steps in a small file called `gremlin.yml`. Gremlin then runs your own commands in a database that it can throw away, and asks Postgres what every step read and wrote. That's how it knows which machines there are and which belts go where. You don't have to change your code, as long as it gets its connection from a setting.
+
+[A pipeline of your own code](docs/custom-code.md) says how. [Harbour Café](examples/harbour-cafe/README.md) is an example, from SQL Server by way of bronze and silver to views in `marts`. The gremlin's attacks and the launch pad only work for dbt projects so far. They're [next](docs/postgres.md).
+
 ### What happens to your data
+
+This is about dbt projects. For your own code, [it's in the guide](docs/custom-code.md#your-databases-stay-the-way-they-are).
 
 Gremlin runs your project on DuckDB and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in two more databases in that folder, which are deleted afterwards.
 
 Only a release that you confirm, an undo or a refresh changes production. That also gives it a small extra schema, `gremlin`, with the list of releases.
 
-### What it understands
+### What it understands of dbt
 
 Models (view, table, incremental with `append`, `delete+insert` or a plain `merge`, ephemeral), seeds, sources, exposures, your own macros, variables, and generic and singular tests with `where` and `severity`. It says so when a project uses something it can't run yet: dbt packages, snapshots, Python models, hooks, unit tests, some incremental settings, or a warehouse other than DuckDB. Where dbt refuses something, so does Gremlin: a green factory should also be green in production.
 

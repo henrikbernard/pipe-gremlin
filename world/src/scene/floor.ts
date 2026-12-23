@@ -12,6 +12,7 @@ import { Belts, makeBelt } from "./belts";
 import { Crowd, type Copy } from "./crowd";
 import { COLORS, LAMPS, ORES } from "./palette";
 import { seeded } from "./random";
+import { Zones } from "./zones";
 
 const GATE_X = MACHINE / 2 + 1.1;
 /** How far apart belts come in at a loading dock. The dock has one piece for each of them. */
@@ -42,6 +43,7 @@ export class Floor {
   private readonly checks: { node: string; check: string }[] = [];
   private readonly glows: Sprites;
   private readonly smoke = new Smoke(180);
+  private readonly zones: Zones;
   private smokeClock = 0;
   private readonly random = seeded(11);
   private readonly m = new THREE.Matrix4();
@@ -96,8 +98,11 @@ export class Floor {
 
     this.ores = this.oreColors(project);
     this.addOre(all, models);
-    this.belts = new Belts(layout.belts.map((path) => makeBelt(path, this.ores.get(path.from)!)), models);
-    this.group.add(this.belts.group, this.glows.mesh, this.smoke.sprites.mesh);
+    // What comes out of another system is on its way to a table, so it looks like that table.
+    const ore = ({ from, to }: { from: string; to: string }) => this.ores.get(this.placed.get(from)!.node.kind === "origin" ? to : from)!;
+    this.belts = new Belts(layout.belts.map((path) => makeBelt(path, ore(path))), models);
+    this.zones = new Zones(layout.zones);
+    this.group.add(this.zones.group, this.belts.group, this.glows.mesh, this.smoke.sprites.mesh);
   }
 
   private stand(models: Models, name: string, copies: Copy[], shadows = true): void {
@@ -120,9 +125,10 @@ export class Floor {
   private oreColors(project: Project): Map<string, THREE.Color[]> {
     const colors = new Map<string, THREE.Color[]>();
     let next = 0;
+    // Another system can fill many tables, and each of those is raw data of its own.
     for (const node of project.nodes) {
       const mixed = new Set(node.parents.flatMap((p) => colors.get(p) ?? []));
-      if (mixed.size === 0) mixed.add(new THREE.Color(ORES[next++ % ORES.length]!));
+      if (mixed.size === 0 && node.kind !== "origin") mixed.add(new THREE.Color(ORES[next++ % ORES.length]!));
       colors.set(node.id, [...mixed]);
     }
     return colors;
@@ -190,7 +196,10 @@ export class Floor {
       const exists = state?.status === "built" || state?.status === "changed";
       const { node } = this.placed.get(belt.path.from)!;
       const stopped = healthOf(node, state) === "bad";
-      belt.flow = exists && !stopped ? flowOf(state.rows) : null;
+      // Nobody counts rows in another system, but what arrived is known. A step only has what's in its tables.
+      const rows = node.kind === "origin" ? states[belt.path.to]?.rows : state?.rows;
+      const counted = rows != null || (node.kind !== "origin" && node.kind !== "step");
+      belt.flow = exists && !stopped && counted ? flowOf(rows ?? null) : null;
     }
     this.belts.refresh();
   }
@@ -235,7 +244,7 @@ export class Floor {
 
   dispose(): void {
     this.belts.dispose();
-    [...this.crowds, ...this.rest, this.glows, this.smoke, ...this.owned].forEach((thing) => thing.dispose());
+    [...this.crowds, ...this.rest, this.glows, this.smoke, this.zones, ...this.owned].forEach((thing) => thing.dispose());
     this.group.removeFromParent();
   }
 }

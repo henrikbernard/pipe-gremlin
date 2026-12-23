@@ -1,7 +1,7 @@
 // The launch pad's panel: where a release goes, what it would change, and the word that lets it go.
 import { api, type Entry, type Pad, type Project, type ProjectNode, type Release, type Run, type Target, type Wish } from "../api";
 import { count } from "../flow";
-import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, STAGE_TEXT, summary, waitingText, working } from "../launch";
+import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, stageText, summary, waitingText, working } from "../launch";
 import { cargoParts, examplesOf, type Examples } from "./cargo";
 import { h } from "./dom";
 import { note, recipe, swap } from "./parts";
@@ -118,6 +118,7 @@ export class LaunchPanel {
 
   /** profiles.yml can change at any moment, so this looks every time you come here. */
   private async look(): Promise<void> {
+    if (this.view.pad.closed) return;
     try {
       this.targets = await api.targets();
     } catch (error) {
@@ -159,7 +160,7 @@ export class LaunchPanel {
   private draw(): void {
     const { pad } = this.view;
     this.drawHead();
-    const body = working(pad) ? this.steps() : pad.stage === "ready" ? this.manifest() : pad.stage === "empty" ? [...this.outcome(), ...this.departures()] : this.outcome();
+    const body = pad.closed ? [note(pad.closed)] : working(pad) ? this.steps() : pad.stage === "ready" ? this.manifest() : pad.stage === "empty" ? [...this.outcome(), ...this.departures()] : this.outcome();
     const waiting = waitingText(pad);
     swap(this.body, ...(waiting ? [h("p", { class: "result", "data-status": "running" }, waiting)] : []), ...body);
     const foot = this.footer();
@@ -181,7 +182,7 @@ export class LaunchPanel {
         h("div", {}, h("p", { class: "kind" }, "Launch pad"), h("h2", {}, going ? `Release for ${pad.target}` : "Take it to production")),
         h("button", { class: "plain close", "aria-label": "Close", title: "Close (Esc)", onclick: () => this.close() }, "✕"),
       ),
-      h("p", { class: "state", "data-health": padHealth(pad) }, h("span", { class: "dot" }), h("strong", {}, STAGE_TEXT[pad.stage])),
+      h("p", { class: "state", "data-health": padHealth(pad) }, h("span", { class: "dot" }), h("strong", {}, stageText(pad))),
       ...(facts.length ? [h("p", { class: "hint" }, facts.join(" · "))] : []),
       ...(pad.id ? [h("div", { class: "actions" }, h("button", { onclick: () => this.events.onFloor(!shown) }, shown ? "Back to the workshop" : "Show this release on the map"))] : []),
     );

@@ -3,6 +3,17 @@
 export interface GraphNode {
   id: string;
   parents: string[];
+  /** Machines with the same one stand together, such as everything in one schema. */
+  group?: string | null;
+}
+
+/** An area of the floor with a name. */
+export interface Zone {
+  name: string;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
 }
 
 export interface Spot {
@@ -27,6 +38,7 @@ export interface BeltPath {
 export interface Layout {
   spots: Map<string, Spot>;
   belts: BeltPath[];
+  zones: Zone[];
   /** The middle of the launch pad, past the end of the factory. */
   pad: { x: number; z: number };
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
@@ -56,13 +68,71 @@ interface Cell {
 }
 
 export function arrange(nodes: GraphNode[]): Layout {
-  const columns = buildColumns(nodes);
+  const stages = findStages(nodes);
+  const columns = buildColumns(nodes, stages);
   order(columns);
   place(columns);
-  return route(nodes, columns);
+  return route(nodes, columns, stages?.names ?? []);
 }
 
-function buildColumns(nodes: GraphNode[]): Cell[][] {
+/** What comes after what, for whole groups instead of single machines. */
+interface Stages {
+  /** The layer of every machine. */
+  layer: Map<string, number>;
+  /** The groups next to each other in every stage. */
+  names: string[][];
+}
+
+/** Gives every group columns of its own, in the order in which data goes through them. Null when there are no
+ * groups, or when data goes back and forth between them. */
+function findStages(nodes: GraphNode[]): Stages | null {
+  const groupOf = new Map(nodes.map((n) => [n.id, n.group ?? null]));
+  const groups = [...new Set(nodes.flatMap((n) => n.group ?? []))];
+  if (groups.length < 2) return null;
+  const stage = new Map(groups.map((g) => [g, 0]));
+  let moved = true;
+  for (let round = 0; moved; round++) {
+    // Only a circle takes more rounds than there are groups.
+    if (round > groups.length) return null;
+    moved = false;
+    for (const { group, parents } of nodes) {
+      for (const from of parents.map((p) => groupOf.get(p))) {
+        if (!group || !from || from === group || stage.get(group)! > stage.get(from)!) continue;
+        stage.set(group, stage.get(from)! + 1);
+        moved = true;
+      }
+    }
+  }
+  const last = Math.max(...stage.values());
+  const names = Array.from({ length: last + 1 }, (_, s) => groups.filter((g) => stage.get(g) === s));
+  // Whatever has no group and comes from nowhere stands in front of everything else.
+  const before = nodes.some((n) => !n.group && !n.parents.some((p) => groupOf.has(p))) ? 1 : 0;
+  // Whatever has no group and is the end of a line, such as a step that writes a file, stands behind everything
+  // else. Otherwise it would look like a part of the area that it's in.
+  const past = new Set<string>();
+  for (const node of nodes) if (node.group || node.parents.some((p) => past.has(p))) past.add(node.id);
+  const leads = new Set<string>();
+  for (const node of [...nodes].reverse()) if (node.group || leads.has(node.id)) for (const p of node.parents) leads.add(p);
+  const outside = new Set(nodes.filter((n) => !n.group && past.has(n.id) && !leads.has(n.id)).map((n) => n.id));
+  const layer = new Map<string, number>();
+  moved = true;
+  for (let round = 0; moved; round++) {
+    if (round > nodes.length + groups.length) return null;
+    moved = false;
+    const ends = names.map((_, s) => Math.max(-1, ...nodes.flatMap((n) => (n.group && stage.get(n.group) === s ? (layer.get(n.id) ?? -1) : []))));
+    for (const node of nodes) {
+      const behind = node.group ? ends.slice(0, stage.get(node.group)!) : outside.has(node.id) ? ends : [];
+      const start = Math.max(node.group ? before : 0, ...behind.map((end) => end + 1));
+      const at = Math.max(start, ...node.parents.flatMap((p) => (layer.has(p) ? layer.get(p)! + 1 : [])));
+      if (layer.get(node.id) === at) continue;
+      layer.set(node.id, at);
+      moved = true;
+    }
+  }
+  return { layer, names };
+}
+
+function buildColumns(nodes: GraphNode[], stages: Stages | null): Cell[][] {
   const known = new Set(nodes.map((n) => n.id));
   const children = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
   const layer = new Map<string, number>();
@@ -70,10 +140,10 @@ function buildColumns(nodes: GraphNode[]): Cell[][] {
   for (const node of nodes) {
     const parents = node.parents.filter((p) => known.has(p));
     parents.forEach((p) => children.get(p)!.push(node.id));
-    layer.set(node.id, Math.max(-1, ...parents.map((p) => layer.get(p) ?? 0)) + 1);
+    layer.set(node.id, stages?.layer.get(node.id) ?? Math.max(-1, ...parents.map((p) => layer.get(p) ?? 0)) + 1);
   }
   // Raw data stands right in front of the first machine that uses it.
-  for (const node of nodes) {
+  for (const node of stages ? [] : nodes) {
     const users = children.get(node.id)!;
     if (node.parents.length === 0 && users.length > 0) {
       layer.set(node.id, Math.min(...users.map((c) => layer.get(c)!)) - 1);
@@ -210,7 +280,7 @@ interface Trunk {
   track: number;
 }
 
-function route(nodes: GraphNode[], columns: Cell[][]): Layout {
+function route(nodes: GraphNode[], columns: Cell[][], stages: string[][]): Layout {
   const ports = new Map<Cell, Map<Cell, number>>();
   for (const cell of columns.flat()) {
     const into = [...cell.into].sort((a, b) => a.z - b.z);
@@ -271,7 +341,20 @@ function route(nodes: GraphNode[], columns: Cell[][]): Layout {
   // Level with the end of the line, and far enough away for a rocket.
   const last = all.filter((s) => s.x === maxX).map((s) => s.z);
   const pad = { x: maxX! + PAD + 10, z: last.length ? mean(last) : 0 };
-  return { spots, belts, pad, bounds: { minX: minX!, maxX: pad.x + PAD, minZ: Math.min(minZ!, pad.z - PAD), maxZ: Math.max(maxZ!, pad.z + PAD) } };
+  const groupOf = new Map(nodes.map((n) => [n.id, n.group]));
+  const zones = stages.flatMap((names): Zone[] => {
+    const mine = all.filter((s) => names.includes(groupOf.get(s.id) ?? ""));
+    if (!mine.length) return [];
+    const [from, to] = span(mine.map((s) => s.x));
+    // The gate behind a machine still belongs to it.
+    const name = names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ");
+    return [{ name, minX: from! - MACHINE / 2 - 1.3, maxX: to! + MACHINE / 2 + 2.2, minZ: minZ! - 4.6, maxZ: maxZ! + 8.6 }];
+  });
+  const far = (pick: (zone: Zone) => number) => zones.map(pick);
+  return {
+    spots, belts, zones, pad,
+    bounds: { minX: minX!, maxX: pad.x + PAD, minZ: Math.min(minZ!, pad.z - PAD, ...far((z) => z.minZ)), maxZ: Math.max(maxZ!, pad.z + PAD, ...far((z) => z.maxZ)) },
+  };
 }
 
 /** Gives every belt that changes height its own lane, so belts from different machines never share one. */

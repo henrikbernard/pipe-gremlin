@@ -21,7 +21,8 @@ use tokio::sync::broadcast;
 
 use crate::{
     attack::{self, Outcome},
-    engine::{CheckStatus, Engine, Events, NodeState, RaidRequest, RunRequest, Shift, Shifts, Status, Stopped, guarded},
+    engine::Engine,
+    floor::{CheckStatus, Events, NodeState, RaidRequest, RunRequest, Shift, Shifts, Status, Stopped, guarded},
     jinja::{Relation, quote_ident},
     production::{self, BEFORE, Entry, Goal, Outdated, Past, Place, Record, Shape, Step, Swap, UNTOUCHED, What, place, title},
     project::{JOURNAL, Kind, Node, Profile, Project, RELEASE, Site, leads_to},
@@ -116,6 +117,8 @@ pub struct Hole {
 /// Everything there is to know about the release that's on the pad.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct State {
+    /// Why nothing can be released here at all.
+    pub closed: Option<String>,
     pub stage: Stage,
     /// Stands for this one rehearsal. A confirmation is only good for this one.
     pub id: String,
@@ -240,7 +243,7 @@ impl Drop for Room {
     }
 }
 
-fn new_id() -> Result<String> {
+pub fn new_id() -> Result<String> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|e| anyhow!("No secure random numbers: {e}"))?;
     Ok(production::hex(&bytes))

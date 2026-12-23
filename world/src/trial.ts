@@ -16,7 +16,7 @@ export const OUTCOME_TEXT: Record<Outcome, string> = {
 
 /** Only raw data comes from outside, and breaking it only shows something if it's used. */
 export function attackable(project: Project, node: ProjectNode): boolean {
-  return (node.kind === "source" || node.kind === "seed") && !node.error && project.nodes.some((n) => n.parents.includes(node.id));
+  return node.breakable && !node.error && project.nodes.some((n) => n.parents.includes(node.id));
 }
 
 /** How a machine is doing in this trial. Null when the attack doesn't change anything about it. */

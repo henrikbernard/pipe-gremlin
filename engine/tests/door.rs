@@ -28,7 +28,7 @@ fn app() -> (tempfile::TempDir, Router) {
     let engine = Arc::new(Engine::open(dir.path()).unwrap());
     let pad = Arc::new(Pad::beside(&engine));
     let ticket = Mutex::new(Some("ticket".into()));
-    (dir, router(Arc::new(App { engine, pad, key: "secret".into(), ticket, address: HOST.parse().unwrap() })))
+    (dir, router(Arc::new(App { workshop: engine, pad: Some(pad), key: "secret".into(), ticket, address: HOST.parse().unwrap() })))
 }
 
 async fn send(app: &Router, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (StatusCode, axum::http::HeaderMap, String) {
@@ -55,14 +55,14 @@ const JSON: (&str, &str) = ("content-type", "application/json");
 #[tokio::test]
 async fn only_the_key_opens_the_door() {
     let (_dir, app) = app();
-    let sql = "/api/sql?node=model.a";
+    let sql = "/api/code?node=model.a";
     assert_eq!(send(&app, "GET", sql, &[HERE, KEY], "").await.0, StatusCode::OK);
     for wrong in ["Bearer secre", "Bearer secret2", "Bearer ", "secret", "Bearer ticket"] {
         assert_eq!(send(&app, "GET", sql, &[HERE, ("authorization", wrong)], "").await.0, StatusCode::UNAUTHORIZED);
     }
     // Never by cookie or address: browsers share cookies between ports, and addresses end up in histories.
     assert_eq!(send(&app, "GET", sql, &[HERE, ("cookie", "key=secret; gremlin_4747=secret")], "").await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(send(&app, "GET", "/api/sql?node=model.a&key=secret", &[HERE], "").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, "GET", "/api/code?node=model.a&key=secret", &[HERE], "").await.0, StatusCode::UNAUTHORIZED);
     for path in [
         "/api/events",
         "/api/rows?node=model.a",
@@ -100,8 +100,8 @@ async fn other_websites_are_kept_out() {
     let here = ("origin", "http://127.0.0.1:4747");
     let cases = [
         // DNS rebinding: a website that points its own name at this computer.
-        ("GET", "/api/sql?node=model.a", vec![("host", "evil.example:4747"), KEY]),
-        ("GET", "/api/sql?node=model.a", vec![KEY]),
+        ("GET", "/api/code?node=model.a", vec![("host", "evil.example:4747"), KEY]),
+        ("GET", "/api/code?node=model.a", vec![KEY]),
         // Another page, also one on a different local port.
         ("POST", "/api/run", vec![HERE, KEY, JSON, ("origin", "https://evil.example")]),
         ("POST", "/api/run", vec![HERE, KEY, JSON, ("origin", "http://127.0.0.1:3000")]),
@@ -130,7 +130,7 @@ async fn a_run_uses_what_is_on_disk_right_now() {
     fs::remove_file(dir.path().join("models/bad.yml")).unwrap();
     fs::write(dir.path().join("models/a.sql"), "select 2 as x").unwrap();
     assert_eq!(send(&app, "POST", "/api/run", &headers, "{}").await.0, StatusCode::ACCEPTED);
-    assert!(send(&app, "GET", "/api/sql?node=model.a", &[HERE, KEY], "").await.2.contains("select 2 as x"));
+    assert!(send(&app, "GET", "/api/code?node=model.a", &[HERE, KEY], "").await.2.contains("select 2 as x"));
     stop(&app).await;
 }
 
@@ -186,8 +186,13 @@ async fn production_only_opens_for_the_key_and_the_right_name() {
     fs::write(dir.path().join("models/a.sql"), "select 1 as x").unwrap();
     let engine = Arc::new(Engine::open(dir.path()).unwrap());
     let pad = Arc::new(Pad::beside(&engine));
-    let app =
-        router(Arc::new(App { engine, pad: pad.clone(), key: "secret".into(), ticket: Mutex::new(None), address: HOST.parse().unwrap() }));
+    let app = router(Arc::new(App {
+        workshop: engine,
+        pad: Some(pad.clone()),
+        key: "secret".into(),
+        ticket: Mutex::new(None),
+        address: HOST.parse().unwrap(),
+    }));
     let here = ("origin", "http://127.0.0.1:4747");
     let live = dir.path().join("live.duckdb");
 
@@ -257,7 +262,7 @@ async fn a_browser_that_leaves_early_does_not_block_the_factory() {
 #[tokio::test]
 async fn answers_carry_no_way_to_run_foreign_code() {
     let (_dir, app) = app();
-    let (status, headers, body) = send(&app, "GET", "/api/sql?node=model.a", &[HERE, KEY], "").await;
+    let (status, headers, body) = send(&app, "GET", "/api/code?node=model.a", &[HERE, KEY], "").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("select 1 as x"));
     let policy = headers["content-security-policy"].to_str().unwrap();

@@ -1,13 +1,13 @@
-// Looking inside a machine: its rows, SQL, columns, checks and what the gremlin did to it.
-import { api, type Cargo, type Factory, type Kind, type NodeState, type ProjectNode, type Report, type Sql } from "../api";
+// Looking inside a machine: its rows, code, columns, checks and what the gremlin did to it.
+import { api, type Cargo, type Code, type Factory, type Kind, type NodeState, type ProjectNode, type Report } from "../api";
 import { count, rowsText } from "../flow";
-import { checkText, failureText, HEALTH_TEXT, healthOf } from "../health";
+import { checkText, failureText, healthOf, healthText } from "../health";
 import { attackable, fateText } from "../trial";
 import { AttackList, type AttackEvents } from "./attacks";
 import { cargoParts, examplesOf } from "./cargo";
 import { h } from "./dom";
 import { note, rowTable, swap } from "./parts";
-import { highlight } from "./sql";
+import { highlight, highlightPython } from "./sql";
 
 export const KIND_TEXT: Record<Kind, string> = {
   source: "Raw data",
@@ -17,9 +17,11 @@ export const KIND_TEXT: Record<Kind, string> = {
   incremental: "Incremental table",
   ephemeral: "Ephemeral model",
   exposure: "Used by",
+  origin: "Another system",
+  step: "Step",
 };
 
-const TABS = ["Changes", "Rows", "Checks", "Attacks", "SQL", "Columns"] as const;
+const TABS = ["Changes", "Rows", "Checks", "Attacks", "Code", "Output", "Columns"] as const;
 export type Tab = (typeof TABS)[number];
 
 /** What's on the floor. */
@@ -83,7 +85,8 @@ export class Panel {
       const failing = ["bad", "warning"].includes(healthOf(node, states[id])) && !node.error && states[id]?.status === "built";
       const slipped = trials[id]?.reports.some((r) => r.outcome === "missed" || r.outcome === "too_late");
       const raided = run.running && run.raid === id;
-      this.tab = raided ? "Attacks" : failing ? "Checks" : slipped && this.openTabs().includes("Attacks") ? "Attacks" : this.openTabs()[0]!;
+      const crashed = states[id]?.status === "error" && this.openTabs().includes("Output");
+      this.tab = raided ? "Attacks" : failing ? "Checks" : crashed ? "Output" : slipped && this.openTabs().includes("Attacks") ? "Attacks" : this.openTabs()[0]!;
       this.attacks.unfold(null);
     }
     if (tab && this.openTabs().includes(tab)) this.tab = tab;
@@ -119,9 +122,12 @@ export class Panel {
   private openTabs(): Tab[] {
     const node = this.node!;
     if (node.kind === "exposure") return ["Checks"];
+    // There's no table to look into.
+    if (node.kind === "origin" || node.kind === "step") return ["Output", "Code"];
     const has: Partial<Record<Tab, boolean>> = {
       Changes: this.cargo() !== undefined,
-      SQL: node.kind !== "source" && node.kind !== "seed",
+      Code: node.kind !== "source" && node.kind !== "seed",
+      Output: node.makers.length > 0,
       Attacks: attackable(this.view!.project, node),
     };
     return TABS.filter((tab) => has[tab] ?? true);
@@ -175,23 +181,28 @@ export class Panel {
     ].filter((f) => f !== null);
     const children = project.nodes.filter((n) => n.parents.includes(node.id));
     const parents = node.parents.flatMap((p) => project.nodes.find((n) => n.id === p) ?? []);
-    const message = node.error ?? state?.message;
+    const all = node.error ?? state?.message;
+    // The rest of what a step said is in its output, and the reason is at the end of it.
+    const message = node.makers.length && !node.error ? all?.split("\n").slice(-5).join("\n") : all;
     const inTrial = this.watched && fateText(project, node, this.watched);
+    const steps = node.makers.map((maker) => maker.step).join(" and ");
+    const act = node.kind === "origin" ? (health === "idle" ? "Load this" : "Load again") : node.kind === "step" ? "Run this" : node.kind === "source" ? "Look again" : "Build this";
     const parts = [
       h("div", { class: "panel-title" },
         h("div", {}, h("p", { class: "kind" }, KIND_TEXT[node.kind]), h("h2", {}, node.name)),
         h("button", { class: "plain close", "aria-label": "Close", title: "Close (Esc)", onclick: () => this.close() }, "✕"),
       ),
-      h("p", { class: "state", "data-health": health }, h("span", { class: "dot" }), h("strong", {}, HEALTH_TEXT[health]), facts.length ? ` · ${facts.join(" · ")}` : ""),
+      h("p", { class: "state", "data-health": health }, h("span", { class: "dot" }), h("strong", {}, healthText(node, health)), facts.length ? ` · ${facts.join(" · ")}` : ""),
       inTrial ? h("p", { class: "in-trial" }, h("strong", {}, "In the trial: "), inTrial) : null,
       node.description ? h("p", { class: "description" }, node.description) : null,
       message ? h("pre", { class: "message" }, message) : null,
       parents.length ? this.links("Comes from", parents) : null,
       children.length ? this.links("Goes to", children) : null,
+      steps && node.kind !== "step" ? h("p", { class: "hint" }, node.kind === "origin" ? `Read by ${steps}. Gremlin keeps what that brought, so a normal run doesn't load it again.` : `Made by the ${node.makers.length > 1 ? "steps" : "step"} ${steps}`) : null,
       // A release is built once, in one go.
       release ? null : h("div", { class: "actions" },
-        h("button", { disabled: busy, onclick: () => this.events.onRun(node.id, {}) }, node.kind === "source" ? "Look again" : "Build this"),
-        children.length ? h("button", { disabled: busy, onclick: () => this.events.onRun(node.id, { downstream: true }) }, "Build this and what follows") : null,
+        h("button", { disabled: busy, title: steps ? `Runs ${steps}` : null, onclick: () => this.events.onRun(node.id, {}) }, act),
+        children.length ? h("button", { disabled: busy, onclick: () => this.events.onRun(node.id, { downstream: true }) }, `${act === "Look again" ? "Build this" : act} and what follows`) : null,
         node.kind === "incremental" ? h("button", { disabled: busy, title: "Throws away the rows collected so far and builds the table again", onclick: () => this.events.onRun(node.id, { full_refresh: true }) }, "Rebuild from scratch") : null,
       ),
     ];
@@ -219,10 +230,8 @@ export class Panel {
         return put(...cargoParts(cargo, await examplesOf(cargo, release)));
       }
       if (this.tab === "Checks") return put(...(await this.checks(node, release, state)));
-      if (this.tab === "SQL") {
-        const sql = await api.sql(node.id, release);
-        return put(...sqlView(node, sql, release !== null));
-      }
+      if (this.tab === "Code") return put(...codeView(node, await api.code(node.id, release), release !== null));
+      if (this.tab === "Output") return await this.follow(node, release, request);
       if (!built && node.kind !== "source") return put(note("There are no rows yet. Build this machine first."));
       if (this.tab === "Rows") {
         const rows = await api.rows(node.id, release);
@@ -237,9 +246,35 @@ export class Panel {
     }
   }
 
+  /** What the steps of this machine said, and what they say while they run. */
+  private async follow(node: ProjectNode, release: string | null, request: number): Promise<void> {
+    let before = "";
+    for (;;) {
+      const said = await api.output(node.id, release);
+      if (request !== this.request) return;
+      const now = JSON.stringify(said);
+      if (now !== before || !before) {
+        const old = this.content.querySelector<HTMLElement>(".output:last-of-type");
+        // Whoever scrolled up is reading something.
+        const [reading, top] = [!!old && old.scrollTop + old.clientHeight < old.scrollHeight - 8, old?.scrollTop ?? 0];
+        const parts = said.flatMap(({ label, text }) => [
+          said.length > 1 ? h("h3", {}, label) : null,
+          h("pre", { class: "sql output", tabindex: "0" }, text || "It hasn't said anything."),
+        ]);
+        this.content.replaceChildren(...(said.length ? parts.filter((part) => part !== null) : [note("What this prints shows up here the next time it runs. Gremlin doesn't keep it when you stop it.")]));
+        const last = this.content.querySelector<HTMLElement>(".output:last-of-type");
+        if (last) last.scrollTop = reading ? top : last.scrollHeight;
+        before = now;
+      }
+      if (!["queued", "running"].includes(this.view?.states[node.id]?.status ?? "")) return;
+      await new Promise((done) => setTimeout(done, 1000));
+      if (request !== this.request || this.tab !== "Output" || this.node?.id !== node.id) return;
+    }
+  }
+
   private async checks(node: ProjectNode, release: string | null, state?: NodeState): Promise<HTMLElement[]> {
     if (node.kind === "exposure") return [note("This is something outside the project that uses your data. Gremlin shows it so you can see who is affected when a machine breaks.")];
-    if (!node.checks.length) return [note("Nothing checks this data. Add tests for it in a .yml file and they show up here.")];
+    if (!node.checks.length) return [note(`Nothing checks this data. ${node.makers.length ? "Add checks for it to gremlin.yml" : "Add tests for it in a .yml file"} and they show up here.`)];
     const order = { failed: 0, error: 1, running: 2, waiting: 3, passed: 4 };
     const list = node.checks.map((check) => ({ check, result: state?.checks[check.id] ?? { status: "waiting" as const, failures: null, message: null, stops: false } }));
     list.sort((a, b) => order[a.result.status] - order[b.result.status]);
@@ -267,22 +302,30 @@ export class Panel {
   }
 }
 
-function sqlView(node: ProjectNode, sql: Sql, release: boolean): HTMLElement[] {
-  const versions: [string, string][] = [["As written", sql.written], ["As it runs", sql.compiled]];
-  if (sql.compiled_next) versions.push(["On later runs", sql.compiled_next]);
+function codeView(node: ProjectNode, parts: Code[], release: boolean): HTMLElement[] {
+  if (!parts.length) return [note("No step makes this table, so there's no code to show.")];
+  const isFile = (label: string) => /\.\w+$/.test(label);
   const code = h("pre", { class: "sql", tabindex: "0" });
-  const buttons = versions.map(([label, text], i) => h("button", { "aria-pressed": String(i === 0), onclick: () => pick(i, text) }, label));
-  const pick = (index: number, text: string) => {
-    buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(i === index)));
-    code.replaceChildren(text ? highlight(text) : "There is no SQL to show because this file has an error.");
+  const hint = h("p", { class: "hint" });
+  const pick = ({ label, text }: Code) => {
+    const plain = label === "Command" || (isFile(label) && !/\.sql$/i.test(label));
+    code.replaceChildren(!text ? "There's nothing to show, because this file has an error or is empty." : /\.py$/i.test(label) ? highlightPython(text) : plain ? h("code", {}, text) : highlight(text));
+    code.scrollTop = 0;
+    const where = label === "Command" ? "gremlin.yml" : isFile(label) ? label : node.file;
+    hint.textContent = release ? "This is the copy that this release was made from. Your files can change in the meantime."
+      : where ? `Edit ${where} in your own editor. The factory follows as soon as you save.` : "";
   };
-  pick(0, versions[0]![1]);
-  return [
-    h("div", { class: "switch" }, ...buttons),
-    code,
-    h("p", { class: "hint" }, release ? "This is the copy that this release was made from. Your files can change in the meantime."
-      : `Edit ${node.file} in your own editor. The factory follows as soon as you save.`),
-  ];
+  pick(parts[0]!);
+  // A step can run a whole folder of files.
+  if (parts.length > 4) {
+    const choose = h("select", { "aria-label": "File", onchange: () => pick(parts[choose.selectedIndex]!) }, ...parts.map(({ label }) => h("option", {}, label)));
+    return [h("div", { class: "switch" }, choose), code, hint];
+  }
+  const buttons = parts.map((part, i) => h("button", { "aria-pressed": String(i === 0), onclick: () => {
+    buttons.forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
+    pick(part);
+  } }, part.label));
+  return [h("div", { class: "switch" }, ...buttons), code, hint];
 }
 
 function columnTable(columns: (string | null)[][], node: ProjectNode): HTMLElement {

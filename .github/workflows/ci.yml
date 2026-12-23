@@ -36,8 +36,24 @@ jobs:
 
   gremlin:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: throwaway
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      GREMLIN_TEST_DB: postgresql://postgres:throwaway@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
+
+      # One of the tests runs the example project without dbt.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python3 -m pip install -r examples/harbour-cafe/requirements.txt
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

@@ -152,6 +152,7 @@ function busyMap(layout: Layout): (x: number, z: number) => boolean {
     for (let x = Math.floor(x0 / cell); x <= Math.floor(x1 / cell); x++) for (let z = Math.floor(z0 / cell); z <= Math.floor(z1 / cell); z++) busy.add(`${x},${z}`);
   };
   for (const { x, z } of layout.spots.values()) mark(x - 5, z - 5, x + 5, z + 5);
+  for (const { minX, maxX, minZ, maxZ } of layout.zones) mark(minX, minZ, maxX, maxZ);
   mark(layout.pad.x - PAD - 6, layout.pad.z - 2, layout.pad.x, layout.pad.z + 2);
   mark(layout.pad.x - PAD - 0.5, layout.pad.z - PAD - 0.5, layout.pad.x + PAD + 0.5, layout.pad.z + PAD + 0.5);
   for (const { points } of layout.belts) {

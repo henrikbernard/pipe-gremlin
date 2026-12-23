@@ -49,6 +49,17 @@ pub enum Kind {
     Ephemeral,
     /// Something outside the project that uses the data, such as a dashboard.
     Exposure,
+    /// Another system that a step brings data in from. Gremlin never goes in there itself.
+    Origin,
+    /// A step that has no table to show for it, or that hasn't run yet.
+    Step,
+}
+
+/// What fills a table, in a project with code of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Maker {
+    pub step: String,
+    pub run: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -85,6 +96,12 @@ pub struct Node {
     pub fingerprint: String,
     /// Changes whenever there is something else to read here, even if a rebuild gives the same.
     pub revision: String,
+    /// Machines with the same one stand together.
+    pub group: Option<String>,
+    /// Nothing for a dbt project.
+    pub makers: Vec<Maker>,
+    /// Whether the gremlin can break a copy of it.
+    pub breakable: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1094,7 +1111,7 @@ impl Node {
     }
 }
 
-fn blank(id: String, name: String, kind: Kind) -> Node {
+pub fn blank(id: String, name: String, kind: Kind) -> Node {
     Node {
         id,
         name,
@@ -1115,6 +1132,9 @@ fn blank(id: String, name: String, kind: Kind) -> Node {
         path: PathBuf::new(),
         fingerprint: String::new(),
         revision: String::new(),
+        group: None,
+        makers: Vec::new(),
+        breakable: matches!(kind, Kind::Source | Kind::Seed),
     }
 }
 

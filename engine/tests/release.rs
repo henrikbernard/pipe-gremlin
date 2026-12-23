@@ -17,7 +17,8 @@ use std::{
 use common::{project, run, write};
 use duckdb::Connection;
 use gremlin::{
-    engine::{Engine, RunRequest, Shifts, Stopped},
+    engine::Engine,
+    floor::{Factory, RunRequest, Shifts, Stopped},
     jinja::Relation,
     production::{self, Entry, Goal, Step, Swap, What},
     project::{Project, Site},

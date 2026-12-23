@@ -463,6 +463,7 @@ pub fn build(conn: &Connection, node: &Node, full_refresh: bool) -> Result<u64> 
     let place = &relation.sql;
     match node.kind {
         Kind::Source | Kind::Exposure => count(conn, place),
+        Kind::Origin | Kind::Step => bail!("A dbt project doesn't have these"),
         Kind::Ephemeral => count(conn, &format!("({}\n)", node.compiled)),
         Kind::View => replace(conn, relation, "VIEW", &format!("CREATE OR REPLACE VIEW {place} AS ({}\n)", node.compiled)),
         Kind::Table => replace(conn, relation, "BASE TABLE", &format!("CREATE OR REPLACE TABLE {place} AS ({}\n)", node.compiled)),

@@ -1,4 +1,4 @@
-export type Kind = "source" | "seed" | "view" | "table" | "incremental" | "ephemeral" | "exposure";
+export type Kind = "source" | "seed" | "view" | "table" | "incremental" | "ephemeral" | "exposure" | "origin" | "step";
 
 export interface Check {
   id: string;
@@ -19,6 +19,12 @@ export interface ProjectNode {
   error: string | null;
   /** Changes whenever there is something else to read here. */
   revision: string;
+  /** Machines with the same one stand together. That's the schema, for a pipeline of someone's own code. */
+  group: string | null;
+  /** The steps that make it. Empty for a dbt project. */
+  makers: { step: string; run: string }[];
+  /** Whether the gremlin can break a copy of it. */
+  breakable: boolean;
 }
 
 export interface Project {
@@ -55,6 +61,8 @@ export interface Run {
   ms: number;
   /** The raw table that the gremlin is attacking. Null for a normal run. */
   raid: string | null;
+  /** The step that's running, in a pipeline of someone's own code. */
+  now: string | null;
 }
 
 /** Something the gremlin can do to a copy of a raw table. */
@@ -191,6 +199,8 @@ export type Stage = "empty" | "building" | "comparing" | "attacking" | "ready" |
 
 /** Everything there is to know about the release that's on the launch pad. */
 export interface Pad {
+  /** Why nothing can be released here at all. */
+  closed: string | null;
   stage: Stage;
   id: string;
   target: string;
@@ -240,11 +250,10 @@ export interface Rows {
   more: boolean;
 }
 
-export interface Sql {
-  written: string;
-  compiled: string;
-  compiled_next: string | null;
-  relation: string | null;
+/** One version or file of what makes a machine, or what a program said. */
+export interface Code {
+  label: string;
+  text: string;
 }
 
 const SAVED = "gremlin-key";
@@ -299,10 +308,11 @@ const post = <T = object>(path: string, body: object) =>
 
 export const api = {
   rows: (node: string, release: string | null) => ask<Rows>(`/api/rows?${about(release, { node })}`),
-  sql: (node: string, release: string | null) => ask<Sql>(`/api/sql?${about(release, { node })}`),
+  code: (node: string, release: string | null) => ask<Code[]>(`/api/code?${about(release, { node })}`),
+  output: (node: string, release: string | null) => ask<Code[]>(`/api/output?${about(release, { node })}`),
   columns: (node: string, release: string | null) => ask<(string | null)[][]>(`/api/columns?${about(release, { node })}`),
   failures: (node: string, check: string, release: string | null) => ask<Rows>(`/api/failures?${about(release, { node, check })}`),
-  run: (options: { node?: string; downstream?: boolean; full_refresh?: boolean } = {}) => post("/api/run", options),
+  run: (options: { node?: string; downstream?: boolean; full_refresh?: boolean; load?: boolean } = {}) => post("/api/run", options),
   stop: () => post("/api/stop", {}),
   attacks: (node: string, release: string | null) => ask<Attack[]>(`/api/attacks?${about(release, { node })}`),
   evidence: (node: string, attack: string, release: string | null) => ask<Evidence>(`/api/evidence?${about(release, { node, attack })}`),

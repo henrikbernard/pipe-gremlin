@@ -1,17 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { NodeState, Project, ProjectNode, Run } from "../src/api";
 import { flowOf } from "../src/flow";
-import { healthOf, problems, remark } from "../src/health";
+import { healthOf, healthText, isOwnCode, problems, remark } from "../src/health";
 
 const check = (name: string) => ({ id: name, name, column: "bike_id" });
 const node = (id: string, more: Partial<ProjectNode> = {}): ProjectNode => ({
-  id, name: id, kind: "table", file: null, description: "", tags: [], parents: [], checks: [], columns: {}, error: null, revision: "", ...more,
+  id, name: id, kind: "table", file: null, description: "", tags: [], parents: [], checks: [], columns: {}, error: null, revision: "",
+  group: null, makers: [], breakable: false, ...more,
 });
 const built = (checks: NodeState["checks"] = {}): NodeState => ({ status: "built", rows: 5, ms: 1, finished_at: 1, message: null, checks });
 const failed = (failures: number, stops = true) => ({ status: "failed" as const, failures, message: null, stops });
 const passed = { status: "passed" as const, failures: 0, message: null, stops: false };
 const broke = (stops: boolean) => ({ status: "error" as const, failures: null, message: "x", stops });
-const idle: Run = { running: false, total: 0, done: 0, stopped: false, ms: 0, raid: null };
+const idle: Run = { running: false, total: 0, done: 0, stopped: false, ms: 0, raid: null, now: null };
 
 describe("belts", () => {
   it("shows more rows as faster, fuller belts at every size", () => {
@@ -64,5 +65,34 @@ describe("the gremlin", () => {
     const bare = { ...project, nodes: [node("a")] };
     expect(remark(bare, { a: built() }, idle).text).toContain("no checks");
     expect(remark(bare, { a: { ...built(), status: "skipped" } }, idle).text).toContain("1 machine hasn't been built");
+  });
+});
+
+describe("a pipeline of someone's own code", () => {
+  const makers = [{ step: "load", run: "python load.py" }];
+  const project = (nodes: ProjectNode[]): Project => ({ name: "p", target: "workshop", notices: [], nodes });
+
+  it("is told apart from a dbt project", () => {
+    expect(isOwnCode(project([node("a")]))).toBe(false);
+    expect(isOwnCode(project([node("origin.till", { kind: "origin", makers }), node("a", { makers })]))).toBe(true);
+  });
+
+  it("doesn't say that another system was built", () => {
+    expect(healthText(node("a", { kind: "origin" }), "good")).toBe("Loaded");
+    expect(healthText(node("a", { kind: "step" }), "idle")).toBe("Hasn't run yet");
+    expect(healthText(node("a", { kind: "origin" }), "bad")).toBe("Broken");
+    expect(healthText(node("a"), "good")).toBe("Built");
+  });
+
+  it("says that a step stopped, and not that a table can't be built", () => {
+    const wrong: NodeState = { ...built(), status: "error", message: "boom" };
+    expect(remark(project([node("a", { makers })]), { a: wrong }, idle).text).toBe("a: the step that makes it stopped with an error.");
+    expect(remark(project([node("a", { makers, kind: "step" })]), { a: wrong }, idle).text).toBe("a: it stopped with an error.");
+    expect(remark(project([node("a")]), { a: wrong }, idle).text).toBe("a: it can't be built.");
+  });
+
+  it("says which step is running", () => {
+    const run: Run = { ...idle, running: true, total: 4, done: 1, now: "silver" };
+    expect(remark(project([node("a", { makers })]), {}, run).text).toBe("Running silver. 1 of 4 done.");
   });
 });

@@ -12,7 +12,10 @@ use std::{
 
 use common::{cells, project, run, state, write};
 use duckdb::Connection;
-use gremlin::engine::{CheckStatus, Engine, RunRequest, Status};
+use gremlin::{
+    engine::Engine,
+    floor::{CheckStatus, Factory, RunRequest, Status},
+};
 use tempfile::TempDir;
 
 #[test]

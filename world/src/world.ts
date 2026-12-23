@@ -120,7 +120,7 @@ export class World {
   }
 
   setProject(project: Project, states: States, notes: Map<string, string>): void {
-    const shape = JSON.stringify(project.nodes.map((n) => [n.id, n.name, n.kind, n.parents, n.checks.map((c) => c.id)]));
+    const shape = JSON.stringify(project.nodes.map((n) => [n.id, n.name, n.kind, n.group, n.parents, n.checks.map((c) => c.id)]));
     const first = this.project === null;
     this.project = project;
     if (shape !== this.shape) {

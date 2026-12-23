@@ -132,6 +132,8 @@ SIGNS: dict[str, list[tuple[list[Flat], list[list[Flat]]]]] = {
         ([(-0.98, 0.42), (-0.4, 0.26), *circle(0, 0.0, 0.52, 12, 2.6, 0.54)[1:-1], (0.4, 0.26), (0.98, 0.42), (0.56, -0.08), *circle(0, -0.02, 0.5, 14, -0.15, -math.pi + 0.15)[1:-1], (-0.56, -0.08)], [circle(-0.2, 0.06, 0.13, 12), circle(0.2, 0.06, 0.13, 12), [(-0.26, -0.2), (0.26, -0.2), (0.14, -0.32), (-0.14, -0.32)]]),
     ],
     "exposure": [(bar(x, -0.5, x, top, 0.2), []) for x, top in ((-0.48, 0.0), (-0.16, 0.3), (0.16, 0.12), (0.48, 0.58))],
+    "origin": [(bar(-0.72, 0, 0.08, 0, 0.17), []), ([(-0.02, -0.34), (0.36, 0), (-0.02, 0.34)], []), ([(0.02, -0.66), (0.62, -0.66), (0.62, 0.66), (0.02, 0.66), (0.02, 0.5), (0.46, 0.5), (0.46, -0.5), (0.02, -0.5)], [])],
+    "step": [(bar(-0.56, 0.42, -0.1, 0.02, 0.17), []), (bar(-0.56, -0.38, -0.1, 0.02, 0.17), []), (bar(0.06, -0.42, 0.6, -0.42, 0.17), [])],
 }
 
 
@@ -535,6 +537,114 @@ def exposure(m: Model) -> None:
     m.anchor("smoke", (0.3, 3.8, -1.4))
 
 
+def flange(m: Model, at: Point, r: float, turn: Point = (0, 0, 0)) -> None:
+    """Where two pipes are bolted together."""
+    with m.at(*at, turn=turn):
+        m.lathe([(r, -0.09), (r * 1.34, -0.09), (r * 1.34, -0.01), (r * 1.28, 0), (r * 1.34, 0.01), (r * 1.34, 0.09), (r, 0.09)], (0, 0, 0), "steel", sides=24)
+        m.bolts([(math.cos(a) * r * 1.18, 0.1, math.sin(a) * r * 1.18) for a in (i * math.tau / 8 for i in range(8))], 0.045, "iron")
+
+
+def origin(m: Model) -> None:
+    """Pumps data in from another system. The thick pipe comes from somewhere that you can't see."""
+    m.box((3.7, 0.34, 4.0), (-0.25, 0.31, 0), "iron", bevel=0.06)
+    for z in (-1.45, 1.45):
+        m.box((0.6, 0.34, 1.1), (1.8, 0.31, z), "iron", bevel=0.05)
+    outlet(m)
+    # The pipe comes up through the floor at the back, and goes into the pump from the left.
+    m.lathe([(0.78, 0.46), (0.78, 0.56), (0.66, 0.66), (0.52, 0.68)], (-1.42, 0, -1.3), "concrete", sides=28)
+    m.pipe([(-1.42, 0.3, -1.3), (-1.42, 3.72, -1.3), (-1.42, 3.72, 0.1), (-1.42, 1.72, 0.1), (-0.7, 1.72, 0.1)], 0.42, "wine", bend=0.62, sides=24)
+    flange(m, (-1.42, 1.15, -1.3), 0.42)
+    flange(m, (-1.42, 2.55, -1.3), 0.42)
+    flange(m, (-1.42, 2.72, 0.1), 0.42)
+    for y in (1.75, 1.95):
+        m.ring(0.43, 0.035, (-1.42, y, -1.3), "orange enamel", sides=24, around=6)
+    # The pump: a big round house on two saddles.
+    for x in (-0.42, 0.72):
+        m.plate([(-1.05, 0), (1.05, 0), (0.92, 0.95), (-0.92, 0.95)], 0.26, (x, 0.46, 0.1), "iron", axis="x", bevel=0.04)
+    m.lathe([(0, -1.0), (0.66, -1.0), (0.98, -0.86), (1.16, -0.62), (1.2, -0.4), (1.2, 0.5), (1.16, 0.72), (0.98, 0.94), (0.6, 1.06), (0, 1.06)], (0.12, 1.72, 0.1), "wine", axis="x", sides=40)
+    for x in (-0.42, 0.72):
+        m.lathe([(1.2, -0.11), (1.28, -0.1), (1.28, 0.1), (1.2, 0.11)], (x, 1.72, 0.1), "steel", axis="x", sides=40)
+    m.lathe([(1.2, -0.16), (1.225, -0.15), (1.225, 0.15), (1.2, 0.16)], (0.15, 1.72, 0.1), "enamel", axis="x", sides=40)
+    m.plate([(-0.5, 0), (0.62, 0), (0.62, 0.72), (0.2, 1.3), (-0.5, 1.3)], 1.5, (1.0, 0.46, 0), "wine", bevel=0.06)
+    # A flywheel at the front keeps it going.
+    m.cyl(0.32, 0.3, (0.14, 1.72, 1.36), "iron", axis="z", bevel=0.05, sides=20)
+    with m.node("wheel", at=(0.14, 1.72, 1.66), axis="z", turns=-1.4):
+        m.lathe([(0.8, -0.09), (0.96, -0.09), (0.98, -0.05), (0.98, 0.05), (0.96, 0.09), (0.8, 0.09), (0.78, 0.05), (0.78, -0.05), (0.8, -0.09)], (0, 0, 0), "orange", axis="z", sides=40)
+        for i in range(5):
+            a = i * math.tau / 5
+            m.box((0.68, 0.13, 0.07), (math.cos(a) * 0.46, math.sin(a) * 0.46, 0), "orange", turn=(0, 0, a), bevel=0.02, like="spoke")
+        m.cyl(0.17, 0.3, (0, 0, 0.02), "brass", axis="z", bevel=0.04, sides=18)
+    # On top: how much comes in, and a wheel to close it.
+    m.cyl(0.26, 0.24, (0.15, 2.98, 0.1), "steel", bevel=0.04, sides=20)
+    m.box((1.02, 0.62, 0.42), (0.15, 3.38, 0.1), "iron", bevel=0.07)
+    gauge(m, (-0.1, 3.4, 0.3), 0.19, 0.7)
+    gauge(m, (0.4, 3.4, 0.3), 0.19, 0.45)
+    m.cyl(0.07, 0.5, (-1.42, 4.3, -0.6), "steel", bevel=0.01, sides=10)
+    m.cyl(0.2, 0.16, (-1.42, 4.14, -0.6), "iron", bevel=0.04, sides=16)
+    m.ring(0.4, 0.05, (-1.42, 4.52, -0.6), "yellow enamel", sides=28, around=8)
+    for i in range(3):
+        a = i * math.tau / 3 + 0.4
+        m.pipe([(-1.42, 4.52, -0.6), (-1.42 + math.cos(a) * 0.4, 4.52, -0.6 + math.sin(a) * 0.4)], 0.035, "yellow enamel", sides=6, caps=False)
+    # The motor behind it.
+    m.box((1.5, 0.3, 0.9), (0.35, 0.6, -1.42), "steel", bevel=0.04)
+    m.lathe([(0, -0.62), (0.4, -0.62), (0.46, -0.54), (0.46, 0.5), (0.36, 0.62), (0, 0.62)], (0.35, 1.2, -1.42), "wine", axis="x", sides=26)
+    for i in range(7):
+        m.ring(0.47, 0.03, (-0.02 + i * 0.12, 1.2, -1.42), "wine", axis="x", sides=26, around=5)
+    m.pipe([(0.35, 1.6, -1.42), (0.35, 2.25, -1.42), (0.35, 2.55, -0.95)], 0.08, "copper", bend=0.25)
+    chimney(m, (1.3, 0.46, -1.55), 0.14, 2.5)
+    sign(m, "origin", (-1.5, 1.05, 1.5), r=0.38, turn=(0.85, 0, 0))
+    m.box((0.12, 0.62, 0.12), (-1.5, 0.74, 1.42), "iron", bevel=0.02)
+    m.pipe([(1.55, 0.4, 1.7), (1.55, 1.9, 1.7)], 0.06, "iron", sides=8)
+    beacon(m, (1.55, 1.86, 1.7))
+    m.anchor("smoke", (1.3, 3.05, -1.55))
+
+
+def step(m: Model) -> None:
+    """Runs somebody's own code. It reads that from a tape, because it's that kind of factory."""
+    frame(m)
+    intake(m, "cream")
+    outlet(m)
+    m.box((3.0, 1.25, 3.5), (0, 1.2, 0), "cream", round=0.2, bevel=0.06)
+    m.box((3.12, 0.14, 3.62), (0, 1.88, 0), "steel", round=0.24, bevel=0.04)
+    # The cabinet with the reels stands at the back.
+    m.box((2.7, 2.0, 1.1), (0, 2.92, -0.95), "cream", round=0.14, bevel=0.06)
+    m.box((2.42, 1.5, 0.08), (0, 3.06, -0.4), "black enamel", bevel=0.03)
+    m.box((2.86, 0.14, 1.26), (0, 3.98, -0.95), "steel", bevel=0.05)
+    m.bolts([(x, y, -0.35) for x in (-1.1, 1.1) for y in (2.42, 3.7)], 0.04, "brass", axis="z")
+    for name, x, turns in (("reel left", -0.58, 1.1), ("reel right", 0.58, 1.1)):
+        m.cyl(0.11, 0.18, (x, 3.2, -0.29), "iron", axis="z", bevel=0.02, sides=14)
+        with m.node(name, at=(x, 3.2, -0.16), axis="z", turns=turns):
+            holes = [circle(math.cos(a) * 0.3, math.sin(a) * 0.3, 0.115, 12) for a in (i * math.tau / 3 for i in range(3))]
+            for z in (-0.07, 0.07):
+                m.plate(circle(0, 0, 0.5, 32), 0.025, (0, 0, z), "steel", holes=holes, bevel=0.006)
+            m.cyl(0.36 if x < 0 else 0.24, 0.1, (0, 0, 0), "leather", axis="z", bevel=0, sides=28)
+            m.cyl(0.09, 0.26, (0, 0, 0.02), "orange enamel", axis="z", bevel=0.02, sides=12)
+    # The tape runs past a head that reads it.
+    m.box((0.46, 0.2, 0.2), (0, 2.52, -0.28), "iron", bevel=0.03)
+    for x in (-0.36, 0.36):
+        m.cyl(0.07, 0.2, (x, 2.52, -0.26), "brass", axis="z", bevel=0.02, sides=12)
+    m.pipe([(-0.93, 3.12, -0.16), (-0.42, 2.46, -0.16), (0.42, 2.46, -0.16), (0.8, 3.08, -0.16)], 0.018, "leather", bend=0.06, sides=5)
+    # A desk with a screen and keys, for whoever wants to know what it says.
+    m.plate([(-1.7, 0), (-0.25, 0), (-0.25, 0.86), (-0.75, 0.86), (-1.7, 0.3)], 2.3, (-0.1, 1.95, 0), "cream", axis="x", bevel=0.05)
+    slope = math.atan2(0.56, 0.95)
+    with m.at(-0.1, 2.545, 1.21, turn=(slope, 0, 0)):
+        m.box((1.0, 0.06, 0.78), (-0.48, 0, 0), "iron", bevel=0.03)
+        with m.node("glow"):
+            m.box((0.84, 0.02, 0.62), (-0.48, 0.035, 0), "ink", bevel=0)
+            for i, (long, start) in enumerate(((0.36, 0), (0.52, 0.08), (0.3, 0.08), (0.44, 0), (0.1, 0))):
+                m.box((long, 0.012, 0.045), (-0.84 + start + long / 2, 0.05, -0.22 + i * 0.11), "blue light", bevel=0)
+        for i in range(3):
+            for j in range(4):
+                m.box((0.13, 0.07, 0.12), (0.26 + j * 0.19, 0.02, -0.18 + i * 0.18), "orange enamel" if (i, j) == (2, 3) else "enamel", bevel=0.02, steps=1, like="key")
+    vent(m, (0.8, 0.6), (-0.6, 1.2, 1.77), "cream", slats=4)
+    sign(m, "step", (0.78, 1.28, 1.78), r=0.34, turn=(QUARTER - 0.1, 0, 0))
+    vent(m, (1.6, 0.9), (0, 3.0, -1.52), "cream", turn=(0, math.pi, 0))
+    m.pipe([(1.2, 1.9, -1.2), (1.62, 1.9, -1.2), (1.62, 3.4, -1.2), (1.3, 3.4, -1.2)], 0.06, "copper", bend=0.16)
+    chimney(m, (-0.95, 4.02, -1.1), 0.13, 0.85)
+    beacon(m, (0.98, 4.05, -0.95))
+    m.anchor("smoke", (-0.95, 4.95, -1.1))
+
+
 def gate(m: Model) -> None:
     """Stands over the outgoing belt when a machine has checks. One light on top for every check."""
     for s in (-1, 1):
@@ -603,6 +713,8 @@ MODELS: dict[str, Callable[[Model], int | None]] = {
     "incremental": incremental,
     "ephemeral": ephemeral,
     "exposure": exposure,
+    "origin": origin,
+    "step": step,
     "gate": gate,
     "hood": hood,
     "dock": dock,

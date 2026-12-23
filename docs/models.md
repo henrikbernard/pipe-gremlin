@@ -16,7 +16,7 @@ Without `MODELS`, both do all of them. That takes a while, because Blender calcu
 | --- | --- |
 | `art/kit.py` | Boxes, pipes, gears, bolts and soft shapes, and how to put them together |
 | `art/surfaces.py` | What things are made of: worn paint, brass, concrete, skin |
-| `art/machines.py` | One machine for every kind of dbt node, and the foundations, gates, docks and hoods around them |
+| `art/machines.py` | One machine for every kind of node, and the foundations, gates, docks and hoods around them |
 | `art/launch.py` | The launch pad, the rocket and its crates |
 | `art/people.py` | You and the gremlin |
 | `art/nature.py` | Plants, rocks and the ore on the belts |
@@ -48,4 +48,4 @@ What moves shows what's really going on, so don't let anything on a machine move
 
 ## Adding one
 
-Write a function that takes a `Model` and add it to `MODELS` at the end of its file. It can return the size of its textures, which is 1024 pixels by default. Then add its name to the test. A new kind of dbt node needs a model with the same name as the kind.
+Write a function that takes a `Model` and add it to `MODELS` at the end of its file. It can return the size of its textures, which is 1024 pixels by default. Then add its name to the test. A new kind of node needs a model with the same name as the kind.

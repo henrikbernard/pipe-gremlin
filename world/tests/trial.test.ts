@@ -3,7 +3,8 @@ import type { Alarm, Attack, Fate, Project, ProjectNode, Report } from "../src/a
 import { attackable, beltIn, checkIn, fateText, healthIn, openAttacks, raidRemark, rawFor, rowsIn, sorted, verdictText } from "../src/trial";
 
 const node = (id: string, parents: string[] = [], more: Partial<ProjectNode> = {}): ProjectNode => ({
-  id, name: id, kind: parents.length ? "table" : "seed", file: null, description: "", tags: [], parents, checks: [], columns: {}, error: null, revision: "", ...more,
+  id, name: id, kind: parents.length ? "table" : "seed", file: null, description: "", tags: [], parents, checks: [], columns: {}, error: null, revision: "",
+  group: null, makers: [], breakable: !parents.length, ...more,
 });
 const project: Project = {
   name: "p", target: "dev", notices: [],

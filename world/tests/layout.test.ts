@@ -105,6 +105,57 @@ describe("arrange", () => {
     expect(pad.z + PAD).toBeLessThanOrEqual(bounds.maxZ);
   });
 
+  describe("with groups", () => {
+    const grouped = (edges: Record<string, [string | null, ...string[]]>): GraphNode[] => Object.entries(edges).map(([id, [group, ...parents]]) => ({ id, group, parents }));
+    // Till data goes to bronze, silver and gold. One silver table is made from another, and one gold view reads bronze.
+    const shop = grouped({
+      till: [null], b1: ["bronze", "till"], b2: ["bronze", "till"], b3: ["bronze", "till"], s1: ["silver", "b1"], s2: ["silver", "b2", "s1"],
+      g1: ["gold", "b3"], g2: ["gold", "s2"], side: ["extra", "b3"], send: [null, "g2"],
+    });
+
+    it("gives every group an area of its own, in the order of the data", () => {
+      const layout = arrange(shop);
+      const { spots, zones } = layout;
+      expect(zones.map((z) => z.name)).toEqual(["bronze", "silver, extra", "gold"]);
+      zones.slice(1).forEach((zone, i) => expect(zone.minX).toBeGreaterThanOrEqual(zones[i]!.maxX));
+      for (const { id, group } of shop) {
+        const { x, z } = spots.get(id)!;
+        const inside = zones.filter((zone) => x - MACHINE / 2 > zone.minX && x + MACHINE / 2 < zone.maxX && z - MACHINE / 2 > zone.minZ && z + MACHINE / 2 < zone.maxZ);
+        expect(inside.map((zone) => zone.name.includes(group ?? "?"))).toEqual(group ? [true] : []);
+      }
+      for (const belt of layout.belts) expect(spots.get(belt.from)!.x).toBeLessThan(spots.get(belt.to)!.x);
+      expect(beltsThroughMachines(layout)).toEqual([]);
+      expect(machinesOverlap(layout)).toBe(0);
+    });
+
+    it("keeps a step without a group out of every area", () => {
+      const layout = arrange(grouped({ till: [null], a: ["bronze", "till"], file: [null, "a"], mail: [null, "file"], b: ["silver", "a"], c: ["silver", "b"] }));
+      const [bronze, silver] = layout.zones;
+      expect(layout.spots.get("till")!.x).toBeLessThan(bronze!.minX);
+      expect(layout.spots.get("file")!.x - MACHINE / 2).toBeGreaterThan(silver!.maxX);
+      expect(layout.spots.get("mail")!.x).toBeGreaterThan(layout.spots.get("file")!.x);
+      expect(beltsThroughMachines(layout)).toEqual([]);
+    });
+
+    it.each([3, 7])("stays tidy when there's a lot (project %i)", (seed) => {
+      const layers = ["bronze", "silver", "gold", "marts"];
+      const nodes = madeUp(seed, 400).map((node, i) => ({ ...node, group: layers[Math.floor(i / 100)]! }));
+      const start = performance.now();
+      const layout = arrange(nodes);
+      expect(performance.now() - start).toBeLessThan(4000);
+      expect(layout.zones.map((z) => z.name)).toEqual(layers);
+      layout.zones.slice(1).forEach((zone, i) => expect(zone.minX).toBeGreaterThanOrEqual(layout.zones[i]!.maxX));
+      expect(machinesOverlap(layout)).toBe(0);
+      expect(beltsThroughMachines(layout)).toEqual([]);
+    });
+
+    it("does without areas when data goes back and forth, or when there's only one", () => {
+      expect(arrange(grouped({ a: ["x"], b: ["y", "a"], c: ["x", "b"] })).zones).toEqual([]);
+      expect(arrange(grouped({ a: ["x"], b: ["x", "a"] })).zones).toEqual([]);
+      expect(arrange(madeUp(2, 30)).zones).toEqual([]);
+    });
+  });
+
   it("copes with nothing, loose machines and big projects", () => {
     expect(arrange([]).belts).toEqual([]);
     expect(arrange(graph({ a: [], b: [] })).spots.size).toBe(2);

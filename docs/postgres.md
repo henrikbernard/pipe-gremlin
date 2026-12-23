@@ -1,0 +1,55 @@
+# Custom code on Postgres: the plan
+
+It's about pipelines without dbt. For example: a Python script copies tables from SQL Server to Postgres, SQL files turn those into cleaner layers (bronze, silver), and views in `marts` serve the result. dbt on Postgres comes after this, and uses most of the same work.
+
+| | |
+| --- | --- |
+| 1. **Build:** `gremlin.yml`, running the steps, checks, and the world | Works. [A pipeline of your own code](custom-code.md) says how |
+| 2. **Attack** | Planned |
+| 3. **Release,** undo and the daily refresh | Planned |
+| 4. **dbt on Postgres,** and then packages such as `dbt_utils` | Planned |
+
+Everything below is a plan. Nothing in here is built yet.
+
+## Attacks
+
+Gremlin copies the throwaway database, breaks one raw table in the copy, and runs every step after the load again. Then it looks at what reached the marts, and whether a step or a check noticed. SQL Server isn't involved.
+
+The load step itself isn't attacked. What happens when a column disappears in SQL Server is only tested from the raw tables on.
+
+## Releasing
+
+1. **Rehearse.** Gremlin starts with a copy of production's tables and runs the new code on that. So you see what tonight's run would make, also when your code adds to tables instead of replacing them.
+2. **Look and confirm.** Which tables and views change, how many rows, and who can't read something any more. You type the name of the target.
+3. **Swap.** The tables that changed are first copied to a side schema in production. Then, in one transaction, the old ones move out, the new ones move in, and the views are pointed at them. If production changed since the rehearsal, it stops.
+4. **Undo.** The old tables stay in a side schema for the last three releases, and an undo swaps them back.
+
+Views that other people made on your tables keep working. If Gremlin can't do that, the release stops and says which view it is.
+
+**The daily run has to go through Gremlin too.** If your scheduler keeps starting the old scripts, it overwrites the release the next night. So the scheduler starts `gremlin refresh --target prod` instead. That runs the version you confirmed last, checks the result, and only then swaps. If a check fails, production keeps yesterday's tables.
+
+## What can go wrong
+
+- **Steps that do more than fill tables,** such as sending mail or calling another system. They'd really do that in every rehearsal and every attack. Steps with `only: release` run once, after the swap.
+- **Slow steps.** Every attack runs all steps after the load again. You can pick one table, set a time limit or skip the attacks.
+- **Large tables.** A release copies them twice: out for the rehearsal and back in if they changed. That takes time and space.
+
+## What I tried
+
+A small pipeline of this shape in Python and SQL, with 200,000 orders and made-up data instead of SQL Server, on a throwaway Postgres 17:
+
+| Question | Result |
+| --- | --- |
+| Does code with fixed schema names work in another database? | Yes, without changing it |
+| Can Gremlin see what a step reads and writes? | Yes, all of it was right. What a view reads is in Postgres' own catalog |
+| What does an attack cost? | Copying the 35 MB database took less than 0.2 seconds. The rest is your own steps |
+| Do attacks show anything? | Empty amounts got all the way to the marts, and nothing noticed. A missing column stopped the silver step |
+| Do readers notice a swap that also changes views? | No. In 1,600 reads during two swaps, each one got all old or all new data, also when a view lost a column |
+
+Not tried yet: a real SQL Server, large tables, and a swap while something else is writing.
+
+## dbt on Postgres
+
+With dbt, Gremlin can build in schemas of its own on your dev server, because dbt puts the schema in front of every name itself.
+
+The part that talks to Postgres knows nothing about dbt or `gremlin.yml`. Projects on dbt and DuckDB keep working the way they do now. Every step gets its own tests and both reviews, and `make check` runs them on a throwaway Postgres.

@@ -24,6 +24,8 @@ export const COLORS = {
   gremlin: 0x8d54b8,
   gremlinDark: 0x5f3585,
   eye: 0xffd54a,
+  /** Lines and names on the ground. */
+  chalk: 0xf6f1dd,
 } as const;
 
 /** One colour per raw table. Items keep the colours of the tables they came from. */

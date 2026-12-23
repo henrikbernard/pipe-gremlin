@@ -13,7 +13,8 @@ use common::{cells, project, run, state, write};
 use duckdb::Connection;
 use gremlin::{
     attack::{Outcome, Report, State},
-    engine::{Engine, RaidRequest, RunRequest, Status},
+    engine::Engine,
+    floor::{Factory, RaidRequest, RunRequest, Status},
 };
 
 fn raid(engine: &Engine, node: &str) -> Vec<Report> {

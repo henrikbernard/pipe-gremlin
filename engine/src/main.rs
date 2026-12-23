@@ -20,14 +20,17 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use gremlin::{
     attack::Outcome,
-    engine::{CheckStatus, Engine, Raid, RaidRequest, RunRequest, Status, Stopped},
+    engine::{Engine, Raid},
+    floor::{CheckStatus, Factory, Floor, RaidRequest, RunRequest, RunState, Status, Stopped},
+    pipeline,
     production::{Entry, What},
-    project::{Kind, Project},
+    project::{Kind, Node, Project},
     release::{Cargo, Change, Line, Pad, Stage, State, Wish, shell_word},
+    runner::Runner,
     server::{self, App},
 };
 
-/// Walk around inside your dbt project.
+/// Walk around inside your data pipeline: a dbt project, or code of your own that's described in gremlin.yml.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -37,9 +40,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Open a dbt project as a world in your browser
+    /// Open a project as a world in your browser
     Open {
-        /// The folder with dbt_project.yml
+        /// The folder with dbt_project.yml or gremlin.yml
         #[arg(default_value = ".")]
         project: PathBuf,
         #[arg(long, default_value_t = 4747)]
@@ -48,7 +51,7 @@ enum Action {
         #[arg(long)]
         no_browser: bool,
     },
-    /// Build a dbt project and check its data, without the world
+    /// Build a project and check its data, without the world
     Run(RunArgs),
     /// Let the gremlin break copies of your raw data, and see what your checks notice
     Attack {
@@ -99,18 +102,31 @@ struct DeployArgs {
 
 #[derive(Args)]
 struct RunArgs {
-    /// The folder with dbt_project.yml
+    /// The folder with dbt_project.yml or gremlin.yml
     #[arg(default_value = ".")]
     project: PathBuf,
-    /// Only this model, seed or source, plus whatever it still needs
+    /// Only this model, seed, source, table or step, plus whatever it still needs
     #[arg(long, value_name = "NAME")]
     select: Option<String>,
     /// Also rebuild everything that depends on the selected one
     #[arg(long, requires = "select")]
     downstream: bool,
-    /// Rebuild incremental models from scratch
+    /// Rebuild incremental models from scratch. With gremlin.yml: start with an empty database
     #[arg(long)]
     full_refresh: bool,
+    /// Also run the steps that bring in new raw data (only with gremlin.yml)
+    #[arg(long, conflicts_with = "select")]
+    load: bool,
+}
+
+/// These commands only know dbt so far.
+fn only_dbt(folder: &Path, what: &str) -> Result<()> {
+    if pipeline::exists(folder) {
+        bail!(
+            "Gremlin can't {what} a pipeline of your own code yet. For now, it can run it (\"gremlin run\") and show it (\"gremlin open\")."
+        );
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -138,7 +154,13 @@ fn main() -> ExitCode {
 }
 
 fn open(project: PathBuf, port: u16, no_browser: bool) -> Result<bool> {
-    let engine = Arc::new(Engine::open(&project)?);
+    let (workshop, pad): (Arc<dyn Factory>, _) = if pipeline::exists(&project) {
+        (Arc::new(Runner::open(&project)?), None)
+    } else {
+        let engine = Arc::new(Engine::open(&project)?);
+        let pad = Arc::new(Pad::beside(&engine));
+        (engine, Some(pad))
+    };
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let home = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = match tokio::net::TcpListener::bind(home(port)).await {
@@ -148,28 +170,32 @@ fn open(project: PathBuf, port: u16, no_browser: bool) -> Result<bool> {
         };
         let ticket = server::new_key()?;
         let app = Arc::new(App {
-            engine: engine.clone(),
-            pad: Arc::new(Pad::beside(&engine)),
+            workshop: workshop.clone(),
+            pad: pad.clone(),
             key: server::new_key()?,
             ticket: Mutex::new((!no_browser).then(|| ticket.clone())),
             address: listener.local_addr()?,
         });
         // What follows the # stays in the browser and is never sent along.
         let link = format!("http://{}/#key={}", app.address, app.key);
-        println!("{} is open at\n\n  {link}\n\nPress Ctrl+C to close it.", engine.project().name);
-        let door = engine.root.join(".gremlin/open.html");
+        println!("{} is open at\n\n  {link}\n\nPress Ctrl+C to close it.", workshop.project().name);
+        let door = workshop.root.join(".gremlin/open.html");
         if !no_browser && !open_door(&door, &format!("http://{}/#ticket={ticket}", app.address)).is_ok_and(|()| browse(&door)) {
             println!("No browser opened by itself, so open the link yourself.");
         }
         server::watch(app.clone());
         tokio::select! {
             result = axum::serve(listener, server::router(app.clone())) => result?,
-            _ = tokio::signal::ctrl_c() => {}
+            _ = asked_to_stop() => {}
         }
         if !no_browser {
             let _ = fs::remove_file(door);
         }
-        tokio::task::spawn_blocking(move || app.pad.close()).await?;
+        tokio::task::spawn_blocking(move || match pad {
+            Some(pad) => pad.close(),
+            None => workshop.close(),
+        })
+        .await?;
         Ok(true)
     })
 }
@@ -198,24 +224,84 @@ fn browse(link: &Path) -> bool {
     Command::new(program).arg(link).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
 
+/// Waits until someone presses Ctrl+C, closes the terminal or ends the program. A step has to stop with it.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut end), Ok(mut gone)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = end.recv() => {}
+                _ = gone.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// The machine with this name. A step can have several, and then any of them stands for it.
+fn find(project: &Project, name: &str) -> Result<String> {
+    let named = project.nodes.iter().find(|n| n.name == name || n.id == name);
+    let made = || project.nodes.iter().find(|n| n.makers.iter().any(|maker| maker.step == name));
+    named.or_else(made).map(|node| node.id.clone()).with_context(|| format!("There is no '{name}' in {}", project.name))
+}
+
 fn run(args: RunArgs) -> Result<bool> {
+    if pipeline::exists(&args.project) {
+        return run_steps(args);
+    }
     let engine = Engine::open(&args.project)?;
     let project = engine.project();
-    let node = match &args.select {
-        None => None,
-        Some(name) => match project.nodes.iter().find(|n| n.name == *name || n.id == *name) {
-            Some(node) => Some(node.id.clone()),
-            None => bail!("There is no '{name}' in {}", project.name),
-        },
-    };
+    let node = args.select.as_deref().map(|name| find(&project, name)).transpose()?;
     for notice in &project.notices {
         eprintln!("Note: {notice}");
     }
-    let mut events = engine.subscribe();
-    let plan = engine.plan(&RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh })?;
+    let request = RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh, load: args.load };
+    let plan = engine.plan(&request)?;
     let planned = plan.ids();
+    let run = followed(&engine, || engine.execute(plan))?;
+    Ok(summary(&engine, &run, |node| planned.contains(&node.id)))
+}
 
-    let result = thread::scope(|scope| {
+/// Runs a pipeline of someone's own code.
+fn run_steps(args: RunArgs) -> Result<bool> {
+    let runner = Arc::new(Runner::open(&args.project)?);
+    let node = args.select.as_deref().map(|name| find(&runner.project(), name)).transpose()?;
+    let request = RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh, load: args.load };
+    let plan = runner.plan(&request)?;
+    let names = plan.names();
+    stop_when_asked(runner.clone())?;
+    let run = followed(&runner, || runner.execute(plan))?;
+    for notice in &runner.project().notices {
+        eprintln!("Note: {notice}");
+    }
+    if run.stopped {
+        return Err(Stopped.into());
+    }
+    Ok(summary(&runner, &run, |node| node.error.is_some() || node.makers.iter().any(|maker| names.contains(&maker.step))))
+}
+
+/// Whoever asks twice doesn't want to wait for it.
+fn stop_when_asked(runner: Arc<Runner>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    thread::spawn(move || {
+        runtime.block_on(async {
+            asked_to_stop().await;
+            tokio::task::spawn_blocking(move || runner.close());
+            asked_to_stop().await;
+            std::process::exit(130);
+        });
+    });
+    Ok(())
+}
+
+/// Does the work and prints every machine as soon as it's done.
+fn followed(floor: &Floor, work: impl FnOnce() -> Result<RunState>) -> Result<RunState> {
+    let mut events = floor.subscribe();
+
+    thread::scope(|scope| {
         scope.spawn(|| {
             let mut lines = Lines::default();
             while let Some(event) = next(&mut events) {
@@ -225,13 +311,15 @@ fn run(args: RunArgs) -> Result<bool> {
                 }
             }
         });
-        engine.execute(plan)
-    });
-    let run = result?;
+        work()
+    })
+}
 
-    let (states, mut good) = (engine.states(), true);
-    let (mut passed, mut failed, mut broken, mut open) = (0, 0, 0, 0);
-    for node in project.nodes.iter().filter(|n| planned.contains(&n.id)) {
+/// Prints what the checks found. Returns false when something isn't right.
+fn summary(floor: &Floor, run: &RunState, planned: impl Fn(&Node) -> bool) -> bool {
+    let (project, states, mut good) = (floor.project(), floor.states(), true);
+    let (mut passed, mut failed, mut warned, mut broken, mut open) = (0, 0, 0, 0, 0);
+    for node in project.nodes.iter().filter(|n| planned(n)) {
         let state = &states[&node.id];
         good &= !matches!(state.status, Status::Error | Status::Skipped);
         for check in &node.checks {
@@ -240,7 +328,7 @@ fn run(args: RunArgs) -> Result<bool> {
             match result.status {
                 CheckStatus::Passed => passed += 1,
                 CheckStatus::Failed => {
-                    failed += 1;
+                    *(if check.blocking { &mut failed } else { &mut warned }) += 1;
                     good &= !check.blocking;
                     let mark = if check.blocking { "✗" } else { "!" };
                     let rows = group(result.failures.unwrap_or(0));
@@ -261,10 +349,15 @@ fn run(args: RunArgs) -> Result<bool> {
             }
         }
     }
+    let warned = match warned {
+        0 => String::new(),
+        1 => ", 1 only warns".into(),
+        n => format!(", {n} only warn"),
+    };
     let broken = if broken > 0 { format!(", {broken} couldn't run") } else { String::new() };
     let open = if open > 0 { format!(", {open} not checked") } else { String::new() };
-    println!("\nFinished in {:.1} s. {passed} checks passed, {failed} failed{broken}{open}.", run.ms as f64 / 1000.0);
-    Ok(good && !run.stopped)
+    println!("\nFinished in {:.1} s. {passed} checks passed, {failed} failed{warned}{broken}{open}.", run.ms as f64 / 1000.0);
+    good && !run.stopped
 }
 
 /// The next thing that happens. A slow terminal can miss some of it, but never the end.
@@ -284,14 +377,23 @@ struct Lines {
     names: BTreeMap<String, String>,
     width: usize,
     shown: HashSet<String>,
+    /// The step that's running, in a pipeline of someone's own code.
+    step: Option<String>,
+    /// What went wrong in it. That goes for every table that it makes.
+    said: String,
 }
 
 impl Lines {
     fn show(&mut self, event: &Json) {
-        if self.names.is_empty() {
-            let nodes = event["project"]["nodes"].as_array().into_iter().flatten();
-            self.names = nodes.filter_map(|n| Some((n["id"].as_str()?.into(), n["name"].as_str()?.into()))).collect();
-            self.width = self.names.values().map(String::len).max().unwrap_or(0);
+        // New tables can turn up with every step.
+        if let Some(nodes) = event["project"]["nodes"].as_array() {
+            self.names = nodes.iter().filter_map(|n| Some((n["id"].as_str()?.into(), n["name"].as_str()?.into()))).collect();
+            self.width = self.width.max(self.names.values().map(|name| name.chars().count()).max().unwrap_or(0));
+        }
+        if let Some(step) = event["run"]["now"].as_str().filter(|step| self.step.as_deref() != Some(step)) {
+            println!("{step}");
+            self.step = Some(step.into());
+            self.shown.clear();
         }
         let (id, state) = (event["id"].as_str().unwrap_or_default(), &event["state"]);
         let (mark, line) = match state["status"].as_str() {
@@ -300,17 +402,26 @@ impl Lines {
                 ("✓", format!("{rows:>16}  {:>6} ms", state["ms"].as_u64().unwrap_or(0)))
             }
             Some("skipped") => ("-", state["message"].as_str().unwrap_or_default().into()),
-            Some("error") => ("✗", state["message"].as_str().unwrap_or_default().into()),
+            Some("error") => ("✗", state["message"].as_str().unwrap_or_default().to_string()),
             _ => return,
         };
         if self.shown.insert(id.into()) {
-            println!("{mark} {:<1$}  {line}", self.names.get(id).map_or(id, String::as_str), self.width);
+            let (edge, name) = (if self.step.is_some() { "  " } else { "" }, self.names.get(id).map_or(id, String::as_str));
+            if self.step.is_some() && line.contains('\n') && line == self.said {
+                println!("{edge}{mark} {name:<0$}  the same error", self.width);
+            } else if line.contains('\n') {
+                self.said.clone_from(&line);
+                println!("{edge}{mark} {name}\n{}", line.lines().map(|line| format!("{edge}    {line}")).collect::<Vec<_>>().join("\n"));
+            } else {
+                println!("{edge}{mark} {name:<0$}  {line}", self.width);
+            }
         }
     }
 }
 
 /// Attacks every raw table. Returns false when broken data got through without anyone noticing.
 fn attack(folder: PathBuf, select: Option<String>) -> Result<bool> {
+    only_dbt(&folder, "attack")?;
     let engine = Arc::new(Engine::open(&folder)?);
     let project = engine.project();
     let raw = |n: &&gremlin::project::Node| matches!(n.kind, Kind::Source | Kind::Seed);
@@ -386,6 +497,7 @@ fn watched(engine: &Engine, raid: Raid) -> Result<()> {
 
 /// The name of the target, or an overview of what there is to choose from.
 fn target(args: &TargetArgs) -> Result<String> {
+    only_dbt(&args.project, "release")?;
     if let Some(name) = &args.target {
         return Ok(name.clone());
     }

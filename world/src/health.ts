@@ -18,6 +18,18 @@ export const HEALTH_TEXT: Record<Health, string> = {
   tainted: "Has broken data in this trial",
 };
 
+/** The same in a few words, for this machine. Another system isn't built, and neither is a step that makes no table. */
+export function healthText({ kind }: ProjectNode, health: Health): string {
+  const words: Partial<Record<Health, string>> = kind === "origin" ? { idle: "Not loaded yet", good: "Loaded", changed: "Changed since it was loaded" }
+    : kind === "step" ? { idle: "Hasn't run yet", good: "Done", changed: "Changed since it ran" } : {};
+  return words[health] ?? HEALTH_TEXT[health];
+}
+
+/** Whether the project is someone's own code instead of dbt. */
+export function isOwnCode(project: Project): boolean {
+  return project.nodes.some((node) => node.makers.length > 0);
+}
+
 export function failedChecks(node: ProjectNode, state?: NodeState): { check: Check; result: CheckState }[] {
   return node.checks.flatMap((check) => {
     const result = state?.checks[check.id];
@@ -93,7 +105,7 @@ export interface Remark {
 export function remark(project: Project, states: States, run: Run, index = 0): Remark {
   const found = problems(project, states);
   const anything = project.nodes.some((n) => (states[n.id]?.status ?? "new") !== "new");
-  if (run.running) return { text: run.raid ? `${progressIn(run)}.` : `${run.done} of ${run.total} steps done.` };
+  if (run.running) return { text: run.raid ? `${progressIn(run)}.` : run.now ? `Running ${run.now}. ${run.done} of ${run.total} done.` : `${run.done} of ${run.total} steps done.` };
   if (project.nodes.length === 0) return { text: "This project has no models yet, so there's nothing to walk through." };
   if (!anything && !found.length) return { text: "Nothing has run yet. Press R to start the factory." };
   const node = found[index % Math.max(1, found.length)];
@@ -103,7 +115,8 @@ export function remark(project: Project, states: States, run: Run, index = 0): R
     const halted = node.checks.some((c) => state?.checks[c.id]?.status === "error" && state.checks[c.id]!.stops);
     const worst = failed.find((f) => f.result.stops) ?? (halted ? undefined : failed[0]);
     const more = found.length > 1 ? ` (${(index % found.length) + 1} of ${found.length})` : "";
-    const why = worst ? failureText(worst.check, worst.result.failures ?? 0) : node.error || state?.status === "error" ? "it can't be built" : "a check couldn't run";
+    const crashed = node.kind === "step" || node.kind === "origin" ? "it stopped with an error" : node.makers.length ? "the step that makes it stopped with an error" : "it can't be built";
+    const why = worst ? failureText(worst.check, worst.result.failures ?? 0) : node.error ? "it can't be built" : state?.status === "error" ? crashed : "a check couldn't run";
     return { node: node.id, text: `${node.name}: ${why}.${more}` };
   }
   const changed = project.nodes.find((n) => states[n.id]?.status === "changed");
