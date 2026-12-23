@@ -2,16 +2,18 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use minijinja::{
     Environment, Error, ErrorKind, State, UndefinedBehavior,
-    value::{Kwargs, Object, Rest, Value, ValueOrKwargs},
+    value::{Enumerator, Kwargs, Object, Rest, Value, ValueOrKwargs},
 };
 use serde_json::{Map, Value as Json};
+
+use crate::project::Profile;
 
 /// Enough for very large generated models, but an endless loop still stops.
 const FUEL: u64 = 20_000_000;
@@ -231,12 +233,54 @@ pub struct Jinja {
     scope: Shared,
     macros: BTreeSet<String>,
     prelude: String,
+    target: Target,
 }
 
+#[derive(Clone)]
 pub struct Target {
-    pub name: String,
-    pub schema: String,
-    pub database: String,
+    name: String,
+    schema: String,
+    database: String,
+    profile: String,
+    threads: i64,
+    path: String,
+}
+
+impl Target {
+    pub fn new(profile: &Profile, database: &str) -> Self {
+        let Profile { name, target, schema, threads, path, .. } = profile.clone();
+        Self { name: target, schema, database: database.into(), profile: name, threads, path }
+    }
+}
+
+/// The rest of what dbt knows about a target.
+const LEFT_OUT: [&str; 10] = [
+    "attach",
+    "config_options",
+    "disable_transactions",
+    "extension_repositories",
+    "extensions",
+    "external_root",
+    "filesystems",
+    "plugins",
+    "settings",
+    "use_credential_provider",
+];
+
+#[derive(Debug)]
+struct TargetObject(BTreeMap<&'static str, Value>, Shared);
+
+impl Object for TargetObject {
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        let key = key.as_str()?;
+        if LEFT_OUT.contains(&key) {
+            lock(&self.1).unsupported.get_or_insert(format!("target.{key} isn't {NOT_YET}"));
+        }
+        self.0.get(key).cloned()
+    }
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Values(self.0.keys().map(|key| Value::from(*key)).collect())
+    }
 }
 
 impl Jinja {
@@ -311,18 +355,30 @@ impl Jinja {
             env.add_global(name, Value::from_object(Unsupported(name, scope.clone())));
         }
         env.add_global("project_name", project.to_string());
-        env.add_global(
-            "target",
-            from_json(&serde_json::json!({
-                // Whatever the profile says, the SQL runs on DuckDB here.
-                "name": target.name, "schema": target.schema, "database": target.database, "type": "duckdb",
-                "profile_name": project, "threads": 4,
-            })),
-        );
         env.add_template("__checks", BUILTIN_CHECKS).expect("built-in checks are valid Jinja");
-        let mut jinja = Self { env, scope, macros: BTreeSet::new(), prelude: String::new() };
+        let mut jinja = Self { env, scope, macros: BTreeSet::new(), prelude: String::new(), target: target.clone() };
         jinja.rebuild_prelude();
+        jinja.set_database(&target.database);
         jinja
+    }
+
+    /// What target.database means from here on.
+    pub fn set_database(&mut self, database: &str) {
+        self.target.database = database.into();
+        let Target { name, schema, database, profile, threads, path } = self.target.clone();
+        // Whatever the profile says, the SQL runs on DuckDB here.
+        let texts = [
+            ("name", name.clone()),
+            ("target_name", name),
+            ("schema", schema),
+            ("database", database),
+            ("type", "duckdb".into()),
+            ("profile_name", profile),
+            ("path", path),
+        ];
+        let mut values: BTreeMap<&'static str, Value> = texts.into_iter().map(|(key, text)| (key, Value::from(text))).collect();
+        values.insert("threads", Value::from(threads));
+        self.env.add_global("target", Value::from_object(TargetObject(values, self.scope.clone())));
     }
 
     /// Adds every macro file. Files that don't parse are returned with the reason.
@@ -588,7 +644,8 @@ mod tests {
     use super::*;
 
     fn jinja() -> Jinja {
-        let target = Target { name: "dev".into(), schema: "main".into(), database: "workshop".into() };
+        let profile = Profile { target: "dev".into(), schema: "main".into(), ..Profile::default() };
+        let target = Target::new(&profile, "workshop");
         let vars = serde_json::json!({"cutoff": 7}).as_object().unwrap().clone();
         Jinja::new("p", &target, vars)
     }

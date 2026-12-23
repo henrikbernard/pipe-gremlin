@@ -115,15 +115,127 @@ export interface Evidence {
   advice: { text: string; file: string | null; code: string | null } | null;
 }
 
+/** A project, and what came of it. The workshop is one, and so is the release on the launch pad. */
+export interface Factory {
+  project: Project;
+  states: States;
+  run: Run;
+  trials: Trials;
+}
+
+/** A line in the list of releases that production keeps itself. */
+export interface Entry {
+  number: number;
+  id: string;
+  target: string;
+  what: "deploy" | "refresh" | "undo";
+  released_at: number;
+  moment: string;
+  git_commit: string | null;
+  /** The number of the deploy that brought this version of the project. */
+  version: number;
+  /** Every table and view that isn't what it was before. */
+  tables: string[];
+  attacks: number;
+  got_through: string[];
+  /** The number of the release that this one took back. */
+  undoes: number | null;
+}
+
+export interface Release extends Entry {
+  live: boolean;
+  undone: boolean;
+  /** Whether it can be undone right now. */
+  undo: boolean;
+  /** Whether Gremlin can't tell any more if someone changed its tables since then. */
+  blind: boolean;
+}
+
+/** Somewhere a release can go: an output in profiles.yml. */
+export interface Target {
+  name: string;
+  /** The one that the workshop uses. */
+  usual: boolean;
+  file: string | null;
+  problem: string | null;
+}
+
+export interface Column {
+  name: string;
+  type: string;
+}
+
+/** What a release does to one table or view. */
+export interface Cargo {
+  node: string;
+  name: string;
+  kind: Kind;
+  change: "new" | "changed" | "shuffled" | "same";
+  /** How many rows there are in production now, and how many there will be. */
+  before: number | null;
+  after: number | null;
+  /** Rows that are only in the new version, and only in the old one. */
+  arriving: number | null;
+  leaving: number | null;
+  added: Column[];
+  gone: Column[];
+  /** The name of a column, the type it had and the type it gets. */
+  retyped: [string, string, string][];
+  values: string[];
+  /** Nothing differs by more than a millionth. */
+  tiny: boolean;
+  lost: string[];
+}
+
+export type Stage = "empty" | "building" | "comparing" | "attacking" | "ready" | "settled" | "blocked" | "leaving";
+
+/** Everything there is to know about the release that's on the launch pad. */
+export interface Pad {
+  stage: Stage;
+  id: string;
+  target: string;
+  /** The number of the release that this version of the project comes from. Null for the files on disk. */
+  from: number | null;
+  /** What else someone asked for. */
+  full_refresh: boolean;
+  no_attacks: boolean;
+  file: string;
+  /** Whether that database doesn't exist yet. */
+  fresh: boolean;
+  live: Entry | null;
+  problems: string[];
+  notes: string[];
+  cargo: Cargo[];
+  others: string[];
+  attacks: number;
+  /** The attacks that nothing stopped. */
+  holes: { node: string; attack: string; text: string }[];
+  /** Until when it can be confirmed, in seconds since 1970. */
+  until: number | null;
+  /** The program that has the database open, while Gremlin waits for that to end. */
+  waiting: string | null;
+  /** What Gremlin last did to production, until there's something new on the launch pad. */
+  last: Entry | null;
+}
+
+export interface Wish {
+  target: string;
+  from?: number | null;
+  full_refresh?: boolean;
+  no_attacks?: boolean;
+}
+
 export type ServerEvent =
-  | { type: "snapshot"; project: Project; states: States; run: Run; trials: Trials }
-  | { type: "node"; id: string; state: NodeState }
-  | { type: "run"; run: Run }
-  | { type: "attack"; report: Report; notes: string[] }
+  | { type: "all"; workshop: Factory; pad: Pad; release: Factory | null }
+  | { type: "pad"; pad: Pad }
+  | ({ type: "snapshot"; release: boolean } & Factory)
+  | { type: "node"; release: boolean; id: string; state: NodeState }
+  | { type: "run"; release: boolean; run: Run }
+  | { type: "attack"; release: boolean; report: Report; notes: string[] }
   | { type: "trouble"; message: string };
 
 export interface Rows {
-  columns: { name: string; type: string }[];
+  columns: Column[];
   rows: (string | null)[][];
   more: boolean;
 }
@@ -180,20 +292,30 @@ async function ask<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 const query = (values: Record<string, string>) => new URLSearchParams(values).toString();
+/** A question about the workshop, or about a release. That one has to be named, because there can be another one by now. */
+const about = (release: string | null, values: Record<string, string>) => query(release === null ? values : { ...values, release });
 const post = <T = object>(path: string, body: object) =>
   ask<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 export const api = {
-  rows: (node: string) => ask<Rows>(`/api/rows?${query({ node })}`),
-  sql: (node: string) => ask<Sql>(`/api/sql?${query({ node })}`),
-  columns: (node: string) => ask<(string | null)[][]>(`/api/columns?${query({ node })}`),
-  failures: (node: string, check: string) => ask<Rows>(`/api/failures?${query({ node, check })}`),
+  rows: (node: string, release: string | null) => ask<Rows>(`/api/rows?${about(release, { node })}`),
+  sql: (node: string, release: string | null) => ask<Sql>(`/api/sql?${about(release, { node })}`),
+  columns: (node: string, release: string | null) => ask<(string | null)[][]>(`/api/columns?${about(release, { node })}`),
+  failures: (node: string, check: string, release: string | null) => ask<Rows>(`/api/failures?${about(release, { node, check })}`),
   run: (options: { node?: string; downstream?: boolean; full_refresh?: boolean } = {}) => post("/api/run", options),
   stop: () => post("/api/stop", {}),
-  attacks: (node: string) => ask<Attack[]>(`/api/attacks?${query({ node })}`),
-  evidence: (node: string, attack: string) => ask<Evidence>(`/api/evidence?${query({ node, attack })}`),
+  attacks: (node: string, release: string | null) => ask<Attack[]>(`/api/attacks?${about(release, { node })}`),
+  evidence: (node: string, attack: string, release: string | null) => ask<Evidence>(`/api/evidence?${about(release, { node, attack })}`),
   /** Every attack there is when none are named. */
   attack: (node: string, attacks: string[] = []) => post("/api/attack", { node, attacks }),
+  targets: () => ask<Target[]>("/api/targets"),
+  releases: (target: string) => ask<Release[]>(`/api/releases?${query({ target })}`),
+  /** Some of the rows that a release would change. */
+  changes: (node: string, release: string) => ask<{ before: Rows; now: Rows }>(`/api/changes?${about(release, { node })}`),
+  rehearse: (wish: Wish) => post("/api/rehearse", wish),
+  launch: (id: string, name: string) => post<Entry>("/api/launch", { id, name }),
+  undo: (target: string, id: string, name: string) => post<Entry>("/api/undo", { target, id, name }),
+  clear: () => post("/api/clear", {}),
 };
 
 /** Everything that happens, as it happens. Resolves when Gremlin doesn't recognise the key. */

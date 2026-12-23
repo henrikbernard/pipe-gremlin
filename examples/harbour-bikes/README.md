@@ -28,5 +28,14 @@ Once the factory runs, walk to `operations.trips` and press `X`. The gremlin bre
 trips and shows which mistakes would reach the city dashboard without a single check going off, such
 as trips without an end time.
 
+## Take it to production
+
+Press `L` to go to the launch pad, and rehearse a release for `prod`. That's a second database in
+`profiles.yml`, which doesn't exist until you launch. As long as the mistake is there, nothing gets
+through. After the fix, type `prod` and off it goes.
+
+Then change a model, such as `models/marts/daily_trips.sql`, and rehearse again: now you see which
+rows would change. If you launch it and don't like it, undo it.
+
 It's an ordinary dbt project, so `dbt build` works here too, with the
 [dbt-duckdb](https://github.com/duckdb/dbt-duckdb) adapter.

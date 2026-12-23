@@ -12,6 +12,7 @@ use axum::{
 };
 use gremlin::{
     engine::Engine,
+    release::{Pad, Stage},
     server::{App, router},
 };
 use http_body_util::BodyExt;
@@ -25,9 +26,9 @@ fn app() -> (tempfile::TempDir, Router) {
     fs::write(dir.path().join("dbt_project.yml"), "name: p\n").unwrap();
     fs::write(dir.path().join("models/a.sql"), "select 1 as x").unwrap();
     let engine = Arc::new(Engine::open(dir.path()).unwrap());
-    let router =
-        router(Arc::new(App { engine, key: "secret".into(), ticket: Mutex::new(Some("ticket".into())), address: HOST.parse().unwrap() }));
-    (dir, router)
+    let pad = Arc::new(Pad::beside(&engine));
+    let ticket = Mutex::new(Some("ticket".into()));
+    (dir, router(Arc::new(App { engine, pad, key: "secret".into(), ticket, address: HOST.parse().unwrap() })))
 }
 
 async fn send(app: &Router, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (StatusCode, axum::http::HeaderMap, String) {
@@ -69,6 +70,9 @@ async fn only_the_key_opens_the_door() {
         "/api/failures?node=model.a&check=x",
         "/api/attacks?node=model.a",
         "/api/evidence?node=model.a&attack=x",
+        "/api/targets",
+        "/api/releases?target=prod",
+        "/api/changes?node=model.a",
     ] {
         assert_eq!(send(&app, "GET", path, &[HERE], "").await.0, StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -169,6 +173,68 @@ async fn only_the_key_lets_the_gremlin_loose() {
     }
     stop(&app).await;
     assert!(get("/api/evidence?node=seed.s&attack=twice").await.2.contains("- unique"));
+}
+
+#[tokio::test]
+async fn production_only_opens_for_the_key_and_the_right_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("models")).unwrap();
+    fs::write(dir.path().join("dbt_project.yml"), "name: p\n").unwrap();
+    let profiles =
+        "p: {target: dev, outputs: {dev: {type: duckdb, path: dev.duckdb}, prod: {type: duckdb, path: live.duckdb, token: hidden}}}\n";
+    fs::write(dir.path().join("profiles.yml"), profiles).unwrap();
+    fs::write(dir.path().join("models/a.sql"), "select 1 as x").unwrap();
+    let engine = Arc::new(Engine::open(dir.path()).unwrap());
+    let pad = Arc::new(Pad::beside(&engine));
+    let app =
+        router(Arc::new(App { engine, pad: pad.clone(), key: "secret".into(), ticket: Mutex::new(None), address: HOST.parse().unwrap() }));
+    let here = ("origin", "http://127.0.0.1:4747");
+    let live = dir.path().join("live.duckdb");
+
+    let asks = [
+        ("/api/rehearse", "{\"target\": \"prod\"}"),
+        ("/api/launch", "{\"id\": \"x\", \"name\": \"prod\"}"),
+        ("/api/undo", "{\"target\": \"prod\", \"id\": \"x\", \"name\": \"prod\"}"),
+        ("/api/clear", "{}"),
+    ];
+    for (path, body) in asks {
+        let status = async |headers: &[(&str, &str)]| send(&app, "POST", path, headers, body).await.0;
+        assert_eq!(status(&[HERE, JSON, here]).await, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(status(&[HERE, KEY, JSON, ("origin", "https://evil.example")]).await, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(status(&[HERE, KEY, JSON]).await, StatusCode::FORBIDDEN, "{path}");
+        if path != "/api/clear" {
+            assert_eq!(status(&[HERE, KEY, here, ("content-type", "text/plain")]).await, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(send(&app, "POST", path, &[HERE, KEY, JSON, here], "{\"targt\": 1}").await.0, StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
+    // Nothing from profiles.yml but the names and the files.
+    let targets = send(&app, "GET", "/api/targets", &[HERE, KEY], "").await.2;
+    assert!(targets.contains("live.duckdb") && !targets.contains("hidden"), "{targets}");
+
+    let post = async |path: &str, body: String| send(&app, "POST", path, &[HERE, KEY, JSON, here], &body).await;
+    assert_eq!(post("/api/rehearse", asks[0].1.into()).await.0, StatusCode::ACCEPTED);
+    while !matches!(pad.state().stage, Stage::Ready | Stage::Blocked) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let state = pad.state();
+    let rows = async |release: &str| send(&app, "GET", &format!("/api/rows?node=model.a&release={release}"), &[HERE, KEY], "").await;
+    let (status, _, body) = rows(&state.id).await;
+    assert_eq!((status, body.contains("[[\"1\"]]")), (StatusCode::OK, true), "{body}");
+    assert_eq!(rows("0123456789abcdef").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let launch = |name: &str| post("/api/launch", format!("{{\"id\": \"{}\", \"name\": \"{name}\"}}", state.id));
+    let (status, _, body) = launch("dev").await;
+    assert_eq!((status, live.exists()), (StatusCode::UNPROCESSABLE_ENTITY, false), "{body}");
+    let (status, _, body) = launch("prod").await;
+    assert_eq!((status, live.exists()), (StatusCode::OK, true), "{body}");
+    assert_eq!(launch("prod").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(rows(&state.id).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(send(&app, "GET", "/api/releases?target=prod", &[HERE, KEY], "").await.2.contains("\"live\":true"));
+    // The release that went out has the id of its rehearsal.
+    let undo = |id: &str, name: &str| post("/api/undo", format!("{{\"target\": \"prod\", \"id\": \"{id}\", \"name\": \"{name}\"}}"));
+    assert_eq!(undo(&state.id, "").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(undo("x", "prod").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(undo(&state.id, "prod").await.0, StatusCode::OK);
+    stop(&app).await;
 }
 
 #[tokio::test]

@@ -21,7 +21,8 @@ use tokio::sync::broadcast;
 use crate::{
     attack::{self, Alarm, Attack, Details, Look, Outcome, Report, Restless, Round, Verdict},
     jinja::Relation,
-    project::{CONTROL, Check, Kind, NOTEBOOK, Node, Project, Swap, TRIAL},
+    production,
+    project::{CONTROL, Check, Kind, NOTEBOOK, Node, Project, RELEASE, Site, Swap, TRIAL},
     warehouse::{self, Rows, Warehouse, lock},
 };
 
@@ -119,6 +120,98 @@ pub struct RaidRequest {
 struct Job {
     cancel: Arc<AtomicBool>,
     handles: Vec<Arc<InterruptHandle>>,
+    /// Whether it's about a release. The workshop stands still then.
+    release: bool,
+}
+
+/// One thing at a time: a run, a raid or a release.
+#[derive(Clone, Default)]
+pub struct Shifts(Arc<Mutex<Roster>>);
+
+#[derive(Default)]
+struct Roster {
+    job: Option<Job>,
+    /// This Gremlin is on its way out.
+    closed: bool,
+}
+
+impl Shifts {
+    pub fn start(&self, release: bool) -> Result<Arc<Shift>> {
+        let mut roster = lock(&self.0);
+        match &roster.job {
+            _ if roster.closed => bail!("Gremlin is closing"),
+            Some(Job { release: true, .. }) => bail!("Gremlin is busy with a release"),
+            Some(_) => bail!("The factory is already running"),
+            None => {}
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        roster.job = Some(Job { cancel: cancel.clone(), handles: Vec::new(), release });
+        Ok(Arc::new(Shift { shifts: self.clone(), cancel }))
+    }
+
+    /// Stops what's going on and returns once it has really stopped. Returns false when nothing was going on.
+    pub fn stop(&self) -> bool {
+        let Some(current) = lock(&self.0).job.as_ref().map(|j| j.cancel.clone()) else { return false };
+        loop {
+            {
+                let roster = lock(&self.0);
+                // Whatever started in the meantime is none of our business.
+                let Some(job) = roster.job.as_ref().filter(|j| Arc::ptr_eq(&j.cancel, &current)) else { return true };
+                job.cancel.store(true, Ordering::SeqCst);
+                // Repeated, because a query that is only just starting misses an interrupt.
+                job.handles.iter().for_each(|h| h.interrupt());
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// Stops what's going on, and lets nothing new start.
+    pub fn close(&self) {
+        lock(&self.0).closed = true;
+        self.stop();
+    }
+}
+
+/// Someone asked for this, so nothing went wrong.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// The right to use the factory, for as long as this exists.
+pub struct Shift {
+    shifts: Shifts,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Shift {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Once someone stopped it, whatever went wrong isn't news any more.
+    pub fn unless_stopped<T>(&self, result: Result<T>) -> Result<T> {
+        if self.cancelled() { Err(Stopped.into()) } else { result }
+    }
+
+    /// From here on, stopping also interrupts what these are doing.
+    pub fn watch(&self, conns: &[Connection]) {
+        if let Some(job) = &mut lock(&self.shifts.0).job {
+            job.handles = conns.iter().map(Connection::interrupt_handle).collect();
+        }
+    }
+}
+
+impl Drop for Shift {
+    fn drop(&mut self) {
+        lock(&self.shifts.0).job = None;
+    }
 }
 
 pub struct Plan {
@@ -126,7 +219,7 @@ pub struct Plan {
     nodes: Vec<usize>,
     full_refresh: bool,
     before: BTreeMap<String, NodeState>,
-    cancel: Arc<AtomicBool>,
+    shift: Arc<Shift>,
     trial: bool,
 }
 
@@ -148,6 +241,8 @@ pub struct Raid {
     attacks: Vec<Attack>,
     basis: String,
     number: u64,
+    /// When there's no time left for more attacks.
+    until: Option<Instant>,
 }
 
 /// What the attacks on one raw table showed.
@@ -158,16 +253,24 @@ struct Trials {
     notes: Vec<String>,
 }
 
+/// Everyone who follows along, in the browser or in the terminal.
+pub type Events = broadcast::Sender<Arc<str>>;
+
 pub struct Engine {
     pub root: PathBuf,
-    warehouse: Warehouse,
+    site: Site,
+    warehouse: Arc<Warehouse>,
+    /// The folder for throwaway databases.
+    folder: PathBuf,
+    /// The database that this release is for. None in the workshop.
+    production: Option<String>,
     project: RwLock<Arc<Project>>,
     states: Mutex<BTreeMap<String, NodeState>>,
     trials: Mutex<BTreeMap<String, Trials>>,
     raids: AtomicU64,
     run: Mutex<RunState>,
-    job: Mutex<Option<Job>>,
-    events: broadcast::Sender<Arc<str>>,
+    shifts: Shifts,
+    events: Events,
 }
 
 #[derive(Clone, Copy)]
@@ -187,21 +290,53 @@ struct Board {
 impl Engine {
     pub fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize().with_context(|| format!("There is no folder {}", root.display()))?;
-        let project = Arc::new(Project::load(&root)?);
-        let warehouse = Warehouse::open(&root)?;
+        let site = Site::workshop(&root);
+        let project = Project::load(&site)?;
+        let warehouse = Arc::new(Warehouse::open(&root)?);
         let saved = warehouse.load_state().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
-        let states = carry_over(&project, saved);
-        Ok(Self {
-            root,
+        let folder = root.join(".gremlin");
+        Ok(Self::new(site, project, warehouse, folder, None, saved, Shifts::default(), broadcast::channel(4096).0))
+    }
+
+    /// Builds and checks a version of the project next to production. Its tables go to the release
+    /// database, which has to be open already.
+    pub fn for_release(site: Site, warehouse: Arc<Warehouse>, folder: &Path, shifts: Shifts, events: Events) -> Result<Self> {
+        let project = Project::load(&site)?;
+        project.profile.place()?;
+        let production = project.profile.main.clone();
+        Ok(Self::new(site, project, warehouse, folder.into(), production, BTreeMap::new(), shifts, events))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        site: Site,
+        project: Project,
+        warehouse: Arc<Warehouse>,
+        folder: PathBuf,
+        production: Option<String>,
+        saved: BTreeMap<String, NodeState>,
+        shifts: Shifts,
+        events: Events,
+    ) -> Self {
+        Self {
+            root: site.root.clone(),
+            site,
             warehouse,
-            project: RwLock::new(project),
-            states: Mutex::new(states),
+            folder,
+            production,
+            states: Mutex::new(carry_over(&project, saved)),
+            project: RwLock::new(Arc::new(project)),
             trials: Mutex::default(),
             raids: AtomicU64::default(),
             run: Mutex::default(),
-            job: Mutex::default(),
-            events: broadcast::channel(4096).0,
-        })
+            shifts,
+            events,
+        }
+    }
+
+    /// What a release next to this workshop uses as well.
+    pub fn shared(&self) -> (Arc<Warehouse>, Shifts, Events) {
+        (self.warehouse.clone(), self.shifts.clone(), self.events.clone())
     }
 
     pub fn project(&self) -> Arc<Project> {
@@ -212,7 +347,8 @@ impl Engine {
         self.events.subscribe()
     }
 
-    pub fn publish(&self, event: serde_json::Value) {
+    pub fn publish(&self, mut event: serde_json::Value) {
+        event["release"] = self.production.is_some().into();
         let _ = self.events.send(event.to_string().into());
     }
 
@@ -220,6 +356,7 @@ impl Engine {
         let project = self.project();
         json!({
             "type": "snapshot",
+            "release": self.production.is_some(),
             "project": *project,
             "states": *lock(&self.states),
             "run": *lock(&self.run),
@@ -238,56 +375,43 @@ impl Engine {
         serde_json::Value::Object(all.collect())
     }
 
-    /// Picks up edits made on disk. Does nothing while a run is using the old version.
+    /// Picks up edits made on disk. Does nothing while a run is using the old version. A release has its
+    /// own copy of the project, so that doesn't matter.
     pub fn reload(&self) -> Result<bool> {
-        let job = lock(&self.job);
-        if job.is_some() {
+        let roster = lock(&self.shifts.0);
+        if roster.job.as_ref().is_some_and(|job| !job.release) {
             return Ok(false);
         }
-        let project = Arc::new(Project::load(&self.root)?);
+        let project = Arc::new(Project::load(&self.site)?);
         let mut states = lock(&self.states);
         *states = carry_over(&project, std::mem::take(&mut states));
         *self.project.write().unwrap_or_else(|e| e.into_inner()) = project;
         drop(states);
-        drop(job);
+        drop(roster);
         self.publish(self.snapshot());
         Ok(true)
     }
 
     pub fn plan(&self, request: &RunRequest) -> Result<Plan> {
-        let mut job = lock(&self.job);
-        if job.is_some() {
-            bail!("The factory is already running");
-        }
+        self.plan_in(self.shifts.start(false)?, request)
+    }
+
+    pub fn plan_in(&self, shift: Arc<Shift>, request: &RunRequest) -> Result<Plan> {
         let project = self.project();
         let states = lock(&self.states).clone();
         let nodes = select(&project, &states, request)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        *job = Some(Job { cancel: cancel.clone(), handles: Vec::new() });
-        Ok(Plan { project, nodes, full_refresh: request.full_refresh, before: states, cancel, trial: false })
+        Ok(Plan { project, nodes, full_refresh: request.full_refresh, before: states, shift, trial: false })
     }
 
     /// Stops the run and returns once it has really stopped.
     pub fn stop(&self) {
-        let Some(run) = lock(&self.job).as_ref().map(|j| j.cancel.clone()) else { return };
-        loop {
-            {
-                let job = lock(&self.job);
-                // A run that started in the meantime is none of our business.
-                let Some(job) = job.as_ref().filter(|j| Arc::ptr_eq(&j.cancel, &run)) else { return };
-                job.cancel.store(true, Ordering::SeqCst);
-                // Repeated, because a query that is only just starting misses an interrupt.
-                job.handles.iter().for_each(|h| h.interrupt());
-            }
-            thread::sleep(Duration::from_millis(30));
-        }
+        self.shifts.stop();
     }
 
     /// Runs the plan and returns when it's finished.
     pub fn execute(&self, plan: Plan) -> Result<RunState> {
         let started = Instant::now();
         let result = self.execute_units(&plan);
-        let stopped = plan.cancel.load(Ordering::SeqCst);
         let saved = {
             let mut states = lock(&self.states);
             for index in &plan.nodes {
@@ -304,22 +428,24 @@ impl Engine {
             }
             let json = serde_json::to_string(&*states);
             drop(states);
-            json.map_err(Into::into).and_then(|json| self.warehouse.save_state(&json))
+            // A release is only for now. Nobody goes on with it later.
+            if self.production.is_some() { Ok(()) } else { json.map_err(Into::into).and_then(|json| self.warehouse.save_state(&json)) }
         };
-        let run = self.finish(started, stopped);
+        let run = self.finish(plan.shift, started);
         // Only now, so a failed save can't leave the factory stuck in "running".
         result.and(saved).map(|()| run)
     }
 
-    fn finish(&self, started: Instant, stopped: bool) -> RunState {
+    fn finish(&self, shift: Arc<Shift>, started: Instant) -> RunState {
         let run = {
             let mut run = lock(&self.run);
             run.running = false;
-            run.stopped = stopped;
+            run.stopped = shift.cancelled();
             run.ms = started.elapsed().as_millis() as u64;
             run.clone()
         };
-        *lock(&self.job) = None;
+        // First, because whoever hears that it's over may want to start something else.
+        drop(shift);
         self.publish(self.snapshot());
         run
     }
@@ -349,10 +475,10 @@ impl Engine {
         }
         self.publish(self.snapshot());
 
-        let lease = self.warehouse.lease(&project.databases);
-        let mut conns = self.workers()?;
+        let lease = self.warehouse.lease(&project.profile.databases);
+        let mut conns = self.workers(&plan.shift)?;
         create_schemas(&conns[0], plan)?;
-        schedule(&mut conns, &units, &needs, &plan.cancel, |conn, unit, blocked| {
+        schedule(&mut conns, &units, &needs, &plan.shift.cancel, |conn, unit, blocked| {
             let bad = match unit {
                 Unit::Node(n) => self.run_node(conn, &project.nodes[n], plan, blocked, &lease.errors),
                 Unit::Check(n, c) => self.run_check(conn, &project.nodes[n], c, plan, blocked),
@@ -364,12 +490,34 @@ impl Engine {
     }
 
     /// Connections to work with, which stop() can interrupt.
-    fn workers(&self) -> Result<Vec<Connection>> {
-        let conns = (0..WORKERS).map(|_| self.warehouse.connect()).collect::<Result<Vec<_>>>()?;
-        if let Some(job) = lock(&self.job).as_mut() {
-            job.handles = conns.iter().map(Connection::interrupt_handle).collect();
-        }
+    fn workers(&self, shift: &Shift) -> Result<Vec<Connection>> {
+        let conns = (0..WORKERS).map(|_| self.connect()).collect::<Result<Vec<_>>>()?;
+        shift.watch(&conns);
         Ok(conns)
+    }
+
+    /// A name without a database means something in this factory. In a release, that must never be a
+    /// table from the workshop that happens to have the same name.
+    pub fn connect(&self) -> Result<Connection> {
+        let conn = self.warehouse.connect()?;
+        if self.production.is_some() {
+            warehouse::stand_in(&conn, RELEASE)?;
+        }
+        Ok(conn)
+    }
+
+    /// In a release, an incremental table goes on from the one in production, with the same keys and
+    /// other rules, so whatever would go wrong there goes wrong here.
+    fn bring_history(&self, conn: &Connection, node: &Node, full_refresh: bool) -> Result<()> {
+        let (Some(production), Some(relation)) = (&self.production, &node.relation) else { return Ok(()) };
+        if node.kind != Kind::Incremental || warehouse::from_scratch(node, full_refresh) {
+            return Ok(());
+        }
+        let place = production::place(&relation.schema, &relation.name);
+        match production::catalog(conn, production)?.remove(&place) {
+            Some((there, shape)) if !shape.view => production::copy(conn, &shape, &there, relation),
+            _ => Ok(()),
+        }
     }
 
     /// Returns the name to blame when whatever comes next can't run.
@@ -395,9 +543,13 @@ impl Engine {
         let result = match (&node.error, unreachable) {
             (Some(why), _) | (None, Some(why)) => Err(anyhow!(why.clone())),
             (None, None) if node.kind == Kind::Exposure => Ok(None),
-            (None, None) => guarded(|| warehouse::build(conn, node, plan.full_refresh)).map(Some),
+            (None, None) => guarded(|| {
+                self.bring_history(conn, node, plan.full_refresh)?;
+                warehouse::build(conn, node, plan.full_refresh)
+            })
+            .map(Some),
         };
-        if plan.cancel.load(Ordering::SeqCst) && result.is_err() {
+        if plan.shift.cancelled() && result.is_err() {
             return Some(node.name.clone());
         }
         let bad = result.is_err();
@@ -413,7 +565,7 @@ impl Engine {
                 }
                 Err(why) => {
                     s.status = Status::Error;
-                    s.message = Some(why.to_string());
+                    s.message = Some(format!("{why:#}"));
                 }
             }
         });
@@ -434,7 +586,7 @@ impl Engine {
             Ok(sql) => guarded(|| warehouse::failures(conn, sql)).map_err(|e| e.to_string()),
             Err(why) => Err(why.clone()),
         };
-        if plan.cancel.load(Ordering::SeqCst) && result.is_err() {
+        if plan.shift.cancelled() && result.is_err() {
             return None;
         }
         let stops = stops(check, &result);
@@ -491,16 +643,16 @@ impl Engine {
     }
 
     pub fn plan_raid(&self, request: &RaidRequest) -> Result<Raid> {
+        self.plan_raid_in(self.shifts.start(false)?, request, None)
+    }
+
+    pub fn plan_raid_in(&self, shift: Arc<Shift>, request: &RaidRequest, until: Option<Instant>) -> Result<Raid> {
         let mut attacks = self.attacks(&request.node)?;
         if let Some(unknown) = request.attacks.iter().find(|id| !attacks.iter().any(|a| a.id == **id)) {
             bail!("There is no attack called '{unknown}' on this table");
         }
         attacks.retain(|a| request.attacks.is_empty() || request.attacks.contains(&a.id));
 
-        let mut job = lock(&self.job);
-        if job.is_some() {
-            bail!("The factory is already running");
-        }
         let project = self.project();
         let node = project.node(&request.node).context("That machine isn't in the project")?;
         let after = project.after(&node.id);
@@ -517,7 +669,7 @@ impl Engine {
         }
         let base = node.relation.clone().context("There is no table here")?;
         let swap = Swap { target: node.id.clone(), after: after.iter().map(|i| project.nodes[*i].id.clone()).collect() };
-        let trial = Project::load_trial(&self.root, swap)?;
+        let trial = Project::load_trial(&self.site, swap)?;
         let same = |(a, b): (&Node, &Node)| a.id == b.id && a.raw == b.raw && a.checks.len() == b.checks.len();
         if trial.nodes.len() != project.nodes.len() || !trial.nodes.iter().zip(&project.nodes).all(same) {
             bail!("The project changed just now. Try again.");
@@ -526,11 +678,9 @@ impl Engine {
         let mut nodes = vec![target];
         nodes.extend(after);
         nodes.sort_unstable();
-        let cancel = Arc::new(AtomicBool::new(false));
-        *job = Some(Job { cancel: cancel.clone(), handles: Vec::new() });
-        let plan = Plan { project: Arc::new(trial), nodes, full_refresh: true, before, cancel, trial: true };
+        let plan = Plan { project: Arc::new(trial), nodes, full_refresh: true, before, shift, trial: true };
         let number = self.raids.fetch_add(1, Ordering::Relaxed);
-        Ok(Raid { plan, target, base, attacks, basis: attack::basis(&project, &node.id), number })
+        Ok(Raid { plan, target, base, attacks, basis: attack::basis(&project, &node.id), number, until })
     }
 
     /// Carries out every attack of a raid. The factory itself isn't touched.
@@ -547,10 +697,9 @@ impl Engine {
         }
         self.publish(self.snapshot());
         let result = guarded(|| self.attack_all(&raid));
-        let stopped = raid.plan.cancel.load(Ordering::SeqCst);
-        let run = self.finish(started, stopped);
+        let run = self.finish(raid.plan.shift, started);
         // Whatever an interrupted query says isn't news.
-        if stopped { Ok(run) } else { result.map(|()| run) }
+        if run.stopped { Ok(run) } else { result.map(|()| run) }
     }
 
     fn attack_all(&self, raid: &Raid) -> Result<()> {
@@ -558,15 +707,15 @@ impl Engine {
         let target = &project.nodes[raid.target];
         let copy = &target.relation.as_ref().context("There is no table here")?.sql;
         let work = units(project, plan);
-        let _lease = self.warehouse.lease(&project.databases);
-        let arena = self.warehouse.arena()?;
-        let mut conns = self.workers()?;
+        let _lease = self.warehouse.lease(&project.profile.databases);
+        let arena = self.warehouse.arena(&self.folder)?;
+        let mut conns = self.workers(&plan.shift)?;
         let notebook = format!("CREATE SCHEMA IF NOT EXISTS {TRIAL}.{NOTEBOOK}");
         let play = |conns: &mut [Connection], sql: &str, restless: &Restless| -> Result<Option<Round>> {
             create_schemas(&conns[0], plan)?;
             conns[0].execute_batch(&format!("{notebook}; CREATE OR REPLACE VIEW {copy} AS {sql}"))?;
             let round = self.play(conns, &work, raid, restless);
-            Ok((!plan.cancel.load(Ordering::SeqCst)).then_some(round))
+            Ok((!plan.shift.cancelled()).then_some(round))
         };
         let good = |base: &str| format!("SELECT * FROM {base}");
 
@@ -604,7 +753,7 @@ impl Engine {
         restless.learn(&again, &control);
         control.also(first);
         self.step_done();
-        let notes = |control: &Round, restless: &Restless| {
+        let notes = |control: &Round, restless: &Restless, left: usize| {
             let (broken, red) = (control.broken(project, &after), control.always_red(project));
             let grows = |i: &&usize| project.nodes[**i].kind == Kind::Incremental;
             let names: Vec<&str> = after.iter().filter(grows).map(|i| project.nodes[*i].name.as_str()).collect();
@@ -618,20 +767,32 @@ impl Engine {
                 .then(|| format!("Left out, because it doesn't work without the gremlin either: {}.", broken.join(", ")));
             let red = (!red.is_empty())
                 .then(|| format!("Already failing on the good data, so these can't notice anything new: {}.", red.join(", ")));
-            from_scratch.into_iter().chain(left_out).chain(red).chain(restless.notes(project)).collect::<Vec<_>>()
+            let late = (left > 0).then(|| format!("There was no time for {left} more attacks."));
+            from_scratch.into_iter().chain(left_out).chain(red).chain(restless.notes(project)).chain(late).collect::<Vec<_>>()
         };
-        let mut rounds = Vec::new();
-        for attack in &raid.attacks {
+        let judge = |control: &Round, restless: &Restless, round: &Round| {
+            let verdict = attack::judge(project, &target.id, control, restless, round);
+            // Everything is checked before a release goes out, so one red light is enough to keep it in.
+            let caught = self.production.is_some() && verdict.alarms.iter().any(|alarm| alarm.stops);
+            if caught { Verdict { outcome: Outcome::Caught, ..verdict } } else { verdict }
+        };
+        let (mut rounds, mut left) = (Vec::new(), 0);
+        for (index, attack) in raid.attacks.iter().enumerate() {
+            if raid.until.is_some_and(|until| Instant::now() > until) {
+                left = raid.attacks.len() - index;
+                lock(&self.trials).entry(target.id.clone()).or_default().notes = notes(&control, &restless, left);
+                break;
+            }
             let damage = attack.plan(&conns[0], &base)?;
             let round = match &damage.sql {
                 Some(sql) => play(&mut conns, sql, &restless)?,
                 None => None,
             };
-            if plan.cancel.load(Ordering::SeqCst) {
+            if plan.shift.cancelled() {
                 return Ok(());
             }
             let verdict = match &round {
-                Some(round) => attack::judge(project, &target.id, &control, &restless, round),
+                Some(round) => judge(&control, &restless, round),
                 None => Verdict { outcome: Outcome::Harmless, alarms: Vec::new(), nodes: BTreeMap::new(), reached: Vec::new() },
             };
             let report = Report {
@@ -645,10 +806,10 @@ impl Engine {
                 basis: raid.basis.clone(),
             };
             let details = attack::details(&conns[0], project, target, &base, &report, &damage, &restless);
-            if plan.cancel.load(Ordering::SeqCst) {
+            if plan.shift.cancelled() {
                 return Ok(());
             }
-            self.report(report, details, notes(&control, &restless));
+            self.report(report, details, notes(&control, &restless, 0));
             rounds.extend(round.map(|round| (attack, round)));
             self.step_done();
         }
@@ -664,10 +825,10 @@ impl Engine {
         if control.also(last) || !surprises.is_empty() {
             let mut trials = lock(&self.trials);
             let trials = trials.entry(target.id.clone()).or_default();
-            trials.notes = notes(&control, &restless);
+            trials.notes = notes(&control, &restless, left);
             for (attack, round) in rounds {
                 if let Some((report, details)) = trials.found.iter_mut().find(|(r, _)| r.attack.id == attack.id) {
-                    let verdict = attack::judge(project, &target.id, &control, &restless, &round);
+                    let verdict = judge(&control, &restless, &round);
                     details.revise(&report.verdict, &verdict, &surprises);
                     report.verdict = verdict;
                 }
@@ -702,7 +863,7 @@ impl Engine {
     /// Runs everything after the raw table once, in the trial.
     fn play(&self, conns: &mut [Connection], (units, needs): &(Vec<Unit>, Vec<Vec<usize>>), raid: &Raid, restless: &Restless) -> Round {
         let (project, round) = (&raid.plan.project, Mutex::new(Round::default()));
-        schedule(conns, units, needs, &raid.plan.cancel, |conn, unit, blocked| match unit {
+        schedule(conns, units, needs, &raid.plan.shift.cancel, |conn, unit, blocked| match unit {
             Unit::Node(n) if project.nodes[n].kind == Kind::Exposure => blocked,
             Unit::Node(n) => {
                 let node = &project.nodes[n];
@@ -753,8 +914,8 @@ impl Engine {
         let node = project.node(node).context("That machine isn't in the project")?;
         let check = node.checks.iter().find(|c| c.id == check).context("That check isn't in the project")?;
         let sql = check.sql.as_ref().map_err(|e| anyhow!(e.clone()))?;
-        let _lease = self.warehouse.lease(&project.databases);
-        warehouse::look(&self.warehouse.connect()?, &format!("({sql}\n)"), limit)
+        let _lease = self.warehouse.glance(&project.profile.databases)?;
+        warehouse::look(&self.connect()?, &format!("({sql}\n)"), limit)
     }
 
     fn with_table<T>(&self, id: &str, work: impl FnOnce(&Connection, &str) -> Result<T>) -> Result<T> {
@@ -765,11 +926,11 @@ impl Engine {
             (Kind::Ephemeral, _) => format!("({}\n)", node.compiled),
             (_, Some(relation)) => relation.sql.clone(),
         };
-        let lease = self.warehouse.lease(&project.databases);
+        let lease = self.warehouse.glance(&project.profile.databases)?;
         if let Some(why) = node.relation.as_ref().and_then(|r| lease.errors.get(&r.database)) {
             bail!(why.clone());
         }
-        work(&self.warehouse.connect()?, &from)
+        work(&self.connect()?, &from)
     }
 }
 
@@ -844,7 +1005,7 @@ fn schedule(
 }
 
 /// A bug while building one machine must not leave the others waiting for it forever.
-fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(anyhow!("Gremlin hit a bug here. The terminal has the details.")))
 }
 

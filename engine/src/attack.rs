@@ -1,7 +1,7 @@
 //! What the gremlin does to raw data, and how to tell whether anyone noticed. It only breaks copies,
 //! in a database that's thrown away afterwards.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use duckdb::Connection;
@@ -781,18 +781,57 @@ pub fn details(
 fn change(conn: &Connection, node: &Node, restless: Option<&Difference>) -> Result<Change> {
     let relation = node.relation.as_ref().ok_or_else(|| anyhow::anyhow!("There is no table here"))?;
     let [now, before] = [TRIAL, CONTROL].map(|database| crate::jinja::Relation::table(database, &relation.schema, &relation.name).sql);
-    let there: HashSet<String> = columns(conn, &now)?.into_iter().map(|c| c.name).collect();
-    let shared =
-        columns(conn, &before)?.into_iter().filter(|c| there.contains(&c.name) && !restless.is_some_and(|r| r.columns.contains(&c.name)));
+    let nothing = BTreeSet::new();
+    examples(conn, &node.id, &before, &now, restless.map_or(&nothing, |r| &r.columns))
+}
+
+/// A few of the rows that are only in one of two versions of a table.
+pub fn examples(conn: &Connection, node: &str, before: &str, now: &str, skip: &BTreeSet<String>) -> Result<Change> {
+    let [gone, new] = only(conn, before, now, skip)?.map(|rows| look(conn, &format!("(FROM {rows} ORDER BY ALL)"), EVIDENCE));
+    Ok(Change { node: node.into(), before: gone?, now: new? })
+}
+
+/// Queries for the rows that are only in the first table, and for those that are only in the second. They
+/// are compared by the columns that both have, and fractions only have to be close.
+fn only(conn: &Connection, one: &str, other: &str, skip: &BTreeSet<String>) -> Result<[String; 2]> {
+    let there: HashMap<String, String> = columns(conn, other)?.into_iter().map(|c| (c.name, c.kind)).collect();
+    let shared = columns(conn, one)?.into_iter().filter(|c| !skip.contains(&c.name));
     let list: Vec<String> = shared
-        .map(|c| {
-            let name = quote_ident(&c.name);
-            if is_float(&c.kind) { format!("round({name}, 6) AS {name}") } else { name }
+        .filter_map(|c| {
+            let (name, kinds) = (quote_ident(&c.name), [&c.kind, there.get(&c.name)?]);
+            let numbers = kinds.iter().all(|kind| is_number(kind));
+            Some(if numbers && kinds.iter().any(|kind| is_float(kind)) {
+                format!("round({name}, 6) AS {name}")
+            } else if numbers || kinds[0] == kinds[1] {
+                name
+            } else {
+                // Everything can be written as text, but a date isn't a number.
+                format!("{name}::VARCHAR AS {name}")
+            })
         })
         .collect();
+    if list.is_empty() {
+        bail!("These two have no column in common");
+    }
     let list = list.join(", ");
-    let only = |a: &str, b: &str| look(conn, &format!("(SELECT {list} FROM {a} EXCEPT ALL SELECT {list} FROM {b} ORDER BY ALL)"), EVIDENCE);
-    Ok(Change { node: node.id.clone(), before: only(&before, &now)?, now: only(&now, &before)? })
+    let rest = |a: &str, b: &str| format!("(SELECT {list} FROM {a} EXCEPT ALL SELECT {list} FROM {b})");
+    Ok([rest(one, other), rest(other, one)])
+}
+
+/// How many rows are only in the first table, and how many are only in the second. Nothing when that would
+/// take too long.
+pub fn turnover(conn: &Connection, before: &str, now: &str) -> Result<Option<(u64, u64)>> {
+    if count(conn, before)?.max(count(conn, now)?) > COMPARABLE {
+        return Ok(None);
+    }
+    let [gone, new] = only(conn, before, now, &BTreeSet::new())?;
+    Ok(Some((count(conn, &gone)?, count(conn, &new)?)))
+}
+
+/// The columns that don't have the same values in both tables. Fractions only have to be close.
+pub fn other_values(conn: &Connection, before: &str, now: &str) -> Result<BTreeSet<String>> {
+    let nothing = BTreeSet::new();
+    Ok(Difference::between(&digest(conn, before, &nothing)?, &digest(conn, now, &nothing)?).columns)
 }
 
 /// Which check would have noticed. It's only shown as code when it really does, and when it has

@@ -30,3 +30,19 @@ export function swap(parent: HTMLElement, ...children: HTMLElement[]): void {
 }
 
 export const note = (text: string) => h("p", { class: "note" }, text);
+
+/** Something to paste into a file or a terminal. */
+export function recipe(code: string, where: string): HTMLElement {
+  const text = h("pre", { class: "sql", tabindex: "0" }, code);
+  const copy = h("button", { onclick: async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      copy.textContent = "Copied";
+    } catch {
+      getSelection()?.selectAllChildren(text);
+      copy.textContent = "Selected, now press Ctrl+C";
+    }
+    setTimeout(() => (copy.textContent = "Copy"), 2000);
+  } }, "Copy");
+  return h("div", { class: "recipe" }, h("div", { class: "recipe-line" }, h("span", { class: "hint" }, where), copy), text);
+}

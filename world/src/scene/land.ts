@@ -1,6 +1,6 @@
 // The land around the factory.
 import * as THREE from "three";
-import type { Layout } from "../layout";
+import { PAD, type Layout } from "../layout";
 import { COLORS } from "./palette";
 import { paint, part, seeded, solid } from "./shapes";
 
@@ -77,6 +77,8 @@ function busyMap(layout: Layout): (x: number, z: number) => boolean {
     for (let x = Math.floor(x0 / cell); x <= Math.floor(x1 / cell); x++) for (let z = Math.floor(z0 / cell); z <= Math.floor(z1 / cell); z++) busy.add(`${x},${z}`);
   };
   for (const { x, z } of layout.spots.values()) mark(x - 5, z - 5, x + 5, z + 5);
+  mark(layout.pad.x - PAD - 6, layout.pad.z - 2, layout.pad.x, layout.pad.z + 2);
+  mark(layout.pad.x - PAD - 0.5, layout.pad.z - PAD - 0.5, layout.pad.x + PAD + 0.5, layout.pad.z + PAD + 0.5);
   for (const { points } of layout.belts) {
     points.slice(1).forEach(([bx, bz], i) => {
       const [ax, az] = points[i]!;
@@ -95,7 +97,7 @@ function shade(geometry: THREE.BufferGeometry, layout: Layout, centre: { x: numb
   for (let i = 0; i < position.count; i++) {
     const [x, z] = [position.getX(i) + centre.x, position.getZ(i) + centre.z];
     mix.copy(grass).lerp(dark, smooth(0.35, 0.7, noise(x * 0.03, z * 0.03)));
-    let nearest = Infinity;
+    let nearest = Math.max(0, Math.hypot(layout.pad.x - x, layout.pad.z - z) - PAD + 3);
     for (const s of spots) nearest = Math.min(nearest, Math.hypot(s.x - x, s.z - z));
     mix.lerp(dirt, (1 - smooth(4, 13, nearest + noise(x * 0.12, z * 0.12) * 5)) * 0.8);
     colors.set([mix.r, mix.g, mix.b], i * 3);

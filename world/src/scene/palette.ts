@@ -1,6 +1,8 @@
 // Every colour in the world. The ground is quiet, so machines, belts and data stand out.
 export const COLORS = {
   sky: 0xd9d6c3,
+  /** The sky over a release. */
+  dusk: 0xb4c4d6,
   grass: 0x7c8a5a,
   grassDark: 0x66754a,
   dirt: 0x9a8a63,

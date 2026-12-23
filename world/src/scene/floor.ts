@@ -34,6 +34,8 @@ export class Floor {
   readonly group = new THREE.Group();
   readonly placed = new Map<string, Placed>();
   readonly belts: Belts;
+  /** The colours of the raw data that every table is made from. */
+  readonly ores: Map<string, THREE.Color[]>;
   private readonly lines = new Map<Kind, Line>();
   private readonly lamps: THREE.InstancedMesh;
   private readonly halos: THREE.InstancedMesh;
@@ -101,9 +103,9 @@ export class Floor {
       });
     }
 
-    const ores = this.oreColors(project);
-    this.addOre(all, ores);
-    this.belts = new Belts(layout.belts.map((path) => makeBelt(path, ores.get(path.from)!)));
+    this.ores = this.oreColors(project);
+    this.addOre(all, this.ores);
+    this.belts = new Belts(layout.belts.map((path) => makeBelt(path, this.ores.get(path.from)!)));
     this.group.add(this.belts.group);
 
     const puff = new THREE.MeshStandardMaterial({ transparent: true, opacity: 0.5, roughness: 1, depthWrite: false });
@@ -256,11 +258,11 @@ export class Floor {
     this.puffs.instanceMatrix.needsUpdate = true;
   }
 
-  /** The machine under the mouse. */
-  pick(ray: THREE.Raycaster): string | null {
+  /** The machine under the mouse, and how far away that is. */
+  pick(ray: THREE.Raycaster): { id: string; distance: number } | null {
     const hits = [...this.lines.values()].flatMap((line) => ray.intersectObjects([line.body, line.rotor]).map((hit) => ({ hit, line })));
     const first = hits.sort((a, b) => a.hit.distance - b.hit.distance)[0];
-    return first ? first.line.placed[first.hit.instanceId!]!.node.id : null;
+    return first ? { id: first.line.placed[first.hit.instanceId!]!.node.id, distance: first.hit.distance } : null;
   }
 
   dispose(): void {

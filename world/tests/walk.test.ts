@@ -41,6 +41,15 @@ describe("walking", () => {
     expect(pushOut(spots, { ...free }, RADIUS)).toBeNull();
   });
 
+  it("walks around small things too", () => {
+    const small: Spot = { ...mart, id: "tower", x: 0, z: 0, dock: 0, size: [1, 1] };
+    expect(pushOut([small], { x: 1 + RADIUS + 0.01, z: 0 }, RADIUS)).toBeNull();
+    const you = { x: 0.8, z: 0.1 };
+    pushOut([small], you, RADIUS);
+    expect(you.x).toBeCloseTo(1 + RADIUS);
+    expect(walk({ x: -3, z: 0 }, { x: 3, z: 0.1 }, [small])).toBeLessThan(5);
+  });
+
   it("finds the way out of the corner between a dock and its machine", () => {
     for (const side of [1, -1]) {
       const corner = { x: mart.x - 0.5, z: mart.z + side * 2.6 };

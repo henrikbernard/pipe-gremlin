@@ -6,3 +6,8 @@ harbour_bikes:
       type: duckdb
       path: harbour_bikes.duckdb
       threads: 4
+    # Where the launch pad goes, and "gremlin deploy --target prod".
+    prod:
+      type: duckdb
+      path: harbour_bikes_prod.duckdb
+      threads: 4

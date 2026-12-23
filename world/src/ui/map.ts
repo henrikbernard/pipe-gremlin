@@ -1,4 +1,5 @@
 // The little map in the corner. Click it to go somewhere.
+import { PAD } from "../layout";
 import type { World } from "../world";
 import { LAMPS } from "../scene/palette";
 import { h } from "./dom";
@@ -30,10 +31,21 @@ export function miniMap(world: World): HTMLElement {
     for (const { points } of place.belts) points.forEach(([x, z], i) => g[i ? "lineTo" : "moveTo"](x, z));
     g.stroke();
     const size = Math.max(4.4, 5 / scale);
-    for (const { x, z, health } of place.nodes) {
+    for (const { x, z, health, changes } of place.nodes) {
       g.fillStyle = health === "idle" ? "#c9ccbf" : css(LAMPS[health]);
       g.fillRect(x - size / 2, z - size / 2, size, size);
+      if (!changes) continue;
+      // What a release changes in production.
+      const ring = size + 4.5 / scale;
+      g.strokeStyle = css(LAMPS.working);
+      g.lineWidth = 1.6 / scale;
+      g.strokeRect(x - ring / 2, z - ring / 2, ring, ring);
     }
+    g.beginPath();
+    g.arc(place.pad.x, place.pad.z, Math.max(PAD * 0.8, 6.5 / scale), 0, Math.PI * 2);
+    g.lineWidth = Math.max(1.2, 2.2 / scale);
+    g.strokeStyle = place.pad.health === "idle" ? "#c9ccbf" : css(LAMPS[place.pad.health]);
+    g.stroke();
     const dot = (x: number, z: number, r: number, color: string) => {
       g.beginPath();
       g.arc(x, z, r / scale, 0, Math.PI * 2);
@@ -50,9 +62,9 @@ export function miniMap(world: World): HTMLElement {
 
   canvas.addEventListener("click", (e) => {
     const place = world.overview();
-    if (!place?.nodes.length) return;
+    if (!place) return;
     const [x, z] = [(e.offsetX - view.x) / view.scale, (e.offsetY - view.z) / view.scale];
-    const nearest = place.nodes.reduce((a, b) => (Math.hypot(b.x - x, b.z - z) < Math.hypot(a.x - x, a.z - z) ? b : a));
+    const nearest = [place.pad, ...place.nodes].reduce((a, b) => (Math.hypot(b.x - x, b.z - z) < Math.hypot(a.x - x, a.z - z) ? b : a));
     world.travel(nearest.id);
   });
   return canvas;

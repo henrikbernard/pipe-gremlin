@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
@@ -21,9 +21,19 @@ use crate::{
 pub const WORKSHOP: &str = "workshop";
 /// Where the workshop keeps the results of earlier runs.
 pub const NOTEBOOK: &str = "_gremlin";
+/// The catalog name of the empty database that Gremlin starts from when there is no workshop.
+pub const DESK: &str = "gremlin_desk";
 /// The catalog names of the throwaway databases in which the gremlin breaks things.
 pub const TRIAL: &str = "gremlin_trial";
 pub const CONTROL: &str = "gremlin_control";
+/// The catalog name of the database in which a release is built and checked.
+pub const RELEASE: &str = "gremlin_release";
+/// The catalog name of the empty database that shows what production will make of a release.
+pub const DRAFT: &str = "gremlin_draft";
+/// The catalog name of the database with the tables that a release replaced.
+pub const SAVED: &str = "gremlin_saved";
+/// Where production keeps the list of its releases.
+pub const JOURNAL: &str = "gremlin";
 /// Ephemeral models are pasted into each other, so their SQL can grow beyond all reason.
 const MAX_SQL: usize = 2_000_000;
 
@@ -102,15 +112,50 @@ impl Check {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
+    pub name: String,
     pub engine: String,
     pub target: String,
     pub schema: String,
+    pub threads: i64,
+    /// The main database, the way profiles.yml writes it.
+    pub path: String,
     /// Existing DuckDB files to read sources from. Always opened read-only.
     pub databases: Vec<(String, PathBuf)>,
-    /// The database that sources are in when they don't name one.
+    /// The database that dbt builds in, and that sources are in when they don't name one.
     pub main: Option<String>,
+}
+
+/// Which version of a project to read, and where its tables go.
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// The folder of the project. Its data, its profile and .gremlin are found from here.
+    pub root: PathBuf,
+    /// The folder with dbt_project.yml. Another one for a version that was put aside.
+    pub files: PathBuf,
+    /// The output in profiles.yml. None for the one that the profile picks itself.
+    pub target: Option<String>,
+    /// The database that the tables go to. None for the real one.
+    pub home: Option<&'static str>,
+}
+
+impl Site {
+    pub fn workshop(root: &Path) -> Self {
+        Self { root: root.into(), files: root.into(), target: None, home: Some(WORKSHOP) }
+    }
+}
+
+/// An output in profiles.yml.
+#[derive(Clone, Debug, Serialize)]
+pub struct Output {
+    pub name: String,
+    /// The one that's used when nobody asks for another.
+    pub usual: bool,
+    /// The database file, seen from the project.
+    pub file: Option<String>,
+    /// Why nothing can be deployed there.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,11 +166,14 @@ pub struct Project {
     pub nodes: Vec<Node>,
     /// Parts of the project that Gremlin noticed but can't use yet.
     pub notices: Vec<String>,
+    /// The notices about something that dbt would do in the database, or would check.
+    #[serde(skip)]
+    pub obstacles: Vec<String>,
     /// The folder for hand-written checks.
     #[serde(skip)]
     pub tests: String,
     #[serde(skip)]
-    pub databases: Vec<(String, PathBuf)>,
+    pub profile: Profile,
 }
 
 impl Project {
@@ -133,14 +181,76 @@ impl Project {
         self.nodes.iter().find(|n| n.id == id)
     }
 
-    pub fn load(root: &Path) -> Result<Self> {
-        Loader::new(root, None)?.load()
+    pub fn load(site: &Site) -> Result<Self> {
+        Loader::new(site, None)?.load()
+    }
+
+    pub fn name(root: &Path) -> Result<String> {
+        Ok(read_project(root)?.1)
+    }
+
+    /// What profiles.yml says about the target.
+    pub fn profile(site: &Site) -> Result<Profile> {
+        let (yml, name) = read_project(&site.files)?;
+        let profile = text(&yml["profile"]).unwrap_or(name);
+        read_profile(&site.root, &profile, site.target.as_deref(), &mut Notices::default())
+    }
+
+    /// Every output in profiles.yml.
+    pub fn outputs(root: &Path) -> Result<Vec<Output>> {
+        let (yml, name) = read_project(root)?;
+        let profile = text(&yml["profile"]).unwrap_or(name);
+        let Some(all) = find_profile(root, &profile)? else { return Ok(Vec::new()) };
+        let usual = text(&all["target"]).and_then(|t| render_profile_text(&t).ok()).unwrap_or_else(|| "default".into());
+        let names = all["outputs"].as_object().into_iter().flatten().map(|(name, _)| name.clone());
+        let outputs = names.map(|name| {
+            let place = read_profile(root, &profile, Some(&name), &mut Notices::default()).and_then(|p| {
+                if name.trim().is_empty() {
+                    bail!("Give this target a name, so you can type it to confirm a release.");
+                }
+                p.place().map(Path::to_path_buf)
+            });
+            let shown = |path: PathBuf| path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+            let (file, problem) = match place {
+                Ok(path) => (Some(shown(path)), None),
+                Err(why) => (None, Some(format!("{why:#}"))),
+            };
+            Output { usual: name == usual, name, file, problem }
+        });
+        Ok(outputs.collect())
+    }
+
+    /// Every file that dbt reads for this project, seen from its folder. Never the profile, because that
+    /// can have passwords in it. Another file with the same name can say something about models.
+    pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
+        let (yml, _) = read_project(root)?;
+        let mut found = BTreeSet::new();
+        for (key, default) in FOLDERS {
+            for folder in folders(&yml, key, default) {
+                let inside = folder.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+                if !inside {
+                    bail!(
+                        "dbt_project.yml has {key} outside the project ({}), so Gremlin can't keep a copy of this version.",
+                        folder.display()
+                    );
+                }
+                let files = walk(&root.join(folder), &["sql", "yml", "yaml", "csv", "py", "md"])?;
+                found.extend(files.iter().filter_map(|path| Some(path.strip_prefix(root).ok()?.to_path_buf())));
+            }
+        }
+        let own = ["dbt_project.yml", "packages.yml", "dependencies.yml", "package-lock.yml", "selectors.yml"].map(PathBuf::from);
+        found.extend(own.into_iter().filter(|name| root.join(name).is_file()));
+        // However it gets there: through another folder, or a link.
+        let profile = profile_file(root).and_then(|file| file.canonicalize().ok());
+        let secret = |path: &Path| profile.is_some() && root.join(path).canonicalize().ok() == profile;
+        found.retain(|path| path != Path::new("profiles.yml") && !secret(path));
+        Ok(found.into_iter().collect())
     }
 
     /// The same project, but with one raw table swapped for a copy that can be broken, and with
     /// everything after it built in the trial database. The rest still comes from the workshop.
-    pub fn load_trial(root: &Path, swap: Swap) -> Result<Self> {
-        let mut project = Loader::new(root, Some(swap))?.load()?;
+    pub fn load_trial(site: &Site, swap: Swap) -> Result<Self> {
+        let mut project = Loader::new(site, Some(swap))?.load()?;
         // A trial starts from nothing every time, so there's no history to protect.
         for node in &mut project.nodes {
             node.config.remove("full_refresh");
@@ -180,33 +290,57 @@ pub struct Swap {
     pub after: HashSet<String>,
 }
 
+/// What Gremlin noticed but can't use yet.
+#[derive(Default)]
+struct Notices {
+    all: BTreeSet<String>,
+    obstacles: BTreeSet<String>,
+}
+
+impl Notices {
+    /// Something without a place in the database.
+    fn mention(&mut self, text: impl Into<String>) {
+        self.all.insert(text.into());
+    }
+
+    /// Something that dbt would do in the database, or would check. Without it, production wouldn't be
+    /// what dbt makes of it.
+    fn lack(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.obstacles.insert(text.clone());
+        self.mention(text);
+    }
+}
+
 struct Loader {
+    /// The folder with dbt_project.yml.
     root: PathBuf,
+    /// The database that the tables go to.
+    home: String,
     name: String,
     yml: Json,
     profile: Profile,
     jinja: Jinja,
-    notices: Vec<String>,
+    notices: Notices,
     /// Why a setting couldn't be read, until someone picks it up with `take_trouble`.
     trouble: Option<String>,
     swap: Option<Swap>,
 }
 
 impl Loader {
-    fn new(root: &Path, swap: Option<Swap>) -> Result<Self> {
-        let file = root.join("dbt_project.yml");
-        if !file.exists() {
-            bail!("{} has no dbt_project.yml, so it isn't a dbt project", root.display());
-        }
-        let yml = read_yaml(&file)?;
-        let name = text(&yml["name"]).context("dbt_project.yml has no name")?;
-        let mut notices = Vec::new();
+    fn new(site: &Site, swap: Option<Swap>) -> Result<Self> {
+        let (yml, name) = read_project(&site.files)?;
+        let mut notices = Notices::default();
         let profile_name = text(&yml["profile"]).unwrap_or_else(|| name.clone());
-        let profile = read_profile(root, &profile_name, &mut notices)?;
+        let profile = read_profile(&site.root, &profile_name, site.target.as_deref(), &mut notices)?;
+        let home = match site.home {
+            Some(home) => home.to_string(),
+            None => profile.place().map(|_| profile.main.clone().unwrap_or_default())?,
+        };
         let vars = project_vars(&yml["vars"], &name);
-        let target = Target { name: profile.target.clone(), schema: profile.schema.clone(), database: WORKSHOP.into() };
+        let target = Target::new(&profile, &home);
         let jinja = Jinja::new(&name, &target, vars);
-        Ok(Self { root: root.into(), name, yml, profile, jinja, notices, trouble: None, swap })
+        Ok(Self { root: site.files.clone(), home, name, yml, profile, jinja, notices, trouble: None, swap })
     }
 
     fn load(mut self) -> Result<Project> {
@@ -216,11 +350,9 @@ impl Loader {
             macro_files.push((self.relative(path), read(path)?));
         }
         for (path, why) in self.jinja.add_macros(macro_files) {
-            self.notices.push(format!("{path} was skipped. {why}"));
+            self.notices.lack(format!("{path} was skipped. {why}"));
         }
-        if self.root.join("packages.yml").exists() || self.root.join("dependencies.yml").exists() {
-            self.notices.push("dbt packages aren't loaded yet. Models that use one show an error.".into());
-        }
+        self.look_for_the_rest()?;
 
         let mut props = Props::default();
         for path in self.yaml_files()? {
@@ -228,9 +360,14 @@ impl Loader {
             props.add(yml, &self.relative(&path), &mut self.notices);
         }
 
+        // To dbt, target.database is the real one, and that's where raw data is.
+        let real = self.profile.main.clone().unwrap_or_else(|| "memory".into());
+        self.jinja.set_database(&real);
         let mut nodes = self.sources(&props)?;
+        self.jinja.set_database(&self.home);
         nodes.extend(self.seeds(&props)?);
         nodes.extend(self.models(&props)?);
+        self.look_for_strays(&props)?;
         nodes.extend(self.exposures(&props));
         self.link(&mut nodes)?;
         let mut nodes = sort(nodes)?;
@@ -240,10 +377,60 @@ impl Loader {
             node.fingerprint = fingerprint(node);
             node.revision = hash(&[&node.fingerprint, &node.raw]);
         }
-        self.notices.sort();
-        self.notices.dedup();
         let tests = self.folders("test-paths", "tests").first().map_or("tests".into(), |folder| self.relative(folder));
-        Ok(Project { name: self.name, target: self.profile.target, nodes, notices: self.notices, tests, databases: self.profile.databases })
+        let Notices { all, obstacles } = self.notices;
+        Ok(Project {
+            name: self.name,
+            target: self.profile.target.clone(),
+            nodes,
+            notices: all.into_iter().collect(),
+            obstacles: obstacles.into_iter().collect(),
+            tests,
+            profile: self.profile,
+        })
+    }
+
+    /// Whole parts of dbt that Gremlin doesn't have yet.
+    fn look_for_the_rest(&mut self) -> Result<()> {
+        if self.root.join("packages.yml").exists() || self.root.join("dependencies.yml").exists() {
+            self.notices.lack("dbt packages aren't loaded yet. Models that use one show an error.");
+        }
+        if !self.files("snapshot-paths", "snapshots", "sql")?.is_empty() {
+            self.notices.lack(skipped("Snapshots"));
+        }
+        if ["sql", "py"].iter().any(|kind| self.files("function-paths", "functions", kind).is_ok_and(|found| !found.is_empty())) {
+            self.notices.lack(skipped("Functions"));
+        }
+        for hook in ["on-run-start", "on-run-end"] {
+            if is_set(&self.yml[hook]) {
+                self.notices.lack(format!("{hook} is ignored."));
+            }
+        }
+        for name in ["generate_database_name", "generate_alias_name"] {
+            if self.jinja.has_macro(name) {
+                self.notices.lack(format!("The macro {name} is ignored."));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a file says about a model or seed that isn't there. After a typing mistake in a name, its
+    /// checks would never run.
+    fn look_for_strays(&mut self, props: &Props) -> Result<()> {
+        let mut known = HashSet::new();
+        for (key, default, kind) in [("model-paths", "models", "sql"), ("model-paths", "models", "py"), ("seed-paths", "seeds", "csv")] {
+            known.extend(self.files(key, default, kind)?.iter().map(|path| stem(path)));
+        }
+        for (name, prop) in &props.named {
+            // Every version has a file of its own, and that has another name.
+            if is_set(&prop["versions"]) {
+                self.notices.lack("Versions of models aren't supported yet.");
+            } else if !known.contains(name) {
+                let file = props.files.get(name).map_or("A file", String::as_str);
+                self.notices.mention(format!("{file} describes '{name}', but there is no model or seed with that name."));
+            }
+        }
+        Ok(())
     }
 
     fn relative(&self, path: &Path) -> String {
@@ -251,8 +438,7 @@ impl Loader {
     }
 
     fn folders(&self, key: &str, default: &str) -> Vec<PathBuf> {
-        let listed = self.yml[key].as_array().map(|a| a.iter().filter_map(text).collect::<Vec<_>>());
-        listed.unwrap_or_else(|| vec![default.into()]).iter().map(|p| self.root.join(p)).collect()
+        folders(&self.yml, key, default).iter().map(|folder| self.root.join(folder)).collect()
     }
 
     fn files(&self, key: &str, default: &str, extension: &str) -> Result<Vec<PathBuf>> {
@@ -265,13 +451,7 @@ impl Loader {
 
     fn yaml_files(&self) -> Result<Vec<PathBuf>> {
         let mut found = BTreeSet::new();
-        for (key, default) in [
-            ("model-paths", "models"),
-            ("seed-paths", "seeds"),
-            ("test-paths", "tests"),
-            ("snapshot-paths", "snapshots"),
-            ("macro-paths", "macros"),
-        ] {
+        for (key, default) in FOLDERS {
             for folder in self.folders(key, default) {
                 found.extend(walk(&folder, &["yml", "yaml"])?);
             }
@@ -299,6 +479,9 @@ impl Loader {
                 break;
             }
             collect_config(&level, &mut config);
+            for key in ["column_types", "persist_docs", "contract"].iter().filter(|key| level[**key].is_object()) {
+                self.notices.mention(format!("dbt ignores {key} in dbt_project.yml, because it has no plus sign in front of it: +{key}."));
+            }
         }
         self.render_config(&mut config);
         config
@@ -416,6 +599,7 @@ impl Loader {
             if config.get("enabled") == Some(&Json::Bool(false)) {
                 continue;
             }
+            self.look_for_ignored(&config);
             let relation = self.place(&name, "seed", &path, &folders, &config);
             let mut node = blank(format!("seed.{name}"), name, Kind::Seed);
             node.listed = props.files.get(&node.name).cloned();
@@ -438,7 +622,7 @@ impl Loader {
         let folders = self.folders("model-paths", "models");
         let python = self.files("model-paths", "models", "py")?.len();
         if python > 0 {
-            self.notices.push(format!("{python} Python model(s) were skipped. Gremlin only runs SQL models so far."));
+            self.notices.lack(format!("{python} Python model(s) were skipped. Gremlin only runs SQL models so far."));
         }
         let mut nodes = Vec::new();
         for path in self.files("model-paths", "models", "sql")? {
@@ -478,11 +662,7 @@ impl Loader {
             {
                 error.get_or_insert(why);
             }
-            for hook in ["pre_hook", "post_hook", "pre-hook", "post-hook"] {
-                if config.contains_key(hook) {
-                    self.notices.push("Hooks (pre_hook and post_hook) are ignored.".into());
-                }
-            }
+            self.look_for_ignored(&config);
             let relation = self.place(&name, "model", &path, &folders, &config);
             if let Err(why) = &relation {
                 error.get_or_insert(why.clone());
@@ -520,6 +700,31 @@ impl Loader {
         nodes
     }
 
+    /// Settings that Gremlin does nothing with, because they don't change which rows come out. They do
+    /// change what production looks like.
+    fn look_for_ignored(&mut self, config: &Map<String, Json>) {
+        let get = |key: &str| config.get(key).unwrap_or(&Json::Null);
+        if ["pre_hook", "post_hook", "pre-hook", "post-hook"].iter().any(|key| is_set(get(key))) {
+            self.notices.lack("Hooks (pre_hook and post_hook) are ignored.");
+        }
+        if get("contract")["enforced"] == true {
+            self.notices.lack("Contracts aren't enforced.");
+        }
+        if ["relation", "columns"].iter().any(|key| get("persist_docs")[key] == true) {
+            self.notices.lack("persist_docs is ignored.");
+        }
+        for key in ["indexes", "sql_header", "table_properties", "partitioned_by", "partition_by", "sorted_by", "sort_by"] {
+            if is_set(get(key)) {
+                self.notices.lack(format!("The setting {key} is ignored."));
+            }
+        }
+        let elsewhere =
+            text(get("database")).filter(|name| !self.profile.main.as_ref().is_some_and(|main| main.eq_ignore_ascii_case(name)));
+        if elsewhere.is_some_and(|name| !name.eq_ignore_ascii_case(&self.home)) {
+            self.notices.lack("Some models belong in another database than the rest. Gremlin builds them all in one.");
+        }
+    }
+
     /// Where a model or seed goes, honouring a project's own generate_schema_name macro.
     fn place(&mut self, name: &str, kind: &str, path: &Path, folders: &[PathBuf], config: &Map<String, Json>) -> Result<Relation, String> {
         let custom = config.get("schema").and_then(text);
@@ -547,15 +752,16 @@ impl Loader {
                 None => self.profile.schema.clone(),
             }
         };
-        if schema.eq_ignore_ascii_case(NOTEBOOK) {
-            return Err(format!("The schema '{NOTEBOOK}' is where Gremlin keeps its own notes. Pick another one."));
+        let reserved = [Some(NOTEBOOK), (self.home != WORKSHOP).then_some(JOURNAL)];
+        if let Some(own) = reserved.into_iter().flatten().find(|own| schema.eq_ignore_ascii_case(own)) {
+            return Err(format!("The schema '{own}' is where Gremlin keeps its own notes. Pick another one."));
         }
         let id = format!("{kind}.{name}");
         if let Some(copy) = self.broken_copy(&id, &alias) {
             return Ok(copy);
         }
         let in_trial = self.swap.as_ref().is_some_and(|swap| swap.after.contains(&id));
-        Ok(Relation::table(if in_trial { TRIAL } else { WORKSHOP }, &schema, &alias))
+        Ok(Relation::table(if in_trial { TRIAL } else { &self.home }, &schema, &alias))
     }
 
     /// Where the gremlin puts its broken version of a raw table, if this is the one it's after.
@@ -577,7 +783,7 @@ impl Loader {
                 bail!("Two models or seeds are called '{}'. Names must be unique in a dbt project.", node.name);
             }
             if let (Some(relation), false) = (&node.relation, matches!(node.kind, Kind::Source | Kind::Ephemeral))
-                && let Some(other) = places.insert(relation.sql.to_lowercase(), node.name.clone())
+                && let Some(other) = places.insert(relation.sql.to_ascii_lowercase(), node.name.clone())
             {
                 bail!("'{other}' and '{}' would both be written to {}.", node.name, relation.sql);
             }
@@ -694,8 +900,9 @@ impl Loader {
                 if config.get("enabled") == Some(&Json::Bool(false)) {
                     continue;
                 }
+                self.look_for_ignored_in_check(&config);
                 let needs = resolve(&seen);
-                let this = Relation::table(WORKSHOP, &self.profile.schema, &name);
+                let this = Relation::table(&self.home, &self.profile.schema, &name);
                 let blocking = !is_warning(config.get("severity"));
                 let sql = trouble.map_or_else(|| self.jinja.compile(&raw, &this, config, false), Err);
                 let seen_late = self.jinja.seen();
@@ -708,7 +915,7 @@ impl Loader {
                 // One that only shows at run time what it reads can't run, and that has to be seen somewhere.
                 let read = if needs.is_empty() { &late } else { &needs };
                 let Some(owner) = read.iter().filter_map(|id| order.get(id)).max() else {
-                    self.notices.push(format!("{} doesn't read any model, so it isn't run.", self.relative(&path)));
+                    self.notices.lack(format!("{} doesn't read any model, so it isn't run.", self.relative(&path)));
                     continue;
                 };
                 nodes[*owner].checks.push(Check { id, name, column: None, blocking, needs, sql });
@@ -726,6 +933,16 @@ impl Loader {
         let mut config = self.folder_config("tests", &folders, path);
         config.extend(self.folder_config("data_tests", &folders, path));
         config
+    }
+
+    fn look_for_ignored_in_check(&mut self, config: &Map<String, Json>) {
+        if ["error_if", "warn_if", "fail_calc"].iter().any(|key| config.contains_key(*key)) {
+            self.notices.lack("error_if, warn_if and fail_calc are ignored. Any failing row fails the check.");
+        }
+        if config.get("store_failures") == Some(&Json::Bool(true)) || config.get("store_failures_as").is_some_and(|how| how != "ephemeral")
+        {
+            self.notices.lack("store_failures is ignored. You can look at the failing rows, but they aren't kept in a table.");
+        }
     }
 
     fn generic_check(
@@ -769,9 +986,7 @@ impl Loader {
         if config.get("enabled") == Some(&Json::Bool(false)) {
             return None;
         }
-        if ["error_if", "warn_if", "fail_calc"].iter().any(|key| config.contains_key(*key)) {
-            self.notices.push("error_if, warn_if and fail_calc are ignored. Any failing row fails the check.".into());
-        }
+        self.look_for_ignored_in_check(&config);
 
         let model = match node.kind {
             Kind::Ephemeral => format!("(\n{}\n)", node.compiled),
@@ -838,7 +1053,7 @@ struct Props {
 }
 
 impl Props {
-    fn add(&mut self, yml: Json, file: &str, notices: &mut Vec<String>) {
+    fn add(&mut self, yml: Json, file: &str, notices: &mut Notices) {
         let list = |key: &str| yml[key].as_array().cloned().unwrap_or_default();
         for item in list("models").into_iter().chain(list("seeds")) {
             if let Some(name) = text(&item["name"]) {
@@ -848,11 +1063,14 @@ impl Props {
         }
         self.sources.extend(list("sources").into_iter().map(|s| (s, file.to_string())));
         self.exposures.extend(list("exposures").into_iter().map(|s| (s, file.to_string())));
-        for (key, label) in
-            [("snapshots", "Snapshots"), ("unit_tests", "Unit tests"), ("semantic_models", "Semantic models"), ("metrics", "Metrics")]
-        {
+        for (key, label) in [("snapshots", "Snapshots"), ("functions", "Functions"), ("unit_tests", "Unit tests")] {
             if yml[key].is_array() {
-                notices.push(format!("{label} aren't supported yet and were skipped."));
+                notices.lack(skipped(label));
+            }
+        }
+        for (key, label) in [("semantic_models", "Semantic models"), ("metrics", "Metrics")] {
+            if yml[key].is_array() {
+                notices.mention(skipped(label));
             }
         }
     }
@@ -933,22 +1151,6 @@ fn sort(nodes: Vec<Node>) -> Result<Vec<Node>> {
     Ok(sorted)
 }
 
-/// Settings that people write without a plus sign. Anything else without one is a folder.
-const CONFIG_KEYS: [&str; 11] = [
-    "materialized",
-    "schema",
-    "alias",
-    "enabled",
-    "tags",
-    "unique_key",
-    "incremental_strategy",
-    "column_types",
-    "quote_columns",
-    "severity",
-    "full_refresh",
-];
-
-/// Settings that change which rows end up in the table. Ignoring them would give a wrong result.
 /// Settings of the wrong kind, which dbt refuses. A guess could switch off what protects the data.
 fn mistyped(config: &Map<String, Json>) -> Option<String> {
     let set = |key: &str| config.get(key).filter(|value| !value.is_null());
@@ -1046,13 +1248,14 @@ fn inside(path: &Path, folders: &[PathBuf]) -> Vec<String> {
     inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()
 }
 
+/// As in dbt, a list of keys without a plus sign is a folder, and anything else is a setting.
 fn collect_config(level: &Json, config: &mut Map<String, Json>) {
     for (key, value) in level.as_object().into_iter().flatten() {
-        let name = key.strip_prefix('+').unwrap_or(key);
-        if !key.starts_with('+') && !(CONFIG_KEYS.contains(&name) && (!value.is_object() || name == "column_types")) {
-            continue;
+        match key.strip_prefix('+') {
+            Some(name) => put_config(config, name.trim(), value),
+            None if value.is_object() => {}
+            None => put_config(config, key, value),
         }
-        put_config(config, name, value);
     }
 }
 
@@ -1148,36 +1351,130 @@ fn project_vars(vars: &Json, project: &str) -> Map<String, Json> {
     all
 }
 
-fn read_profile(root: &Path, name: &str, notices: &mut Vec<String>) -> Result<Profile> {
+/// Settings in dbt_project.yml, and the name of the project.
+fn read_project(folder: &Path) -> Result<(Json, String)> {
+    let file = folder.join("dbt_project.yml");
+    if !file.exists() {
+        bail!("{} has no dbt_project.yml, so it isn't a dbt project", folder.display());
+    }
+    let yml = read_yaml(&file)?;
+    let name = text(&yml["name"]).context("dbt_project.yml has no name")?;
+    Ok((yml, name))
+}
+
+/// The folders in which dbt looks for files, and what they're called when nobody says.
+const FOLDERS: [(&str, &str); 7] = [
+    ("model-paths", "models"),
+    ("seed-paths", "seeds"),
+    ("test-paths", "tests"),
+    ("macro-paths", "macros"),
+    ("snapshot-paths", "snapshots"),
+    ("function-paths", "functions"),
+    ("analysis-paths", "analyses"),
+];
+
+fn folders(yml: &Json, key: &str, default: &str) -> Vec<PathBuf> {
+    let listed = yml[key].as_array().map(|a| a.iter().filter_map(text).map(PathBuf::from).collect());
+    listed.unwrap_or_else(|| vec![default.into()])
+}
+
+fn skipped(what: &str) -> String {
+    format!("{what} aren't supported yet and were skipped.")
+}
+
+/// Whether a setting says anything. An empty list is the same as no list.
+fn is_set(value: &Json) -> bool {
+    match value {
+        Json::Null | Json::Bool(false) => false,
+        Json::String(text) => !text.trim().is_empty(),
+        Json::Array(list) => list.iter().any(is_set),
+        Json::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+/// The profiles.yml that dbt would use.
+fn profile_file(root: &Path) -> Option<PathBuf> {
     let mut places: Vec<PathBuf> = std::env::var_os("DBT_PROFILES_DIR").map(PathBuf::from).into_iter().collect();
     places.push(root.into());
     places.extend(std::env::home_dir().map(|h| h.join(".dbt")));
-    let nothing = Profile { target: "dev".into(), schema: "main".into(), ..Profile::default() };
-    let Some(file) = places.iter().map(|p| p.join("profiles.yml")).find(|p| p.exists()) else {
-        return Ok(nothing);
-    };
-    let yml = read_yaml(&file)?;
-    let Some(profile) = yml.get(name) else {
-        notices.push(format!("profiles.yml has no profile called '{name}', so sources can't be found."));
-        return Ok(nothing);
+    places.iter().map(|p| p.join("profiles.yml")).find(|p| p.exists())
+}
+
+/// The part of profiles.yml that belongs to this project. None when there is no profiles.yml.
+fn find_profile(root: &Path, name: &str) -> Result<Option<Json>> {
+    let Some(file) = profile_file(root) else { return Ok(None) };
+    let mut yml = read_yaml(&file)?;
+    Ok(Some(yml.get_mut(name).map(Json::take).unwrap_or_default()))
+}
+
+impl Profile {
+    /// The file that dbt builds in, if a release can go there.
+    pub fn place(&self) -> Result<&Path> {
+        if self.engine != "duckdb" {
+            bail!("Gremlin can only deploy to DuckDB files so far, and '{}' isn't one.", self.target);
+        }
+        let main = self.databases.iter().find(|(alias, _)| self.main.as_ref() == Some(alias));
+        let main = main.with_context(|| format!("'{}' has no DuckDB file of its own, so there's nothing to deploy to.", self.target))?;
+        Ok(&main.1)
+    }
+}
+
+/// These say how DuckDB works, not what comes out.
+const HARMLESS: [&str; 10] = [
+    "threads",
+    "worker_threads",
+    "memory_limit",
+    "max_memory",
+    "temp_directory",
+    "max_temp_directory_size",
+    "extension_directory",
+    "autoload_known_extensions",
+    "autoinstall_known_extensions",
+    "enable_progress_bar",
+];
+
+fn read_profile(root: &Path, name: &str, wanted: Option<&str>, notices: &mut Notices) -> Result<Profile> {
+    let blank = Profile { name: name.into(), threads: 1, path: ":memory:".into(), ..Profile::default() };
+    let nothing = Profile { target: "dev".into(), schema: "main".into(), ..blank.clone() };
+    let profile = match (find_profile(root, name)?, wanted) {
+        (Some(profile), _) if !profile.is_null() => profile,
+        (None, Some(target)) => bail!("There is no profiles.yml, so nobody knows where '{target}' is."),
+        (_, Some(_)) => bail!("profiles.yml has no profile called '{name}'."),
+        (found, None) => {
+            if found.is_some() {
+                notices.mention(format!("profiles.yml has no profile called '{name}', so sources can't be found."));
+            }
+            return Ok(nothing);
+        }
     };
     let show = |value: &Json| -> Result<Option<String>> {
         text(value).map(|t| render_profile_text(&t)).transpose().map_err(|e| anyhow::anyhow!("profiles.yml: {e}"))
     };
-    let target = show(&profile["target"])?.unwrap_or_else(|| "default".into());
+    let target = match wanted {
+        Some(target) => target.to_string(),
+        None => show(&profile["target"])?.unwrap_or_else(|| "default".into()),
+    };
     let output = &profile["outputs"][&target];
     if output.is_null() {
         bail!("profiles.yml: '{name}' has no output called '{target}'");
     }
     let engine = show(&output["type"])?.unwrap_or_default();
     let schema = show(&output["schema"])?.unwrap_or_else(|| "main".into());
-    let mut result = Profile { schema, engine, target, ..Profile::default() };
+    let mut result = Profile { schema, engine, target, ..blank };
+    if let Some(threads) = show(&output["threads"])? {
+        // Without saying what it is. It can come from a variable that nobody should see.
+        result.threads = threads.trim().parse().context("profiles.yml: threads has to be a number")?;
+    }
+    if let Some(path) = show(&output["path"])? {
+        result.path = path;
+    }
     if result.engine == "duckdb" {
         let main = show(&output["path"])?.map(|p| (None, p, true));
         let mut found: Vec<(Option<String>, String, bool)> = main.into_iter().collect();
         for extra in output["attach"].as_array().into_iter().flatten() {
             if text(&extra["type"]).is_some_and(|t| t != "duckdb") {
-                notices.push("Attached databases other than DuckDB files aren't supported yet.".into());
+                notices.mention("Attached databases other than DuckDB files aren't supported yet.");
             } else if let Some(path) = show(&extra["path"])? {
                 found.push((text(&extra["alias"]), path, false));
             }
@@ -1186,17 +1483,19 @@ fn read_profile(root: &Path, name: &str, notices: &mut Vec<String>) -> Result<Pr
             if path == ":memory:" {
                 continue;
             }
-            if path.contains("://") || path.starts_with("md:") {
-                notices.push("Remote DuckDB databases aren't supported yet.".into());
+            // DuckDB takes what's in front of a colon for a kind of database: md:, ducklake: or https:.
+            let kind = path.split_once(':').map_or("", |(kind, _)| kind);
+            if kind.len() > 1 && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                notices.mention("Remote DuckDB databases aren't supported yet.");
                 continue;
             }
             let path = root.join(path);
             let alias = alias.unwrap_or_else(|| stem(&path));
             // Gremlin writes in its own folder, so nothing of yours may live there.
-            if path.canonicalize().unwrap_or(path.clone()).starts_with(root.join(".gremlin")) {
+            if leads_to(&path).starts_with(leads_to(&root.join(".gremlin"))) {
                 bail!("profiles.yml points at {}, which is Gremlin's own folder", path.display());
             }
-            if [WORKSHOP, TRIAL, CONTROL].iter().any(|own| alias.eq_ignore_ascii_case(own)) {
+            if [WORKSHOP, DESK, TRIAL, CONTROL, RELEASE, DRAFT, SAVED].iter().any(|own| alias.eq_ignore_ascii_case(own)) {
                 bail!(
                     "profiles.yml has a database called '{alias}', but that's the name of one of Gremlin's own. Give yours another name."
                 );
@@ -1206,11 +1505,45 @@ fn read_profile(root: &Path, name: &str, notices: &mut Vec<String>) -> Result<Pr
             }
             result.databases.push((alias, path));
         }
-        if !output["settings"].is_null() || !output["extensions"].is_null() || !output["secrets"].is_null() {
-            notices.push("DuckDB settings, extensions and secrets in profiles.yml are ignored.".into());
+        if is_set(&output["extensions"]) || is_set(&output["secrets"]) {
+            notices.mention("DuckDB extensions and secrets in profiles.yml are ignored.");
+        }
+        for (key, _) in ["settings", "config_options"].iter().flat_map(|part| output[part].as_object()).flatten() {
+            if !HARMLESS.contains(&key.to_lowercase().as_str()) {
+                notices.lack(format!("The DuckDB setting {key} in profiles.yml is ignored."));
+            }
         }
     }
     Ok(result)
+}
+
+/// Where a path really ends up, also when nothing is there yet.
+pub fn leads_to(path: &Path) -> PathBuf {
+    let mut path = plain(path);
+    // Even a link can lead to something that isn't there yet. After this many, the system doesn't follow them
+    // either.
+    for _ in 0..40 {
+        let Ok(next) = fs::read_link(&path) else { break };
+        path = plain(&path.parent().unwrap_or(Path::new("")).join(next));
+    }
+    path
+}
+
+/// The same, unless the last part of it is a link to something that isn't there. All other parts that don't
+/// exist are only names.
+fn plain(path: &Path) -> PathBuf {
+    let parts: Vec<Component> = path.components().collect();
+    for known in (1..=parts.len()).rev() {
+        let Ok(mut real) = parts[..known].iter().collect::<PathBuf>().canonicalize() else { continue };
+        for part in &parts[known..] {
+            match part {
+                Component::ParentDir => drop(real.pop()),
+                part => real.push(part),
+            }
+        }
+        return real;
+    }
+    path.into()
 }
 
 fn text(value: &Json) -> Option<String> {
@@ -1237,7 +1570,9 @@ fn walk(folder: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let mut found = Vec::new();
-    for entry in WalkDir::new(folder).follow_links(true).sort_by_file_name() {
+    // Gremlin's own folder has copies of the project in it.
+    let own = |entry: &walkdir::DirEntry| entry.depth() > 0 && entry.file_name() == ".gremlin";
+    for entry in WalkDir::new(folder).follow_links(true).sort_by_file_name().into_iter().filter_entry(|entry| !own(entry)) {
         let path = match entry {
             Err(e) if e.loop_ancestor().is_some() || e.io_error().is_some_and(|e| e.kind() == ErrorKind::NotFound) => continue,
             entry => entry?.into_path(),

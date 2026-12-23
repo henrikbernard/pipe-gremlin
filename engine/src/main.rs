@@ -1,21 +1,29 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
-    io::{ErrorKind, IsTerminal, Write},
+    io::{BufRead, ErrorKind, IsTerminal, Write},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use serde_json::Value as Json;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use gremlin::{
     attack::Outcome,
-    engine::{CheckStatus, Engine, Raid, RaidRequest, RunRequest, Status},
+    engine::{CheckStatus, Engine, Raid, RaidRequest, RunRequest, Status, Stopped},
+    production::{Entry, What},
     project::{Kind, Project},
+    release::{Cargo, Change, Line, Pad, Stage, State, Wish, shell_word},
     server::{self, App},
 };
 
@@ -51,6 +59,42 @@ enum Action {
         #[arg(long, value_name = "NAME")]
         select: Option<String>,
     },
+    /// Build the project next to production, show what would change, and change it all at once if you agree
+    Deploy(DeployArgs),
+    /// Put back what was in production before the last release
+    Undo(TargetArgs),
+    /// Build production again from today's raw data, with the version you deployed last. Asks nothing
+    Refresh(TargetArgs),
+    /// List everything that was released
+    Releases(TargetArgs),
+}
+
+#[derive(Args)]
+struct TargetArgs {
+    /// The folder with dbt_project.yml
+    #[arg(default_value = ".")]
+    project: PathBuf,
+    /// The name of an output in profiles.yml
+    #[arg(long, value_name = "NAME")]
+    target: Option<String>,
+}
+
+#[derive(Args)]
+struct DeployArgs {
+    #[command(flatten)]
+    place: TargetArgs,
+    /// Only show what would change
+    #[arg(long)]
+    dry_run: bool,
+    /// Go back to the version of this release instead of using the files on disk
+    #[arg(long, value_name = "NUMBER")]
+    from: Option<u64>,
+    /// Build incremental models from scratch
+    #[arg(long)]
+    full_refresh: bool,
+    /// Don't let the gremlin attack it first
+    #[arg(long)]
+    no_attacks: bool,
 }
 
 #[derive(Args)]
@@ -74,10 +118,18 @@ fn main() -> ExitCode {
         Action::Open { project, port, no_browser } => open(project, port, no_browser),
         Action::Run(args) => run(args),
         Action::Attack { project, select } => attack(project, select),
+        Action::Deploy(args) => deploy(args),
+        Action::Undo(args) => undo(args),
+        Action::Refresh(args) => refresh(args),
+        Action::Releases(args) => releases(args),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
+        Err(error) if error.is::<Stopped>() => {
+            eprintln!("\nStopped. Production stays the way it is.");
+            ExitCode::from(130)
+        }
         Err(error) => {
             eprintln!("{error:#}");
             ExitCode::from(2)
@@ -97,6 +149,7 @@ fn open(project: PathBuf, port: u16, no_browser: bool) -> Result<bool> {
         let ticket = server::new_key()?;
         let app = Arc::new(App {
             engine: engine.clone(),
+            pad: Arc::new(Pad::beside(&engine)),
             key: server::new_key()?,
             ticket: Mutex::new((!no_browser).then(|| ticket.clone())),
             address: listener.local_addr()?,
@@ -108,15 +161,15 @@ fn open(project: PathBuf, port: u16, no_browser: bool) -> Result<bool> {
         if !no_browser && !open_door(&door, &format!("http://{}/#ticket={ticket}", app.address)).is_ok_and(|()| browse(&door)) {
             println!("No browser opened by itself, so open the link yourself.");
         }
-        server::watch(engine.clone());
+        server::watch(app.clone());
         tokio::select! {
-            result = axum::serve(listener, server::router(app)) => result?,
+            result = axum::serve(listener, server::router(app.clone())) => result?,
             _ = tokio::signal::ctrl_c() => {}
         }
         if !no_browser {
             let _ = fs::remove_file(door);
         }
-        tokio::task::spawn_blocking(move || engine.stop()).await?;
+        tokio::task::spawn_blocking(move || app.pad.close()).await?;
         Ok(true)
     })
 }
@@ -158,36 +211,17 @@ fn run(args: RunArgs) -> Result<bool> {
     for notice in &project.notices {
         eprintln!("Note: {notice}");
     }
-    let width = project.nodes.iter().map(|n| n.name.len()).max().unwrap_or(0);
     let mut events = engine.subscribe();
     let plan = engine.plan(&RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh })?;
     let planned = plan.ids();
 
     let result = thread::scope(|scope| {
         scope.spawn(|| {
-            let mut shown = HashSet::new();
-            while let Ok(event) = events.blocking_recv() {
-                let Ok(event) = serde_json::from_str::<serde_json::Value>(&event) else { continue };
+            let mut lines = Lines::default();
+            while let Some(event) = next(&mut events) {
+                lines.show(&event);
                 if event["type"] == "snapshot" && event["run"]["running"] == false {
                     return;
-                }
-                let (id, state) = (event["id"].as_str().unwrap_or_default(), &event["state"]);
-                let line = match state["status"].as_str() {
-                    Some("built") => {
-                        let rows = state["rows"].as_u64().map(|r| format!("{} rows", group(r))).unwrap_or_default();
-                        format!("{rows:>16}  {:>6} ms", state["ms"].as_u64().unwrap_or(0))
-                    }
-                    Some("error" | "skipped") => state["message"].as_str().unwrap_or_default().to_string(),
-                    _ => continue,
-                };
-                if shown.insert(id.to_string()) {
-                    let mark = match state["status"].as_str() {
-                        Some("built") => "✓",
-                        Some("skipped") => "-",
-                        _ => "✗",
-                    };
-                    let name = project.node(id).map_or(id, |n| n.name.as_str());
-                    println!("{mark} {name:<width$}  {line}");
                 }
             }
         });
@@ -231,6 +265,48 @@ fn run(args: RunArgs) -> Result<bool> {
     let open = if open > 0 { format!(", {open} not checked") } else { String::new() };
     println!("\nFinished in {:.1} s. {passed} checks passed, {failed} failed{broken}{open}.", run.ms as f64 / 1000.0);
     Ok(good && !run.stopped)
+}
+
+/// The next thing that happens. A slow terminal can miss some of it, but never the end.
+fn next(events: &mut Receiver<Arc<str>>) -> Option<Json> {
+    loop {
+        match events.blocking_recv() {
+            Ok(event) => return serde_json::from_str(&event).ok(),
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return None,
+        }
+    }
+}
+
+/// Prints a line for every machine that's done.
+#[derive(Default)]
+struct Lines {
+    names: BTreeMap<String, String>,
+    width: usize,
+    shown: HashSet<String>,
+}
+
+impl Lines {
+    fn show(&mut self, event: &Json) {
+        if self.names.is_empty() {
+            let nodes = event["project"]["nodes"].as_array().into_iter().flatten();
+            self.names = nodes.filter_map(|n| Some((n["id"].as_str()?.into(), n["name"].as_str()?.into()))).collect();
+            self.width = self.names.values().map(String::len).max().unwrap_or(0);
+        }
+        let (id, state) = (event["id"].as_str().unwrap_or_default(), &event["state"]);
+        let (mark, line) = match state["status"].as_str() {
+            Some("built") => {
+                let rows = state["rows"].as_u64().map(|r| format!("{} rows", group(r))).unwrap_or_default();
+                ("✓", format!("{rows:>16}  {:>6} ms", state["ms"].as_u64().unwrap_or(0)))
+            }
+            Some("skipped") => ("-", state["message"].as_str().unwrap_or_default().into()),
+            Some("error") => ("✗", state["message"].as_str().unwrap_or_default().into()),
+            _ => return,
+        };
+        if self.shown.insert(id.into()) {
+            println!("{mark} {:<1$}  {line}", self.names.get(id).map_or(id, String::as_str), self.width);
+        }
+    }
 }
 
 /// Attacks every raw table. Returns false when broken data got through without anyone noticing.
@@ -308,6 +384,356 @@ fn watched(engine: &Engine, raid: Raid) -> Result<()> {
     })
 }
 
+/// The name of the target, or an overview of what there is to choose from.
+fn target(args: &TargetArgs) -> Result<String> {
+    if let Some(name) = &args.target {
+        return Ok(name.clone());
+    }
+    let root = args.project.canonicalize().with_context(|| format!("There is no folder {}", args.project.display()))?;
+    let targets = Project::outputs(&root)?;
+    if targets.is_empty() {
+        bail!("There is no profiles.yml with a target for this project.");
+    }
+    let width = targets.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    let lines = targets.iter().map(|t| {
+        let about = t.file.as_ref().or(t.problem.as_ref()).cloned().unwrap_or_default();
+        format!("  {:<width$}  {about}{}", t.name, if t.usual { "  (what dbt uses when you don't say)" } else { "" })
+    });
+    bail!("Which target? Gremlin never guesses. Add --target with one of these:\n{}", lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// Cleans up, however this ends.
+struct Closing(Arc<Pad>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+fn deploy(args: DeployArgs) -> Result<bool> {
+    let target = target(&args.place)?;
+    let pad = Arc::new(Pad::alone(&args.place.project)?);
+    let _closing = Closing(pad.clone());
+    let wish = Wish { target: target.clone(), from: args.from, full_refresh: args.full_refresh, no_attacks: args.no_attacks };
+    let shift = pad.start()?;
+    let state = rehearsal(&pad, || pad.rehearse(shift, &wish, What::Deploy))?;
+    show(&state);
+    match state.stage {
+        Stage::Ready => {}
+        Stage::Settled => {
+            println!("\n{target} already has this version and everything in it.");
+            return Ok(true);
+        }
+        _ => {
+            println!("\nThis can't go to {target}. Production stays the way it is.");
+            return Ok(false);
+        }
+    }
+    if args.dry_run {
+        return Ok(true);
+    }
+    if !confirmed(&target, "put this in production")? {
+        println!("Nothing was released.");
+        return Ok(false);
+    }
+    let shift = pad.start()?;
+    let entry = patiently(&pad, || pad.launch(shift, &state.id, &target))?;
+    released(&entry);
+    Ok(true)
+}
+
+/// Tells whoever listens that it's over. Otherwise nobody would hear about something that ended before it began.
+struct Ending<'a>(&'a Pad);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() { self.0.discard() } else { self.0.announce() }
+    }
+}
+
+/// Shows how far it is until there's something to look at.
+fn rehearsal<T>(pad: &Arc<Pad>, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut events = pad.subscribe();
+    on_ctrl_c(pad.clone())?;
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let (mut lines, mut stage) = (Lines::default(), String::new());
+            let live = std::io::stderr().is_terminal();
+            while let Some(event) = next(&mut events) {
+                if lines.names.is_empty() && event["type"] == "snapshot" {
+                    println!("Building next to production…");
+                }
+                lines.show(&event);
+                if event["type"] == "pad" {
+                    let now = event["pad"]["stage"].as_str().unwrap_or_default();
+                    match now {
+                        "comparing" if stage != now => println!("Comparing it with production…"),
+                        "attacking" if stage != now => println!("Letting the gremlin loose on it. Ctrl+C skips the rest…"),
+                        _ => {}
+                    }
+                    if live && stage == "attacking" {
+                        eprint!("\r{:60}\r", "");
+                    }
+                    stage = now.into();
+                    if ["ready", "blocked", "settled", "empty"].contains(&now) {
+                        return;
+                    }
+                }
+                if live && stage == "attacking" && event["type"] == "run" {
+                    let run = &event["run"];
+                    eprint!("\r  {} of {} on {} ", run["done"], run["total"], run["raid"].as_str().unwrap_or_default());
+                }
+            }
+        });
+        let _ending = Ending(pad);
+        patiently(pad, work)
+    })
+}
+
+/// Does something with production, and says so when another program is in the way.
+fn patiently<T>(pad: &Pad, work: impl FnOnce() -> T) -> T {
+    /// Also when the work ends in a panic.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut last = None;
+            while !done.load(Ordering::Relaxed) {
+                let waiting = pad.state().waiting;
+                if waiting != last {
+                    if let Some(program) = &waiting {
+                        println!("Waiting for {program}, which has the database open…");
+                    }
+                    last = waiting;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let _done = Done(&done);
+        work()
+    })
+}
+
+fn show(state: &State) {
+    let from = state.from.map(|n| format!(", with the project files of release {n}")).unwrap_or_default();
+    println!("\n{} ({}{}){from}", state.target, state.file, if state.fresh { ", a new database" } else { "" });
+    match &state.live {
+        Some(entry) => println!("Live now: release {} of {}", entry.number, entry.moment),
+        // Without anything to compare, something was wrong before Gremlin had even looked.
+        None if state.fresh || state.cargo.is_empty() => {}
+        None => println!("Live now: nothing that was released with Gremlin"),
+    }
+    if matches!(state.stage, Stage::Ready | Stage::Settled) {
+        println!();
+        let changed: Vec<&Cargo> = state.cargo.iter().filter(|item| item.change != Change::Same).collect();
+        let (name, kind) = (|c: &&Cargo| c.name.chars().count(), |c: &&Cargo| word(c.kind).len());
+        let (names, kinds) = (changed.iter().map(name).max().unwrap_or(0), changed.iter().map(kind).max().unwrap_or(0));
+        for item in &changed {
+            let (mark, words) = match item.change {
+                Change::New => ("+", "new"),
+                Change::Shuffled => ("~", "other order"),
+                _ => ("~", "changed"),
+            };
+            println!("{mark} {:<names$}  {:<kinds$}  {words:<11}  {}", item.name, word(item.kind), what_changes(item));
+        }
+        let same = state.cargo.len() - changed.len();
+        match (changed.len(), same) {
+            (0, _) if state.stage == Stage::Settled => println!("All {same} tables and views are the same as in production."),
+            (0, _) => println!("No tables or views change. From now on, a refresh uses this version of the project."),
+            (_, 0) => {}
+            _ => println!("  {same} more stay the same."),
+        }
+        if !state.others.is_empty() {
+            println!("\nNot in this project, so these stay the way they are: {}", some(&state.others, 12));
+        }
+        if state.attacks > 0 {
+            println!("\nThe gremlin tried {} attacks on the raw data. {} of them would get through.", state.attacks, state.holes.len());
+            for hole in state.holes.iter().take(10) {
+                println!("  {}", hole.text);
+            }
+            if state.holes.len() > 10 {
+                println!("  … and {} more. \"gremlin attack\" shows all of them.", state.holes.len() - 10);
+            }
+        }
+    }
+    for problem in &state.problems {
+        println!("✗ {problem}");
+    }
+    for note in &state.notes {
+        println!("! {note}");
+    }
+}
+
+fn word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Seed => "seed",
+        Kind::View => "view",
+        Kind::Incremental => "incremental",
+        _ => "table",
+    }
+}
+
+/// The first few, and how many more there are.
+fn some(names: &[String], first: usize) -> String {
+    let more = if names.len() > first { format!(" and {} more", names.len() - first) } else { String::new() };
+    names.iter().take(first).cloned().collect::<Vec<_>>().join(", ") + &more
+}
+
+fn what_changes(item: &Cargo) -> String {
+    let rows = match (item.before, item.after) {
+        (Some(before), Some(after)) if before != after => format!("{} → {} rows", group(before), group(after)),
+        (_, Some(after)) => format!("{} rows", group(after)),
+        _ => String::new(),
+    };
+    let turnover = match (item.arriving, item.leaving) {
+        (Some(0), Some(0)) | (None, _) | (_, None) => String::new(),
+        (Some(new), Some(old)) => format!("+{} −{}", group(new), group(old)),
+    };
+    let names = |label: &str, columns: Vec<&str>| {
+        if columns.is_empty() { String::new() } else { format!("{label} {}", columns.join(", ")) }
+    };
+    let retyped = item.retyped.iter().map(|[name, before, after]| format!("{name} was {before} and becomes {after}"));
+    let parts = [
+        rows,
+        turnover,
+        names("new column", item.added.iter().map(|c| c.name.as_str()).collect()),
+        names("without column", item.gone.iter().map(|c| c.name.as_str()).collect()),
+        retyped.collect::<Vec<_>>().join(", "),
+        names("other values in", item.values.iter().map(String::as_str).collect()),
+        names("loses", item.lost.iter().map(String::as_str).collect()),
+        if item.tiny { "only differences smaller than a millionth".into() } else { String::new() },
+    ];
+    parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether someone typed the name of the target. That only works in a terminal, so no script gets this far
+/// by accident.
+fn confirmed(target: &str, what: &str) -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("Run this in a terminal, so you can confirm it. To only see what would change, add --dry-run to a deploy.");
+    }
+    print!("\nType {target} to {what}, or press Enter to leave everything the way it is: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(!answer.trim().is_empty() && answer.trim() == target.trim())
+}
+
+fn released(entry: &Entry) {
+    let tables = match entry.tables.len() {
+        0 => "Nothing had to change.".into(),
+        1 => "1 table or view changed.".to_string(),
+        n => format!("{n} tables and views changed."),
+    };
+    println!("Release {} is in {}. {tables}", entry.number, entry.target);
+    if entry.what == What::Deploy {
+        println!("To go back: gremlin undo --target {}", shell_word(&entry.target));
+    }
+}
+
+fn undo(args: TargetArgs) -> Result<bool> {
+    let target = target(&args)?;
+    let pad = Pad::alone(&args.project)?;
+    let Line { entry, blind, .. } = {
+        let shift = pad.start()?;
+        patiently(&pad, || pad.undoable(&shift, &target))?
+    };
+    let what =
+        if entry.tables.is_empty() { "didn't change any tables or views".into() } else { format!("changed {}", some(&entry.tables, 30)) };
+    println!("Release {} of {} {what}.", entry.number, entry.moment);
+    if blind {
+        println!(
+            "! Gremlin has another version of DuckDB now, so it can't tell whether someone changed values or views in there since then. \
+             Undoing it would throw that away."
+        );
+    }
+    if !confirmed(&target, "put back what was there before")? {
+        println!("Nothing was undone.");
+        return Ok(false);
+    }
+    let shift = pad.start()?;
+    let undone = patiently(&pad, || pad.undo(shift, &target, &entry.id, &target))?;
+    let what = match undone.tables.len() {
+        0 => "Every table and view was still the same.".to_string(),
+        1 => "1 table or view is what it was before it.".to_string(),
+        n => format!("{n} tables and views are what they were before it."),
+    };
+    println!("Release {} is undone. {what}", entry.number);
+    Ok(true)
+}
+
+fn refresh(args: TargetArgs) -> Result<bool> {
+    let target = target(&args)?;
+    let pad = Arc::new(Pad::alone(&args.project)?);
+    let _closing = Closing(pad.clone());
+    let shift = pad.start()?;
+    let (state, entry) = rehearsal(&pad, || pad.refresh(shift, &target))?;
+    show(&state);
+    println!();
+    match entry {
+        Some(entry) => released(&entry),
+        None if state.stage == Stage::Settled => println!("{target} already has everything."),
+        None => println!("{target} stays the way it is."),
+    }
+    Ok(state.stage != Stage::Blocked)
+}
+
+fn releases(args: TargetArgs) -> Result<bool> {
+    let target = target(&args)?;
+    let lines = Pad::alone(&args.project)?.history(&target)?;
+    if lines.is_empty() {
+        println!("Nothing was released to {target} yet.");
+    }
+    for Line { entry, live, undone, .. } in lines {
+        let what = match entry.what {
+            What::Deploy if entry.version != entry.number => format!("release {} again", entry.version),
+            What::Deploy => "deploy".into(),
+            What::Refresh => "refresh".into(),
+            What::Undo => format!("undid {}", entry.undoes.unwrap_or(0)),
+        };
+        let mark = if live {
+            "live"
+        } else if undone {
+            "undone"
+        } else {
+            ""
+        };
+        let commit = entry.git_commit.unwrap_or_default();
+        println!("{:>5}  {}  {what:<28} {mark:<7} {commit:<13}  {}", entry.number, entry.moment, some(&entry.tables, 4));
+    }
+    Ok(true)
+}
+
+/// Ctrl+C first stops what's going on and cleans up. Pressing it again before that's done ends the program
+/// right there, which is also safe for production.
+fn on_ctrl_c(pad: Arc<Pad>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    thread::spawn(move || {
+        runtime.block_on(async {
+            let mut stopping: Option<tokio::task::JoinHandle<()>> = None;
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if stopping.as_ref().is_some_and(|work| !work.is_finished()) {
+                    std::process::exit(130);
+                }
+                let pad = pad.clone();
+                stopping = Some(tokio::task::spawn_blocking(move || {
+                    if !pad.stop() {
+                        pad.close();
+                        std::process::exit(130);
+                    }
+                }));
+            }
+        });
+    });
+    Ok(())
+}
+
 fn list(project: &Project, ids: &[String]) -> String {
     ids.iter().map(|id| project.node(id).map_or(id.as_str(), |n| n.name.as_str())).collect::<Vec<_>>().join(", ")
 }
@@ -336,4 +762,19 @@ fn group(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_terminal_still_hears_the_end() {
+        let (events, mut slow) = tokio::sync::broadcast::channel::<Arc<str>>(2);
+        for n in 0..5 {
+            events.send(format!("{n}").into()).unwrap();
+        }
+        drop(events);
+        assert_eq!([next(&mut slow), next(&mut slow), next(&mut slow)], [Some(3.into()), Some(4.into()), None]);
+    }
 }

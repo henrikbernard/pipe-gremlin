@@ -12,6 +12,8 @@ export interface Spot {
   layer: number;
   /** Half the length of the loading dock, for a machine with more inputs than fit on its side. */
   dock: number;
+  /** Half the width and depth of something that isn't as big as a machine. */
+  size?: [x: number, z: number];
 }
 
 export type Point = [x: number, z: number];
@@ -25,6 +27,8 @@ export interface BeltPath {
 export interface Layout {
   spots: Map<string, Spot>;
   belts: BeltPath[];
+  /** The middle of the launch pad, past the end of the factory. */
+  pad: { x: number; z: number };
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
 }
 
@@ -33,6 +37,8 @@ export const MACHINE = 4.4;
 /** Where a loading dock stands, seen from the middle of its machine. */
 export const DOCK = { x: MACHINE / 2 - 0.35, width: 1.3 };
 export const BELT = 1;
+/** From the middle of the launch pad to its edge. */
+export const PAD = 7;
 
 const GATE = 3.2; // Room for the check gate behind a machine.
 const TRACK = 1.45; // Distance between belts that run side by side.
@@ -262,7 +268,10 @@ function route(nodes: GraphNode[], columns: Cell[][]): Layout {
   const span = (values: number[]) => (values.length ? [Math.min(...values), Math.max(...values)] : [0, 0]);
   const [minX, maxX] = span(all.map((s) => s.x));
   const [minZ, maxZ] = span([...all.map((s) => s.z), ...belts.flatMap((b) => b.points.map((p) => p[1]))]);
-  return { spots, belts, bounds: { minX: minX!, maxX: maxX!, minZ: minZ!, maxZ: maxZ! } };
+  // Level with the end of the line, and far enough away for a rocket.
+  const last = all.filter((s) => s.x === maxX).map((s) => s.z);
+  const pad = { x: maxX! + PAD + 10, z: last.length ? mean(last) : 0 };
+  return { spots, belts, pad, bounds: { minX: minX!, maxX: pad.x + PAD, minZ: Math.min(minZ!, pad.z - PAD), maxZ: Math.max(maxZ!, pad.z + PAD) } };
 }
 
 /** Gives every belt that changes height its own lane, so belts from different machines never share one. */

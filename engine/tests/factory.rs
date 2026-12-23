@@ -506,6 +506,8 @@ fn gremlin_never_writes_in_your_database() {
     let own = "shop: {target: dev, outputs: {dev: {type: duckdb, path: .gremlin/workshop.duckdb}}}\n";
     for (profile, expected) in [
         (own, "Gremlin's own folder"),
+        ("shop: {target: dev, outputs: {dev: {type: duckdb, path: models/../.gremlin/trial-1.duckdb}}}\n", "Gremlin's own folder"),
+        ("shop: {target: dev, outputs: {dev: {type: duckdb, path: no/such/../../.gremlin/new.duckdb}}}\n", "Gremlin's own folder"),
         ("shop: {target: dev, outputs: {dev: {type: duckdb, path: data/workshop.duckdb}}}\n", "Give yours another name"),
     ] {
         let dir = project(&[("models/a.sql", "select 1 as x")]);
@@ -726,6 +728,35 @@ models:
     // Without quotes these are true and false, which the text 'yes' isn't. A trap, and the same one as in dbt.
     let failures: Vec<_> = state(&engine, "model.odd").checks.values().map(|c| c.failures).collect();
     assert_eq!(failures, [Some(1), Some(0)]);
+}
+
+#[test]
+fn a_target_is_what_profiles_yml_says() {
+    let dir = project(&[
+        ("dbt_project.yml", "name: shop\nprofile: mine\n"),
+        ("profiles.yml", "mine: {target: dev, outputs: {dev: {type: duckdb, path: shop.duckdb, threads: 8}}}\n"),
+        ("models/a.sql", "select '{{ target.threads + 1 }} {{ target.profile_name }} {{ target['target_name'] }} {{ target.path }}' as x"),
+        ("models/b.sql", "{% if target.settings %} select 1 as x {% else %} select 2 as x {% endif %}"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(cells(&engine, "model.a"), [[Some("9 mine dev shop.duckdb".to_string())]]);
+    assert!(state(&engine, "model.b").message.unwrap().contains("target.settings isn't supported"));
+}
+
+#[test]
+fn what_dbt_warns_about_is_said_here_as_well() {
+    let dir = project(&[
+        ("dbt_project.yml", "name: shop\nprofile: shop\nseeds: {shop: {codes: {column_types: {code: varchar}}}}\n"),
+        ("seeds/codes.csv", "code\n0012\n"),
+        ("models/s.yml", "models: [{name: typo, columns: [{name: x, data_tests: [not_null]}]}]\nseeds: [{name: codes}]\n"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    let notices = engine.project().notices.join("\n");
+    assert!(notices.contains("models/s.yml describes 'typo', but there is no model or seed with that name."), "{notices}");
+    assert!(notices.contains("+column_types") && !notices.contains("'codes'"), "{notices}");
+    run(&engine, RunRequest::default());
+    assert_eq!(cells(&engine, "seed.codes"), [[Some("12".to_string())]]);
 }
 
 /// dbt stops at each of these. Going on would mean guessing, and full_refresh protects data.

@@ -1,3 +1,6 @@
+/** Whether a key belongs in a text field. A checkbox that has the focus doesn't need any letters. */
+export const isTyping = (e: KeyboardEvent) => e.target instanceof HTMLInputElement && e.target.type === "text";
+
 type Child = Node | string | null | false;
 type Props = Record<string, string | boolean | number | null | ((event: never) => void)>;
 

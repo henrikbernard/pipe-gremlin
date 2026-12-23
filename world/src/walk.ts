@@ -29,7 +29,7 @@ export function pushOut(spots: Iterable<Spot>, position: Place, radius: number):
   };
   for (const spot of spots) {
     if (Math.abs(position.x - spot.x) > MACHINE || Math.abs(position.z - spot.z) > MACHINE + spot.dock) continue;
-    push(spot.x, spot.z, HALF, HALF);
+    push(spot.x, spot.z, ...(spot.size ?? [HALF, HALF] as const));
     if (spot.dock) push(spot.x - DOCK.x, spot.z, DOCK.width / 2, spot.dock);
   }
   return wall;

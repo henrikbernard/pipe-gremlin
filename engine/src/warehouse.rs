@@ -5,57 +5,126 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, mpsc},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use duckdb::{Config, Connection, OptionalExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     jinja::{Relation, quote_ident, quote_text},
-    project::{CONTROL, Kind, NOTEBOOK, Node, TRIAL, WORKSHOP},
+    project::{CONTROL, DESK, Kind, NOTEBOOK, Node, TRIAL, WORKSHOP, leads_to},
 };
 
 /// Looking at data must never tie up the machine for long.
 const LOOK_LIMIT: Duration = Duration::from_secs(15);
 /// Cells are cut to this many characters before they leave the database.
 const CELL_LIMIT: usize = 400;
+/// How long to wait for another program that has a database open.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// How long someone who only wants to look waits for a release that's going on.
+const GLANCE: Duration = Duration::from_secs(3);
+/// How long it takes before someone who waits has another look.
+const AGAIN: Duration = Duration::from_millis(300);
+const OCCUPIED: &str = "Someone in Gremlin is still looking at this database. Try again in a moment.";
+/// The format of a new production database. Older programs can read it as well.
+pub const OLD_FORMAT: &str = "v1.0.0";
+/// Hears which program keeps a database busy, again and again until that's over, and then nothing. Says
+/// whether it's time to give up.
+pub type Patience<'a> = dyn Fn(Option<&str>) -> bool + 'a;
 /// The files of the throwaway databases.
 const THROWAWAY: [&str; 2] = ["trial-1.duckdb", "trial-2.duckdb"];
 
+/// One DuckDB for everything in this program that touches the user's databases. A file lock belongs to
+/// the whole program, so a second DuckDB in here could write to a file that this one is reading.
 pub struct Warehouse {
     root: PathBuf,
     base: Mutex<Connection>,
     gate: Mutex<Gate>,
+    /// Someone let go of a database.
+    released: Condvar,
 }
 
 struct Gate {
     conn: Connection,
+    open: Vec<Open>,
+    /// How many leases there are.
+    readers: usize,
+    /// Someone is changing production, or is waiting to. Every connection in here could then write there
+    /// as well, so until that's done nobody else gets to read anything.
+    writing: bool,
+}
+
+impl Gate {
+    fn let_go(&mut self, alias: &str) {
+        let Some(index) = self.open.iter().position(|open| open.is(alias)) else { return };
+        self.open[index].users -= 1;
+        if self.open[index].users == 0 {
+            let _ = self.conn.execute_batch(&format!("DETACH {}", quote_ident(alias)));
+            self.open.remove(index);
+        }
+    }
+}
+
+/// One of the user's databases that's open right now.
+struct Open {
+    alias: String,
+    file: PathBuf,
     users: usize,
-    /// What the current leases asked for.
-    databases: Vec<(String, PathBuf)>,
-    attached: Vec<String>,
-    errors: HashMap<String, String>,
+}
+
+impl Open {
+    fn is(&self, alias: &str) -> bool {
+        self.alias.eq_ignore_ascii_case(alias)
+    }
 }
 
 /// While a lease is alive, the user's databases are attached read-only. In between they are let
 /// go, because an open DuckDB file would stop the user's own dbt from writing to it.
 pub struct Lease<'a> {
     warehouse: &'a Warehouse,
+    held: Vec<String>,
     pub errors: HashMap<String, String>,
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         let mut gate = lock(&self.warehouse.gate);
-        gate.users -= 1;
-        if gate.users == 0 {
-            for alias in std::mem::take(&mut gate.attached) {
-                let _ = gate.conn.execute_batch(&format!("DETACH {}", quote_ident(&alias)));
-            }
+        self.held.iter().for_each(|alias| gate.let_go(alias));
+        gate.readers -= 1;
+        self.warehouse.released.notify_all();
+    }
+}
+
+/// The one database that's open for writing. Nobody else has any of them open until this is dropped.
+pub struct WriteLease<'a> {
+    warehouse: &'a Warehouse,
+    alias: String,
+    _others: Lease<'a>,
+}
+
+impl Drop for WriteLease<'_> {
+    fn drop(&mut self) {
+        let mut gate = lock(&self.warehouse.gate);
+        gate.let_go(&self.alias);
+        gate.writing = false;
+        self.warehouse.released.notify_all();
+    }
+}
+
+/// A database of Gremlin's own, next to the workshop. It's closed when this is dropped.
+pub struct Annex {
+    warehouse: Arc<Warehouse>,
+    name: &'static str,
+}
+
+impl Drop for Annex {
+    fn drop(&mut self) {
+        if let Ok(conn) = self.warehouse.connect() {
+            let _ = conn.execute_batch(&format!("DETACH DATABASE IF EXISTS {}", self.name));
         }
     }
 }
@@ -71,7 +140,8 @@ impl Arena<'_> {
     pub fn keep_as_control(&self) -> Result<()> {
         let conn = self.warehouse.connect()?;
         let [good, next] = THROWAWAY.map(|name| quote_text(&self.folder.join(name).to_string_lossy()));
-        conn.execute_batch(&format!("DETACH {TRIAL}; ATTACH {good} AS {CONTROL} (READ_ONLY); ATTACH {next} AS {TRIAL}")).map_err(tidy_error)
+        conn.execute_batch(&format!("DETACH {TRIAL}")).map_err(tidy_error)?;
+        attach(&conn, &format!("ATTACH {good} AS {CONTROL} (READ_ONLY); ATTACH {next} AS {TRIAL}")).map_err(tidy_error)
     }
 }
 
@@ -95,7 +165,16 @@ fn sweep(folder: &Path) {
     }
 }
 
-#[derive(Clone, Serialize)]
+/// The program that has a database open, if that's why it can't be opened now.
+pub fn holder(error: &str) -> Option<String> {
+    let (_, rest) = error.split_once("Conflicting lock is held in ")?;
+    let (program, rest) = rest.split_once(" (PID ")?;
+    let (process, _) = rest.split_once(')')?;
+    let name = Path::new(program).file_name().map_or(program.into(), |name| name.to_string_lossy());
+    Some(format!("{name} (process {process})"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     #[serde(rename = "type")]
@@ -110,38 +189,28 @@ pub struct Rows {
     pub more: bool,
 }
 
+/// Opens a database. A file that was only just closed can stay open for a moment, because of someone who was
+/// listing every table right then.
+fn attach(conn: &Connection, sql: &str) -> duckdb::Result<()> {
+    let start = Instant::now();
+    loop {
+        match conn.execute_batch(sql) {
+            Err(error) if error.to_string().contains("file handle conflict") && start.elapsed() < GLANCE => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Warehouse {
     pub fn open(root: &Path) -> Result<Self> {
-        let folder = root.join(".gremlin");
-        let file = folder.join(format!("{WORKSHOP}.duckdb"));
-        let ignore = folder.join(".gitignore");
-        refuse_link(&folder)?;
-        fs::create_dir_all(&folder).with_context(|| format!("Can't create {}", folder.display()))?;
-        // Everything in here, because DuckDB also writes to files next to the database.
-        for entry in fs::read_dir(&folder)? {
-            refuse_link(&entry?.path())?;
-        }
-        // The workshop holds copies of real data: keep it private and out of git.
-        #[cfg(unix)]
-        fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        if !fs::read(&ignore).is_ok_and(|text| text == b"*\n") {
-            // First written next to it, so there's never a moment without one.
-            let fresh = folder.join(".gitignore.new");
-            let _ = fs::remove_file(&fresh);
-            let file = fs::OpenOptions::new().write(true).create_new(true).open(&fresh);
-            let written = file.and_then(|mut file| file.write_all(b"*\n")).and_then(|()| fs::rename(&fresh, &ignore));
-            written.with_context(|| format!("Can't create {}", ignore.display()))?;
-        }
-
-        let config = Config::default()
-            .enable_autoload_extension(false)?
-            .with("autoinstall_known_extensions", "false")?
-            .with("allow_community_extensions", "false")?;
-        let conn = Connection::open_with_flags(file, config).map_err(|e| {
+        let folder = own_folder(root)?;
+        let conn = Connection::open_with_flags(folder.join(format!("{WORKSHOP}.duckdb")), config()?).map_err(|e| {
             let text = e.to_string();
             if text.contains("lock") {
                 anyhow!("Another Gremlin already has this project open. Close it first.")
@@ -151,8 +220,20 @@ impl Warehouse {
         })?;
         // From a trial that was cut short. Only now, because this Gremlin is the only one in here.
         sweep(&folder);
-        let gate = Gate { conn: conn.try_clone()?, users: 0, databases: Vec::new(), attached: Vec::new(), errors: HashMap::new() };
-        Ok(Self { root: root.into(), base: Mutex::new(conn), gate: Mutex::new(gate) })
+        Self::around(root, conn)
+    }
+
+    /// Without the workshop, which may be in use by another Gremlin. What doesn't fit in memory goes to this
+    /// folder, because that's real data too.
+    pub fn without_workshop(root: &Path, folder: &Path) -> Result<Self> {
+        let config = config()?.with("temp_directory", folder.join("spill").to_string_lossy())?;
+        // Not in memory, because then DuckDB calls it "memory", and a database of the user can have that name.
+        Self::around(root, Connection::open_with_flags(folder.join(format!("{DESK}.duckdb")), config)?)
+    }
+
+    fn around(root: &Path, conn: Connection) -> Result<Self> {
+        let gate = Gate { conn: conn.try_clone()?, open: Vec::new(), readers: 0, writing: false };
+        Ok(Self { root: root.into(), base: Mutex::new(conn), gate: Mutex::new(gate), released: Condvar::new() })
     }
 
     pub fn connect(&self) -> Result<Connection> {
@@ -163,42 +244,150 @@ impl Warehouse {
     }
 
     pub fn lease(&self, databases: &[(String, PathBuf)]) -> Lease<'_> {
-        let mut gate = lock(&self.gate);
-        // After an edit to profiles.yml, someone may still be looking at the old databases.
-        while gate.users > 0 && gate.databases != databases {
-            drop(gate);
-            thread::sleep(Duration::from_millis(20));
-            gate = lock(&self.gate);
-        }
-        if gate.users == 0 {
-            gate.databases = databases.to_vec();
-            gate.errors.clear();
-            for (alias, path) in databases {
-                let sql = format!("ATTACH {} AS {} (READ_ONLY)", quote_text(&path.to_string_lossy()), quote_ident(alias));
-                let result = if path.exists() {
-                    gate.conn.execute_batch(&sql).map_err(|e| tidy(&e.to_string()))
-                } else {
-                    Err(format!("{} doesn't exist", path.display()))
-                };
-                match result {
-                    Ok(()) => gate.attached.push(alias.clone()),
-                    Err(why) => {
-                        gate.errors.insert(alias.clone(), why);
-                    }
-                }
+        // Without a limit, this always ends with a lease.
+        loop {
+            if let Some(lease) = self.lease_within(databases, PATIENCE) {
+                return lease;
             }
         }
-        gate.users += 1;
-        Lease { warehouse: self, errors: gate.errors.clone() }
     }
 
-    /// Makes room for a trial. Only one can be open at a time.
-    pub fn arena(&self) -> Result<Arena<'_>> {
-        let folder = self.root.join(".gremlin");
-        sweep(&folder);
+    /// For someone who only wants to have a look, and would rather hear that it's busy than wait.
+    pub fn glance(&self, databases: &[(String, PathBuf)]) -> Result<Lease<'_>> {
+        self.lease_within(databases, GLANCE).context("Gremlin is busy with a release. Try again in a moment.")
+    }
+
+    /// Nothing when someone in here is in the way for longer than this.
+    fn lease_within(&self, databases: &[(String, PathBuf)], limit: Duration) -> Option<Lease<'_>> {
+        let wanted: Vec<(&String, &PathBuf, PathBuf)> = databases.iter().map(|(alias, path)| (alias, path, leads_to(path))).collect();
+        // Someone may still be looking at another file with the same name.
+        let in_the_way = |open: &Open| {
+            let same = wanted.iter().any(|(alias, _, file)| open.is(alias) && open.file == *file);
+            !same && wanted.iter().any(|(alias, _, file)| open.is(alias) || open.file == *file)
+        };
+        let start = Instant::now();
+        let mut gate = lock(&self.gate);
+        while gate.writing || gate.open.iter().any(in_the_way) {
+            let left = limit.checked_sub(start.elapsed())?;
+            gate = self.released.wait_timeout(gate, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        let (mut held, mut errors) = (Vec::new(), HashMap::new());
+        for (alias, path, file) in &wanted {
+            let twice = gate.open.iter().any(|open| open.file == *file && !open.is(alias));
+            let result = match gate.open.iter_mut().find(|open| open.is(alias)) {
+                Some(open) if open.file == *file => {
+                    open.users += 1;
+                    Ok(())
+                }
+                Some(_) => Err(format!("profiles.yml has two databases called '{alias}'")),
+                None if !path.exists() => Err(format!("{} doesn't exist", path.display())),
+                None if twice => Err(format!("profiles.yml has {} twice", path.display())),
+                None => {
+                    let sql = format!("ATTACH {} AS {} (READ_ONLY)", quote_text(&path.to_string_lossy()), quote_ident(alias));
+                    let result = attach(&gate.conn, &sql).map_err(|e| tidy(&e.to_string()));
+                    result.map(|()| gate.open.push(Open { alias: alias.to_string(), file: file.clone(), users: 1 }))
+                }
+            };
+            match result {
+                Ok(()) => held.push(alias.to_string()),
+                Err(why) => drop(errors.insert(alias.to_string(), why)),
+            }
+        }
+        gate.readers += 1;
+        Some(Lease { warehouse: self, held, errors })
+    }
+
+    /// The same, but tries again for a while when another program is writing.
+    pub fn lease_patiently(&self, databases: &[(String, PathBuf)], enough: &Patience) -> Result<Lease<'_>> {
+        let start = Instant::now();
+        loop {
+            let lease = self.lease_within(databases, AGAIN);
+            let program = lease.as_ref().and_then(|lease| lease.errors.values().find_map(|why| holder(why)));
+            let late = enough(program.as_deref()) || start.elapsed() > PATIENCE;
+            if late || (lease.is_some() && program.is_none()) {
+                // Nobody waits for it any more, whatever came of that.
+                enough(None);
+                return lease.context(OCCUPIED);
+            }
+            if lease.is_some() {
+                drop(lease);
+                thread::sleep(AGAIN);
+            }
+        }
+    }
+
+    /// Opens one of the user's databases for writing, once nobody else in here is reading any of them. The
+    /// others stay read-only. Waits a while for other programs. If there is no file yet, this makes one with
+    /// this format. Only production.rs asks for this.
+    pub fn unlock(&self, alias: &str, databases: &[(String, PathBuf)], format: &str, enough: &Patience) -> Result<WriteLease<'_>> {
+        let main = databases.iter().find(|(name, _)| name.eq_ignore_ascii_case(alias));
+        let path = &main.with_context(|| format!("profiles.yml has no database called '{alias}'"))?.1;
+        let file = leads_to(path);
+        let others: Vec<(String, PathBuf)> =
+            databases.iter().filter(|(name, other)| !name.eq_ignore_ascii_case(alias) && leads_to(other) != file).cloned().collect();
+        let others = self.lease_patiently(&others, enough)?;
+        if let Some((name, program)) = others.errors.iter().find_map(|(name, why)| Some((name, holder(why)?))) {
+            bail!("{program} is writing in {name}, and this release needs it too. Close it and try again.");
+        }
+        {
+            let mut gate = lock(&self.gate);
+            if gate.writing {
+                bail!("Gremlin is busy with another release");
+            }
+            // From here on, nobody else gets in.
+            gate.writing = true;
+        }
+        let start = Instant::now();
+        while !self.alone_within(AGAIN) {
+            if enough(None) || start.elapsed() > PATIENCE {
+                lock(&self.gate).writing = false;
+                self.released.notify_all();
+                bail!(OCCUPIED);
+            }
+        }
+        lock(&self.gate).open.push(Open { alias: alias.into(), file, users: 1 });
+        // From here on, dropping this makes room for the others again.
+        let lease = WriteLease { warehouse: self, alias: alias.into(), _others: others };
+        let (conn, start) = (self.connect()?, Instant::now());
+        let result = loop {
+            // Someone else can make the file while this waits.
+            let format = if path.exists() { String::new() } else { format!(" (STORAGE_VERSION {})", quote_text(format)) };
+            let sql = format!("ATTACH {} AS {}{format}", quote_text(&path.to_string_lossy()), quote_ident(alias));
+            let Err(error) = attach(&conn, &sql) else { break Ok(lease) };
+            let why = tidy(&error.to_string());
+            let Some(program) = holder(&why) else { break Err(anyhow!(why)) };
+            if enough(Some(&program)) || start.elapsed() > PATIENCE {
+                let file = path.display();
+                break Err(anyhow!("{program} has {file} open, so nothing can be changed there. Close it and try again."));
+            }
+            thread::sleep(AGAIN);
+        };
+        // Nobody waits for it any more, whatever came of that.
+        enough(None);
+        result
+    }
+
+    /// Whether everyone else in here has let go of the user's databases by then. The one that's left is the
+    /// lease of whoever asks.
+    fn alone_within(&self, limit: Duration) -> bool {
+        let gate = lock(&self.gate);
+        let done = self.released.wait_timeout_while(gate, limit, |gate| gate.readers > 1);
+        done.unwrap_or_else(|e| e.into_inner()).0.readers <= 1
+    }
+
+    /// Opens another database of Gremlin's own.
+    pub fn annex(self: &Arc<Self>, name: &'static str, file: &Path, options: &str) -> Result<Annex> {
+        let file = quote_text(&file.to_string_lossy());
+        attach(&self.connect()?, &format!("ATTACH {file} AS {name}{options}")).map_err(tidy_error)?;
+        Ok(Annex { warehouse: self.clone(), name })
+    }
+
+    /// Makes room for a trial in this folder. Only one can be open at a time.
+    pub fn arena(&self, folder: &Path) -> Result<Arena<'_>> {
+        sweep(folder);
         let first = quote_text(&folder.join(THROWAWAY[0]).to_string_lossy());
-        self.connect()?.execute_batch(&format!("ATTACH {first} AS {TRIAL}")).map_err(tidy_error)?;
-        Ok(Arena { folder, warehouse: self })
+        attach(&self.connect()?, &format!("ATTACH {first} AS {TRIAL}")).map_err(tidy_error)?;
+        Ok(Arena { folder: folder.into(), warehouse: self })
     }
 
     pub fn load_state(&self) -> Option<String> {
@@ -220,6 +409,54 @@ impl Warehouse {
     }
 }
 
+fn config() -> Result<Config> {
+    let config = Config::default().enable_autoload_extension(false)?;
+    Ok(config.with("autoinstall_known_extensions", "false")?.with("allow_community_extensions", "false")?)
+}
+
+/// Gremlin's folder in the project. It holds copies of real data, so it's private and stays out of git.
+pub fn own_folder(root: &Path) -> Result<PathBuf> {
+    let folder = root.join(".gremlin");
+    let ignore = folder.join(".gitignore");
+    refuse_link(&folder)?;
+    fs::create_dir_all(&folder).with_context(|| format!("Can't create {}", folder.display()))?;
+    // Everything in here, because DuckDB also writes to files next to the database.
+    for entry in fs::read_dir(&folder)? {
+        refuse_link(&entry?.path())?;
+    }
+    #[cfg(unix)]
+    fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    if !fs::read(&ignore).is_ok_and(|text| text == b"*\n") {
+        // First written next to it, so there's never a moment without one.
+        let fresh = folder.join(".gitignore.new");
+        let _ = fs::remove_file(&fresh);
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&fresh);
+        let written = file.and_then(|mut file| file.write_all(b"*\n")).and_then(|()| fs::rename(&fresh, &ignore));
+        written.with_context(|| format!("Can't create {}", ignore.display()))?;
+    }
+    Ok(folder)
+}
+
+/// Makes names without a database mean something in this one.
+pub fn stand_in(conn: &Connection, database: &str) -> Result<()> {
+    conn.execute_batch(&format!("USE {}.main", quote_ident(database))).map_err(tidy_error)
+}
+
+/// The same for as long as this takes.
+pub fn standing_in<T>(conn: &Connection, database: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let usual: (String, String) = conn.query_row("SELECT current_database(), current_schema()", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    stand_in(conn, database)?;
+    let result = work();
+    let back = conn.execute_batch(&format!("USE {}.{}", quote_ident(&usual.0), quote_ident(&usual.1))).map_err(tidy_error);
+    result.and_then(|value| back.map(|()| value))
+}
+
+/// Whether an incremental model starts again from nothing. A model can protect its history with
+/// full_refresh: false.
+pub fn from_scratch(node: &Node, full_refresh: bool) -> bool {
+    node.config.get("full_refresh").and_then(|f| f.as_bool()).unwrap_or(full_refresh)
+}
+
 /// Builds one node and returns how many rows came out.
 pub fn build(conn: &Connection, node: &Node, full_refresh: bool) -> Result<u64> {
     let relation = node.relation.as_ref().context("This node has no table")?;
@@ -232,11 +469,11 @@ pub fn build(conn: &Connection, node: &Node, full_refresh: bool) -> Result<u64> 
         Kind::Seed => replace(conn, relation, "BASE TABLE", &format!("CREATE OR REPLACE TABLE {place} AS {}", seed_query(conn, node)?))
             .map_err(|e| anyhow!("{e}\nIf dbt takes a column for something it isn't, set column_types for this seed.")),
         Kind::Incremental => {
-            // A model can protect its history with full_refresh: false.
-            let full_refresh = node.config.get("full_refresh").and_then(|f| f.as_bool()).unwrap_or(full_refresh);
             let exists = table_type(conn, relation)?.as_deref() == Some("BASE TABLE");
             match &node.compiled_next {
-                Some(sql) if exists && !full_refresh => add_rows(conn, node, place, sql.as_ref().map_err(|why| anyhow!(why.clone()))?),
+                Some(sql) if exists && !from_scratch(node, full_refresh) => {
+                    add_rows(conn, node, place, sql.as_ref().map_err(|why| anyhow!(why.clone()))?)
+                }
                 _ => replace(conn, relation, "BASE TABLE", &format!("CREATE OR REPLACE TABLE {place} AS ({}\n)", node.compiled)),
             }
         }
@@ -400,7 +637,7 @@ fn column_names(conn: &Connection, from: &str) -> Result<Vec<String>> {
 
 /// A downloaded project could point at files that have nothing to do with it, either with a symbolic
 /// link or with a second name for the same file.
-fn refuse_link(path: &Path) -> Result<()> {
+pub fn refuse_link(path: &Path) -> Result<()> {
     let Ok(about) = fs::symlink_metadata(path) else { return Ok(()) };
     #[cfg(unix)]
     let shared = about.is_file() && std::os::unix::fs::MetadataExt::nlink(&about) > 1;
@@ -416,7 +653,7 @@ fn refuse_link(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn in_transaction<T>(conn: &Connection, work: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn in_transaction<T>(conn: &Connection, work: impl FnOnce() -> Result<T>) -> Result<T> {
     conn.execute_batch("BEGIN")?;
     let result = work().and_then(|value| conn.execute_batch("COMMIT").map(|()| value).map_err(tidy_error));
     if result.is_err() {

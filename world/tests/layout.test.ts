@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { arrange, BELT, MACHINE, type GraphNode, type Layout } from "../src/layout";
+import { arrange, BELT, MACHINE, PAD, type GraphNode, type Layout } from "../src/layout";
 
 const graph = (edges: Record<string, string[]>): GraphNode[] => Object.entries(edges).map(([id, parents]) => ({ id, parents }));
 
@@ -93,6 +93,16 @@ describe("arrange", () => {
     const { z, dock } = layout.spots.get("mart")!;
     expect(Math.max(...heights.map((at) => Math.abs(at - z)))).toBeLessThan(dock);
     expect(beltsThroughMachines(layout)).toEqual([]);
+  });
+
+  it.each([0, 1, 12, 60])("has room for the launch pad behind %i machines", (size) => {
+    const { spots, belts, bounds, pad } = arrange(madeUp(4, size));
+    const edges = [...[...spots.values()].map((spot) => spot.x + MACHINE / 2), ...belts.flatMap((belt) => belt.points.map(([x]) => x + BELT / 2))];
+    // You can also walk past it.
+    for (const edge of edges) expect(pad.x - PAD - edge).toBeGreaterThan(3);
+    expect(pad.x + PAD).toBeLessThanOrEqual(bounds.maxX);
+    expect(pad.z - PAD).toBeGreaterThanOrEqual(bounds.minZ);
+    expect(pad.z + PAD).toBeLessThanOrEqual(bounds.maxZ);
   });
 
   it("copes with nothing, loose machines and big projects", () => {

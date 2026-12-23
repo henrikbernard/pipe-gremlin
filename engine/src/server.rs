@@ -3,6 +3,7 @@
 use std::{
     convert::Infallible,
     net::SocketAddr,
+    ops::Deref,
     path::Path,
     sync::{Arc, Mutex},
     thread,
@@ -28,7 +29,10 @@ use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use walkdir::WalkDir;
 
 use crate::{
-    engine::{Engine, RaidRequest, RunRequest},
+    engine::{Engine, RaidRequest, RunRequest, Stopped},
+    production::{What, hex},
+    project::Project,
+    release::{Pad, Release, Wish},
     warehouse::lock,
 };
 
@@ -41,6 +45,7 @@ struct World;
 
 pub struct App {
     pub engine: Arc<Engine>,
+    pub pad: Arc<Pad>,
     pub key: String,
     /// Can be swapped for the key once, by the browser that Gremlin starts itself. Other users of
     /// this computer can see the arguments of a program, so the real key must not be among them.
@@ -51,7 +56,7 @@ pub struct App {
 pub fn new_key() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("No secure random numbers: {e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex(&bytes))
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -63,8 +68,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/failures", get(failures))
         .route("/api/attacks", get(attacks))
         .route("/api/evidence", get(evidence))
+        .route("/api/targets", get(targets))
+        .route("/api/releases", get(releases))
+        .route("/api/changes", get(changes))
         .route("/api/run", post(run))
         .route("/api/attack", post(attack))
+        .route("/api/rehearse", post(rehearse))
+        .route("/api/launch", post(launch))
+        .route("/api/clear", post(clear))
+        .route("/api/undo", post(undo))
         .route("/api/stop", post(stop))
         .route("/api/enter", post(enter))
         .fallback(world)
@@ -163,15 +175,20 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
+/// The workshop, the launch pad, and the release that's on it.
+fn everything(app: &App) -> String {
+    let release = app.pad.release().map(|release| release.engine.snapshot());
+    json!({"type": "all", "workshop": app.engine.snapshot(), "pad": app.pad.state(), "release": release}).to_string()
+}
+
 async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    // Subscribe first: anything that happens while the snapshot is made still arrives.
+    // Subscribe first: anything that happens while the first message is made still arrives.
     let live = BroadcastStream::new(app.engine.subscribe());
-    let first = tokio_stream::once(app.engine.snapshot().to_string());
-    let engine = app.engine.clone();
+    let first = tokio_stream::once(everything(&app));
     let rest = live.map(move |event| match event {
         Ok(text) => text.to_string(),
         // Too slow to keep up, so start again from the current state.
-        Err(_) => engine.snapshot().to_string(),
+        Err(_) => everything(&app),
     });
     Sse::new(first.chain(rest).map(|text| Ok(Event::default().data(text)))).keep_alive(KeepAlive::default())
 }
@@ -179,31 +196,69 @@ async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Ev
 #[derive(Deserialize)]
 struct NodeQuery {
     node: String,
+    /// The id of the release that this is about. Nothing for the workshop.
+    release: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CheckQuery {
     node: String,
     check: String,
+    release: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct AttackQuery {
     node: String,
     attack: String,
+    release: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TargetQuery {
+    target: String,
+}
+
+/// The factory that a question is about.
+enum Factory {
+    Workshop(Arc<Engine>),
+    Release(Arc<Release>),
+}
+
+impl Factory {
+    fn of(app: &App, release: &Option<String>) -> Result<Self> {
+        Ok(match release {
+            None => Self::Workshop(app.engine.clone()),
+            Some(id) => Self::Release(app.pad.this_release(id)?),
+        })
+    }
+}
+
+impl Deref for Factory {
+    type Target = Engine;
+
+    fn deref(&self) -> &Engine {
+        match self {
+            Self::Workshop(engine) => engine,
+            Self::Release(release) => &release.engine,
+        }
+    }
 }
 
 /// Database work happens off the async threads, and errors become a readable message.
-async fn answer<T: serde::Serialize + Send + 'static>(app: Arc<App>, work: impl FnOnce(&Engine) -> Result<T> + Send + 'static) -> Response {
-    match tokio::task::spawn_blocking(move || work(&app.engine)).await {
+async fn answer<T: serde::Serialize + Send + 'static>(app: Arc<App>, work: impl FnOnce(&App) -> Result<T> + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(move || work(&app)).await {
         Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => problem(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string()),
+        Ok(Err(error)) => problem(StatusCode::UNPROCESSABLE_ENTITY, &format!("{error:#}")),
         Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "Gremlin hit a bug while doing this. The terminal has the details."),
     }
 }
 
 async fn sql(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    let project = app.engine.project();
+    let project = match Factory::of(&app, &q.release) {
+        Ok(factory) => factory.project(),
+        Err(error) => return problem(StatusCode::NOT_FOUND, &error.to_string()),
+    };
     let Some(node) = project.node(&q.node) else {
         return problem(StatusCode::NOT_FOUND, "That machine isn't in the project");
     };
@@ -218,58 +273,136 @@ async fn sql(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Respons
 }
 
 async fn rows(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    answer(app, move |engine| engine.rows(&q.node, ROWS)).await
+    answer(app, move |app| Factory::of(app, &q.release)?.rows(&q.node, ROWS)).await
 }
 
 async fn columns(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    answer(app, move |engine| engine.columns(&q.node)).await
+    answer(app, move |app| Factory::of(app, &q.release)?.columns(&q.node)).await
 }
 
 async fn failures(State(app): State<Arc<App>>, Query(q): Query<CheckQuery>) -> Response {
-    answer(app, move |engine| engine.failing_rows(&q.node, &q.check, ROWS)).await
+    answer(app, move |app| Factory::of(app, &q.release)?.failing_rows(&q.node, &q.check, ROWS)).await
 }
 
 async fn attacks(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    answer(app, move |engine| engine.attacks(&q.node)).await
+    answer(app, move |app| Factory::of(app, &q.release)?.attacks(&q.node)).await
 }
 
 async fn evidence(State(app): State<Arc<App>>, Query(q): Query<AttackQuery>) -> Response {
-    answer(app, move |engine| engine.details(&q.node, &q.attack)).await
+    answer(app, move |app| Factory::of(app, &q.release)?.details(&q.node, &q.attack)).await
+}
+
+async fn targets(State(app): State<Arc<App>>) -> Response {
+    answer(app, |app| Project::outputs(&app.engine.root)).await
+}
+
+async fn releases(State(app): State<Arc<App>>, Query(q): Query<TargetQuery>) -> Response {
+    answer(app, move |app| app.pad.history(&q.target)).await
+}
+
+/// Some of the rows that the release on the launch pad would change.
+async fn changes(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
+    answer(app, move |app| app.pad.examples(&q.release.unwrap_or_default(), &q.node)).await
 }
 
 async fn run(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
-    start(app, headers, body, |engine: &Engine, request: RunRequest| engine.plan(&request), |engine, plan| engine.execute(plan)).await
+    let plan = |app: &App, request: RunRequest| {
+        // What's on disk right now is what runs, also when it was saved a moment ago.
+        app.engine.reload()?;
+        app.engine.plan(&request)
+    };
+    start(app, &headers, &body, plan, |app, plan| app.engine.execute(plan)).await
 }
 
 async fn attack(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
-    start(app, headers, body, |engine: &Engine, request: RaidRequest| engine.plan_raid(&request), |engine, raid| engine.execute_raid(raid))
-        .await
+    let plan = |app: &App, request: RaidRequest| {
+        app.engine.reload()?;
+        app.engine.plan_raid(&request)
+    };
+    start(app, &headers, &body, plan, |app, raid| app.engine.execute_raid(raid)).await
+}
+
+/// Builds a release and shows what it would change. This never writes in production.
+async fn rehearse(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    let plan = |app: &App, wish: Wish| Ok((app.pad.start()?, wish));
+    start(app, &headers, &body, plan, |app, (shift, wish)| app.pad.rehearse(shift, &wish, What::Deploy)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchRequest {
+    id: String,
+    /// The name of the target, typed by a person.
+    name: String,
+}
+
+/// Puts the release in production, and answers when it's there.
+async fn launch(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    match asked::<LaunchRequest>(&headers, &body) {
+        Ok(ask) => answer(app, move |app| app.pad.launch(app.pad.start()?, &ask.id, &ask.name)).await,
+        Err(refused) => *refused,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UndoRequest {
+    target: String,
+    /// The id of the release that someone wants to undo.
+    id: String,
+    /// The name of the target, typed by a person.
+    name: String,
+}
+
+/// Takes back the last release, and answers when that's done.
+async fn undo(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    match asked::<UndoRequest>(&headers, &body) {
+        Ok(ask) => answer(app, move |app| app.pad.undo(app.pad.start()?, &ask.target, &ask.id, &ask.name)).await,
+        Err(refused) => *refused,
+    }
+}
+
+/// Throws away the release that's on the launch pad.
+async fn clear(State(app): State<Arc<App>>) -> Response {
+    answer(app, |app| {
+        let _shift = app.pad.start()?;
+        app.pad.discard();
+        Ok(json!({"cleared": true}))
+    })
+    .await
+}
+
+/// Reads what was asked for. Only from our own page: another website can't send this type.
+fn asked<T: DeserializeOwned>(headers: &HeaderMap, body: &str) -> Result<T, Box<Response>> {
+    let json = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("application/json"));
+    match serde_json::from_str(body) {
+        Ok(asked) if json => Ok(asked),
+        _ => Err(Box::new(problem(StatusCode::BAD_REQUEST, "The request wasn't valid JSON"))),
+    }
 }
 
 /// Plans what was asked for and answers. The work itself goes on in the background.
 async fn start<Asked: DeserializeOwned + Send + 'static, Plan: Send + 'static, Done>(
     app: Arc<App>,
-    headers: HeaderMap,
-    body: String,
-    plan: impl FnOnce(&Engine, Asked) -> Result<Plan> + Send + 'static,
-    execute: impl FnOnce(&Engine, Plan) -> Result<Done> + Send + 'static,
+    headers: &HeaderMap,
+    body: &str,
+    plan: impl FnOnce(&App, Asked) -> Result<Plan> + Send + 'static,
+    execute: impl FnOnce(&App, Plan) -> Result<Done> + Send + 'static,
 ) -> Response {
-    let json = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("application/json"));
-    let request: Asked = match serde_json::from_str(&body) {
-        Ok(request) if json => request,
-        _ => return problem(StatusCode::BAD_REQUEST, "The run request wasn't valid JSON"),
+    let request: Asked = match asked(headers, body) {
+        Ok(request) => request,
+        Err(refused) => return *refused,
     };
-    let engine = app.engine.clone();
     let started = tokio::task::spawn_blocking(move || {
-        // What's on disk right now is what runs, also when it was saved a moment ago.
-        engine.reload()?;
-        let plan = plan(&engine, request)?;
+        let plan = plan(&app, request)?;
         // Started right here: a plan that nobody runs would keep the factory occupied for good, and
         // whoever asked may be gone by the time this is answered.
         thread::spawn(move || {
-            if let Err(error) = execute(&engine, plan) {
-                eprintln!("The run failed: {error:#}");
-                engine.publish(json!({"type": "trouble", "message": error.to_string()}));
+            if let Err(error) = execute(&app, plan)
+                && !error.is::<Stopped>()
+            {
+                eprintln!("That didn't work: {error:#}");
+                app.engine.publish(json!({"type": "trouble", "message": format!("{error:#}")}));
             }
         });
         anyhow::Ok(())
@@ -277,7 +410,9 @@ async fn start<Asked: DeserializeOwned + Send + 'static, Plan: Send + 'static, D
     match started.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => return problem(StatusCode::CONFLICT, &format!("{error:#}")),
-        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "Gremlin hit a bug while planning this run."),
+        Err(_) => {
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, "Gremlin hit a bug while planning this. The terminal has the details.");
+        }
     }
     (StatusCode::ACCEPTED, Json(json!({"started": true}))).into_response()
 }
@@ -295,23 +430,26 @@ async fn enter(State(app): State<Arc<App>>, Json(entry): Json<Entry>) -> Respons
 }
 
 async fn stop(State(app): State<Arc<App>>) -> Response {
-    answer(app, |engine| {
-        engine.stop();
+    answer(app, |app| {
+        app.engine.stop();
         Ok(json!({"stopped": true}))
     })
     .await
 }
 
 /// Rebuilds the world when files in the project change.
-pub fn watch(engine: Arc<Engine>) {
+pub fn watch(app: Arc<App>) {
     thread::spawn(move || {
+        let engine = &app.engine;
         let mut known = signature(&engine.root);
         loop {
             thread::sleep(Duration::from_millis(700));
+            app.pad.tidy();
             let current = signature(&engine.root);
             if current == known {
                 continue;
             }
+            app.pad.project_changed();
             match engine.reload() {
                 Ok(true) => known = current,
                 // A run is using the old version. Try again when it's done.

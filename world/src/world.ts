@@ -3,14 +3,16 @@ import * as THREE from "three";
 import type { Project, Report, States } from "./api";
 import { rowsText } from "./flow";
 import type { Remark } from "./health";
-import { arrange, MACHINE, type Layout, type Spot } from "./layout";
+import { LAUNCH_PAD, type Rocket } from "./launch";
+import { arrange, MACHINE, PAD, type Layout, type Spot } from "./layout";
 import { pushOut, step } from "./walk";
 import { brackets, Floor } from "./scene/floor";
 import { land, releaseLand } from "./scene/land";
+import { LaunchPad } from "./scene/pad";
 import { COLORS } from "./scene/palette";
 import { Engineer, Gremlin } from "./scene/people";
 import { rowsIn } from "./trial";
-import { h } from "./ui/dom";
+import { h, isTyping } from "./ui/dom";
 
 const WALK = 8.5;
 const RUN = 15;
@@ -18,7 +20,7 @@ const REACH = 5;
 const LABELS = 70;
 
 export interface WorldEvents {
-  /** The machine you're standing at changed. */
+  /** The machine you're standing at changed. The launch pad counts as one. */
   onNear(id: string | null): void;
   onPick(id: string): void;
 }
@@ -28,9 +30,11 @@ export class World {
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(32, 1, 1, 420);
   private readonly sun = new THREE.DirectionalLight(0xffe3b8, 3.1);
+  private readonly sky = new THREE.HemisphereLight(0xe6ecf2, 0x8a7a55, 1.65);
   private readonly engineer = new Engineer();
   private readonly gremlin = new Gremlin();
   private readonly frame = brackets();
+  private readonly pad = new LaunchPad();
   private readonly calm = matchMedia("(prefers-reduced-motion: reduce)");
   private readonly labels = new Map<string, { root: HTMLElement; rows: HTMLElement }>();
   private readonly labelLayer = h("div", { class: "labels", "aria-hidden": "true" });
@@ -38,6 +42,7 @@ export class World {
   private floor: Floor | null = null;
   private ground: THREE.Group | null = null;
   private layout: Layout | null = null;
+  /** Everything solid. */
   private spots: Spot[] = [];
   private shape = "";
   private project: Project | null = null;
@@ -46,6 +51,10 @@ export class World {
   private report: Report | null = null;
   /** The table that the gremlin is breaking copies of right now. */
   private target: string | null = null;
+  private rocket: Rocket = { built: 0, health: "idle", cargo: [], plate: "" };
+  private leaving = false;
+  /** What the name plates say instead of the number of rows. */
+  private notes = new Map<string, string>();
 
   private readonly keys = new Set<string>();
   private yaw = 0.3;
@@ -62,7 +71,10 @@ export class World {
   private stayUntil = 0;
   private time = 0;
   private last = 0;
-  private shiftX = 0;
+  /** How much of the screen is behind a panel. */
+  private covered = { right: 0, bottom: 0 };
+  /** How far the camera looks up after a rocket. */
+  private lift = 0;
   private readonly v = new THREE.Vector3();
 
   constructor(private readonly host: HTMLElement, private readonly events: WorldEvents) {
@@ -71,18 +83,19 @@ export class World {
     this.renderer.shadowMap.enabled = true;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.02;
+    this.renderer.localClippingEnabled = true;
     const canvas = this.renderer.domElement;
     canvas.tabIndex = -1;
     host.append(canvas, this.labelLayer, this.bubble);
 
     this.scene.background = new THREE.Color(COLORS.sky);
     this.scene.fog = new THREE.Fog(COLORS.sky, 70, 260);
-    this.scene.add(new THREE.HemisphereLight(0xe6ecf2, 0x8a7a55, 1.65), this.sun, this.sun.target);
+    this.scene.add(this.sky, this.sun, this.sun.target);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.setScalar(2048);
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.05;
-    this.scene.add(this.engineer.group, this.gremlin.group, this.frame);
+    this.scene.add(this.engineer.group, this.gremlin.group, this.frame, this.pad.group);
 
     this.listen(canvas);
     new ResizeObserver(() => this.resize()).observe(host);
@@ -94,7 +107,7 @@ export class World {
     return this.renderer.info.render.calls;
   }
 
-  setProject(project: Project, states: States): void {
+  setProject(project: Project, states: States, notes: Map<string, string>): void {
     const shape = JSON.stringify(project.nodes.map((n) => [n.id, n.name, n.kind, n.parents, n.checks.map((c) => c.id)]));
     const first = this.project === null;
     this.project = project;
@@ -103,19 +116,20 @@ export class World {
       this.floor?.dispose();
       if (this.ground) releaseLand(this.ground);
       this.layout = arrange(project.nodes);
-      this.spots = [...this.layout.spots.values()];
+      this.spots = [...this.layout.spots.values(), ...this.pad.place(this.layout)];
       this.floor = new Floor(project, this.layout);
       this.ground = land(this.layout);
       this.scene.add(this.floor.group, this.ground);
       this.makeLabels(project);
+      this.setRocket(this.rocket, this.leaving);
       this.near = null;
       this.frame.visible = false;
       this.events.onNear(null);
-      if (this.goal && !this.floor.placed.has(this.goal)) this.goal = null;
+      if (this.goal && !this.standBy(this.goal)) this.goal = null;
     }
     this.floor!.refresh(project);
     if (first) this.arrive();
-    this.setStates(states);
+    this.setStates(states, notes);
   }
 
   watch(report: Report | null): void {
@@ -128,19 +142,43 @@ export class World {
     this.target = target;
   }
 
-  setStates(states: States): void {
-    this.states = states;
-    this.floor?.setStates(states, this.report);
-    for (const [id, label] of this.labels) {
-      const state = states[id];
-      const placed = this.floor!.placed.get(id)!;
-      label.root.dataset.health = placed.health;
-      const rows = state?.rows;
-      const fate = this.report?.nodes[id];
-      label.rows.textContent = fate ? rowsIn(fate) : placed.health === "working" ? "working" : rows == null ? "" : rowsText(rows);
-    }
+  /** Shows what's on the launch pad. `leaving` is from when someone lets it go until it's in production. */
+  setRocket(rocket: Rocket, leaving: boolean): void {
+    [this.rocket, this.leaving] = [rocket, leaving];
+    const colors = rocket.cargo.flatMap((id) => this.floor?.ores.get(id)?.[0] ?? []);
+    this.pad.set(rocket.built, rocket.health, leaving, colors);
+    const label = this.labels.get(LAUNCH_PAD);
+    if (!label) return;
+    label.root.dataset.health = rocket.health;
+    if (label.rows.textContent !== rocket.plate) label.rows.textContent = rocket.plate;
   }
 
+  launch(): void {
+    if (!this.calm.matches) this.pad.launch();
+  }
+
+  /** The light is cooler while you look at a release, so nobody takes it for the workshop. */
+  setMood(release: boolean): void {
+    const sky = release ? COLORS.dusk : COLORS.sky;
+    (this.scene.background as THREE.Color).setHex(sky);
+    (this.scene.fog as THREE.Fog).color.setHex(sky);
+    this.sky.color.setHex(release ? 0xc4d8f5 : 0xe6ecf2);
+    this.sun.color.setHex(release ? 0xe4e6ff : 0xffe3b8);
+  }
+
+  setStates(states: States, notes = this.notes): void {
+    [this.states, this.notes] = [states, notes];
+    this.floor?.setStates(states, this.report);
+    for (const [id, placed] of this.floor?.placed ?? []) {
+      const label = this.labels.get(id)!;
+      label.root.dataset.health = placed.health;
+      const rows = states[id]?.rows;
+      const fate = this.report?.nodes[id];
+      label.root.classList.toggle("changes", notes.has(id) && !fate);
+      const usual = notes.get(id) ?? (rows == null ? "" : rowsText(rows));
+      label.rows.textContent = fate ? rowsIn(fate) : placed.health === "working" ? "working" : usual;
+    }
+  }
   /** The gremlin says something and, if it's about a machine, runs over to it. */
   say(remark: Remark, seconds = 7): void {
     this.bubble.textContent = remark.text;
@@ -149,33 +187,41 @@ export class World {
     this.arrived = false;
   }
 
-  /** Keeps the action in view when a panel covers part of the screen. */
-  setCovered(width: number): void {
-    this.shiftX = width / 2;
+  /** Keeps the action in view when a panel covers the right or the bottom of the screen. */
+  setCovered(right: number, bottom: number): void {
+    this.covered = { right, bottom };
   }
 
   travel(id: string): void {
-    const spot = this.layout?.spots.get(id);
-    if (!spot) return;
+    const beside = this.standBy(id);
+    if (!beside) return;
     // To the side, so the name plate stays readable.
-    this.engineer.position.set(spot.x - (spot.dock ? 0.4 : 2.3), 0, spot.z + MACHINE / 2 + 1.6);
+    this.engineer.position.set(beside.x - (this.layout?.spots.get(id)?.dock ? 2.8 : 4.7), 0, beside.z - 0.1);
     this.engineer.velocity.set(0, 0, 0);
     this.engineer.group.rotation.y = Math.PI;
-    this.gremlin.position.set(spot.x + 2.4, 0, spot.z + MACHINE / 2 + 1.7);
+    this.gremlin.position.set(beside.x, 0, beside.z);
     if (this.calm.matches) this.focus.copy(this.engineer.position);
     // Not in the next frame: a key pressed right now is already about this machine.
     this.lookAround();
   }
 
-  release(): void {
+  /** Where the gremlin stands when it shows you something. */
+  private standBy(id: string): { x: number; z: number } | null {
+    if (id === LAUNCH_PAD) return this.layout && { x: this.layout.pad.x + 1.8, z: this.layout.pad.z + PAD - 2.6 };
+    const spot = this.layout?.spots.get(id);
+    return spot ? { x: spot.x + 2.4, z: spot.z + MACHINE / 2 + 1.7 } : null;
+  }
+
+  letGoOfKeys(): void {
     this.keys.clear();
   }
 
   /** Everything the little map needs. */
   overview() {
     if (!this.layout || !this.floor) return null;
-    const nodes = [...this.floor.placed.values()].map((p) => ({ id: p.node.id, x: p.spot.x, z: p.spot.z, health: p.health }));
-    return { nodes, belts: this.layout.belts, bounds: this.layout.bounds, you: this.engineer.position, gremlin: this.gremlin.position };
+    const nodes = [...this.floor.placed.values()].map((p) => ({ id: p.node.id, x: p.spot.x, z: p.spot.z, health: p.health, changes: this.notes.has(p.node.id) }));
+    const pad = { id: LAUNCH_PAD, ...this.layout.pad, health: this.rocket.health };
+    return { nodes, pad, belts: this.layout.belts, bounds: this.layout.bounds, you: this.engineer.position, gremlin: this.gremlin.position };
   }
 
   private arrive(): void {
@@ -197,17 +243,17 @@ export class World {
   private makeLabels(project: Project): void {
     this.labels.clear();
     this.labelLayer.replaceChildren();
-    for (const node of project.nodes) {
+    for (const { id, name } of [...project.nodes, { id: LAUNCH_PAD, name: "Launch pad" }]) {
       const rows = h("span", { class: "label-rows" });
-      const root = h("div", { class: "label" }, h("span", { class: "label-name" }, node.name), rows);
+      const root = h("div", { class: "label" }, h("span", { class: "label-name" }, name), rows);
       root.style.display = "none";
-      this.labels.set(node.id, { root, rows });
+      this.labels.set(id, { root, rows });
       this.labelLayer.append(root);
     }
   }
 
   private listen(canvas: HTMLCanvasElement): void {
-    const typing = (e: KeyboardEvent) => e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey;
+    const typing = (e: KeyboardEvent) => isTyping(e) || e.ctrlKey || e.metaKey || e.altKey;
     addEventListener("keydown", (e) => {
       if (typing(e) || document.querySelector("dialog[open]")) return;
       if (/^(Key[WASD]|Arrow\w+|Shift\w+)$/.test(e.code)) {
@@ -258,7 +304,10 @@ export class World {
     const box = this.renderer.domElement.getBoundingClientRect();
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(((e.clientX - box.left) / box.width) * 2 - 1, 1 - ((e.clientY - box.top) / box.height) * 2), this.camera);
-    return this.floor?.pick(ray) ?? null;
+    const [machine, pad] = [this.floor?.pick(ray), this.pad.pick(ray)];
+    // One can stand in front of the other.
+    if (pad !== null && pad < (machine?.distance ?? Infinity)) return LAUNCH_PAD;
+    return machine?.id ?? null;
   }
 
   private resize(): void {
@@ -277,6 +326,7 @@ export class World {
     this.lead(dt);
     this.look(dt);
     this.floor?.update(dt, this.time, this.focus, this.calm.matches ? 0 : 1);
+    this.pad.update(dt, this.time, this.calm.matches ? 0 : 1);
     this.engineer.animate(dt, this.time);
     this.gremlin.animate(dt, this.time);
     this.renderer.render(this.scene, this.camera);
@@ -317,10 +367,12 @@ export class World {
       const distance = Math.hypot(spot.x - position.x, spot.z - position.z);
       if (distance < best) [nearest, best] = [node.id, distance];
     }
+    const pad = this.layout?.pad;
+    if (!nearest && pad && Math.hypot(pad.x - position.x, pad.z - position.z) < PAD + 1) nearest = LAUNCH_PAD;
     if (nearest !== this.near) {
       this.near = nearest;
-      const spot = nearest ? this.layout!.spots.get(nearest)! : null;
-      this.frame.visible = spot !== null;
+      const spot = nearest && this.layout!.spots.get(nearest);
+      this.frame.visible = !!spot;
       if (spot) this.frame.position.set(spot.x, 0, spot.z);
       this.events.onNear(nearest);
     }
@@ -330,9 +382,9 @@ export class World {
   private lead(dt: number): void {
     const me = this.gremlin;
     const you = this.engineer.position;
-    const spot = this.goal && this.time > this.stayUntil ? this.layout?.spots.get(this.goal) : null;
+    const spot = this.goal && this.time > this.stayUntil ? this.standBy(this.goal) : null;
     const target = this.v;
-    if (spot) target.set(spot.x + 2.4, 0, spot.z + MACHINE / 2 + 1.7);
+    if (spot) target.set(spot.x, 0, spot.z);
     else {
       // A step behind you and to the side, like a dog that knows the way.
       const angle = this.engineer.group.rotation.y;
@@ -362,15 +414,19 @@ export class World {
   }
 
   private look(dt: number): void {
-    const you = this.engineer.position;
+    const you = this.v.copy(this.engineer.position);
+    // On the launch pad, the rocket is what you came for.
+    if (this.near === LAUNCH_PAD) you.lerp(new THREE.Vector3(this.layout!.pad.x, 0, this.layout!.pad.z), 0.6);
     this.focus.lerp(you, 1 - Math.exp(-dt * 6));
     this.zoom += (this.wantedZoom - this.zoom) * (1 - Math.exp(-dt * (this.time < 3 ? 2.2 : 8)));
     const flat = Math.cos(this.pitch) * this.zoom;
     this.camera.position.set(this.focus.x + Math.sin(this.yaw) * flat, 1 + Math.sin(this.pitch) * this.zoom, this.focus.z + Math.cos(this.yaw) * flat);
-    this.camera.lookAt(this.focus.x, 1.4, this.focus.z);
+    // At the launch pad there's more to see higher up, and most of all when a rocket leaves.
+    const wanted = this.near === LAUNCH_PAD ? 2.6 + Math.min(this.pad.altitude, 26) * 0.55 : 0;
+    this.lift += (wanted - this.lift) * (1 - Math.exp(-dt * 2.4));
+    this.camera.lookAt(this.focus.x, 1.4 + this.lift, this.focus.z);
     const { clientWidth: w, clientHeight: height } = this.host;
-    if (this.shiftX && w > 900) this.camera.setViewOffset(w, height, this.shiftX, 0, w, height);
-    else this.camera.clearViewOffset();
+    this.camera.setViewOffset(w, height, this.covered.right / 2, this.covered.bottom / 2, w, height);
 
     const fog = this.scene.fog as THREE.Fog;
     fog.near = 45 + this.zoom * 1.1;
@@ -401,13 +457,14 @@ export class World {
   /** Name plates and the speech bubble are HTML, so text stays sharp at every distance. */
   private annotate(): void {
     const { clientWidth: w, clientHeight: height } = this.host;
-    const placed = [...(this.floor?.placed.values() ?? [])]
-      .map((p) => ({ p, distance: Math.hypot(p.spot.x - this.focus.x, p.spot.z - this.focus.z) }))
-      .sort((a, b) => a.distance - b.distance);
+    const plates = [...(this.floor?.placed.values() ?? [])].map(({ node, spot }) => ({ id: node.id, x: spot.x, z: spot.z + MACHINE / 2 + 0.75 }));
+    if (this.layout) plates.push({ id: LAUNCH_PAD, x: this.layout.pad.x, z: this.layout.pad.z + PAD - 0.4 });
+    const far = ({ x, z }: { x: number; z: number }) => Math.hypot(x - this.focus.x, z - this.focus.z);
+    plates.sort((a, b) => far(a) - far(b));
     const scale = THREE.MathUtils.clamp(30 / this.zoom, 0.62, 1.1);
-    placed.forEach(({ p }, i) => {
-      const { root } = this.labels.get(p.node.id)!;
-      const at = this.project2d(p.spot.x, 0.1, p.spot.z + MACHINE / 2 + 0.75);
+    plates.forEach(({ id, x, z }, i) => {
+      const { root } = this.labels.get(id)!;
+      const at = this.project2d(x, 0.1, z);
       const visible = i < LABELS && at.ahead && at.x > -120 && at.x < w + 120 && at.y > -40 && at.y < height + 40;
       root.style.display = visible ? "" : "none";
       if (visible) root.style.transform = `translate(${at.x.toFixed(1)}px, ${at.y.toFixed(1)}px) translate(-50%, 0) scale(${scale.toFixed(3)})`;
@@ -418,9 +475,9 @@ export class World {
     if (talking) {
       const { x, z } = this.gremlin.position;
       const at = this.project2d(x, 2.5, z);
-      const right = w - (this.shiftX && w > 900 ? this.shiftX * 2 : 0);
+      const [right, bottom] = [w - this.covered.right, height - this.covered.bottom];
       // Behind the camera everything is mirrored around the middle of what the panel leaves free.
-      if (!at.ahead) [at.x, at.y] = [right - at.x, height];
+      if (!at.ahead) [at.x, at.y] = [right - at.x, bottom];
       const width = this.bubble.offsetWidth;
       // The words lean away from you, so they don't cover you when you stand together.
       const { x: youX } = this.project2d(this.engineer.position.x, 1, this.engineer.position.z);
@@ -428,7 +485,7 @@ export class World {
       // When the gremlin is out of sight, its words wait at the edge of the screen.
       const bx = THREE.MathUtils.clamp(at.x, 14 + width * tail, right - 14 - width * (1 - tail));
       // The map is in the bottom right corner.
-      const floor = height - (bx + width * (1 - tail) > w - 262 ? 184 : 110);
+      const floor = bottom - (this.covered.bottom ? 14 : bx + width * (1 - tail) > w - 262 ? 184 : 110);
       const by = THREE.MathUtils.clamp(at.y, this.bubble.offsetHeight + 76, floor);
       this.bubble.classList.toggle("away", Math.abs(bx - at.x) > 4 || Math.abs(by - at.y) > 4);
       this.bubble.style.setProperty("--tail", `${tail * 100}%`);

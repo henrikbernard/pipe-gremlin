@@ -4,7 +4,7 @@ This repository holds two versions: [the rebuild](#the-rebuild), where you walk 
 
 ## The rebuild
 
-Your dbt project becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. You walk through it with a gremlin that leads you to whatever is broken.
+Your dbt project becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
 
 You need [Rust](https://rustup.rs) 1.90 or newer, Node.js 22 and a C++ compiler. The first build also compiles DuckDB, which takes several minutes.
 
@@ -22,6 +22,7 @@ The [example](examples/harbour-bikes/README.md) has a mistake in its data for yo
 | `R` | Run the factory, or stop it |
 | `G` | Ask the gremlin for the next problem |
 | `X` | At raw data: let the gremlin break a copy, or see what got through |
+| `L` | Go to the launch pad: see what would change in production, release it, or undo a release |
 | `/` | Find a machine and travel to it |
 
 Keep your own editor open next to it. The factory follows every file you save.
@@ -45,9 +46,24 @@ Incremental tables are built from scratch for every attack. In real life they ke
 
 After you change a table, run the factory again before you attack it. The results are gone when you close Gremlin. `gremlin attack <path>` does the same in the terminal after a `gremlin run`, for every raw table or for one with `--select <name>`. It exits with 1 when something went unnoticed, or when a table couldn't be tried.
 
+### Taking it to production
+
+`dbt build` changes production while it's still checking. Gremlin builds and checks everything next to production first and shows you what would change, down to the rows. Then it replaces all tables at once. Do it at the launch pad, or in the terminal:
+
+| Command | |
+| --- | --- |
+| `gremlin deploy --target prod` | Shows what would change, and releases it when you type the name of the target. With `--dry-run` it only shows it |
+| `gremlin undo --target prod` | Puts back what was there before the last release |
+| `gremlin refresh --target prod` | Builds production again from today's raw data, with the version that's live. For cron: it asks nothing, and changes nothing when a check fails |
+| `gremlin releases --target prod` | Lists everything that was released |
+
+`prod` is an output in your `profiles.yml`. For now it has to be a DuckDB file. [Deploying to production](docs/deploying.md) says what stops a release, how far you can go back, and what Gremlin can't do yet.
+
 ### What happens to your data
 
-Gremlin runs your project on DuckDB and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. It opens the database in your `profiles.yml` read-only, and only while it needs it. `dbt build` keeps working on the same project. The gremlin's attacks happen in two more databases in that folder, which are deleted afterwards. Deploying to production isn't here yet.
+Gremlin runs your project on DuckDB and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in two more databases in that folder, which are deleted afterwards.
+
+Only a release that you confirm, an undo or a refresh changes production. That also gives it a small extra schema, `gremlin`, with the list of releases.
 
 ### What it understands
 
