@@ -1,5 +1,7 @@
 //! What the gremlin does to raw data, and how to tell whether anyone noticed. It only breaks copies,
 //! in a database that's thrown away afterwards.
+//!
+//! What it takes to do that in DuckDB is in here as well. The same for Postgres is in postgres.rs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -13,6 +15,8 @@ use crate::{
     warehouse::{Column, Rows, columns, count, failures, look, table, within_limit},
 };
 
+pub mod postgres;
+
 /// What a row is called in the SQL below. The names of the columns aren't known beforehand.
 const ROW: &str = "gremlin_row";
 /// From this many rows on, picking about the right share of them is close enough.
@@ -20,7 +24,7 @@ const MANY: u64 = 100_000;
 /// How many rows are kept to show what happened.
 const EVIDENCE: usize = 5;
 /// Comparing larger tables row by row only to show an example takes too long.
-const COMPARABLE: u64 = 1_000_000;
+pub(crate) const COMPARABLE: u64 = 1_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,7 +68,7 @@ pub fn attacks(columns: &[Column]) -> Vec<Attack> {
             add(Trick::Gone, "gone", format!("The column {name} is gone"));
         }
         match column.kind.as_str() {
-            "VARCHAR" => add(Trick::Strange, "strange", format!("{name} has values nobody has seen before")),
+            kind if is_text(kind) => add(Trick::Strange, "strange", format!("{name} has values nobody has seen before")),
             kind if is_number(kind) => add(Trick::Wild, "wild", format!("{name} is sometimes 100 times too big")),
             kind if is_moment(kind) => add(Trick::Ahead, "ahead", format!("{name} is sometimes 10 years too late")),
             _ => {}
@@ -73,19 +77,25 @@ pub fn attacks(columns: &[Column]) -> Vec<Attack> {
     all
 }
 
+// DuckDB writes its types in capitals, and Postgres doesn't.
+
+fn is_text(kind: &str) -> bool {
+    ["VARCHAR", "text", "character varying", "character", "citext"].contains(&kind)
+}
+
 fn is_number(kind: &str) -> bool {
     let whole = kind.strip_prefix('U').unwrap_or(kind);
-    ["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"].contains(&whole)
+    ["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "smallint", "integer", "bigint", "numeric"].contains(&whole)
         || is_float(kind)
         || (kind.starts_with("DECIMAL(") && kind.ends_with(')'))
 }
 
 fn is_float(kind: &str) -> bool {
-    kind == "DOUBLE" || kind == "FLOAT"
+    ["DOUBLE", "FLOAT", "double precision", "real"].contains(&kind)
 }
 
 fn is_moment(kind: &str) -> bool {
-    kind == "DATE" || (kind.starts_with("TIMESTAMP") && !kind.ends_with(']'))
+    ["DATE", "date"].contains(&kind) || (["TIMESTAMP", "timestamp"].iter().any(|start| kind.starts_with(start)) && !kind.ends_with(']'))
 }
 
 /// How to read the raw table once it's broken.
@@ -161,7 +171,7 @@ impl Attack {
 }
 
 /// Enough about a table to see whether it's still the same, without keeping it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Digest {
     rows: u64,
     columns: Vec<(String, Print)>,
@@ -173,6 +183,10 @@ pub struct Digest {
 /// Adding up fractions in another order gives another last digit, so these only have to be close.
 const CLOSE: f64 = 1e-11;
 const CLOSE_FLOAT: f64 = 1e-6;
+
+fn tolerance(kind: &str) -> f64 {
+    if ["FLOAT", "real"].contains(&kind) { CLOSE_FLOAT } else { CLOSE }
+}
 
 #[derive(Clone, Debug)]
 enum Print {
@@ -211,6 +225,11 @@ struct Link {
 }
 
 impl Digest {
+    /// Whether nothing at all is different.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Difference::between(self, other) == Difference::default()
+    }
+
     fn same_rows(&self, other: &Self) -> bool {
         let near = |(a, b): (&Link, &Link)| close(a.sum, b.sum, a.size.max(b.size) * a.tolerance);
         self.whole == other.whole && self.links.len() == other.links.len() && self.links.iter().zip(&other.links).all(near)
@@ -223,7 +242,6 @@ const TIE: &str = "gremlin_tie";
 /// `restless` has the columns that change by themselves. The rows are compared without them.
 pub fn digest(conn: &Connection, from: &str, restless: &BTreeSet<String>) -> Result<Digest> {
     let columns = columns(conn, from)?;
-    let tolerance = |kind: &str| if kind == "FLOAT" { CLOSE_FLOAT } else { CLOSE };
     // Not with FILTER: DuckDB makes room for all columns again for every one of those.
     let finite = |name: &str| format!("CASE WHEN isfinite({name}) THEN {name} END");
     let steady: Vec<(String, &str)> =
@@ -290,6 +308,7 @@ pub fn digest(conn: &Connection, from: &str, restless: &BTreeSet<String>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::{Maker, Profile, blank};
 
     fn changed(before: &str, now: &str, restless: &[&str]) -> Option<Vec<String>> {
         let conn = Connection::open_in_memory().unwrap();
@@ -352,6 +371,289 @@ mod tests {
         assert!(!control.also(round(false)));
     }
 
+    #[test]
+    fn bad_luck_only_says_something_about_who_had_it() {
+        let round = |failed: &[&str]| {
+            let steps = ["silver", "marts"];
+            let turns = steps.iter().take_while(|step| !failed.contains(step)).count();
+            let digest = || digest(&Connection::open_in_memory().unwrap(), "(SELECT 1 AS id)", &BTreeSet::new()).ok();
+            let look = |i: usize| Look { built: i < turns, digest: digest(), ..Look::default() };
+            let alarm = |step: &&str| Alarm { node: step.to_string(), step: Some(step.to_string()), stops: true, ..Alarm::default() };
+            Round {
+                looks: steps.iter().enumerate().map(|(i, step)| (step.to_string(), look(i))).collect(),
+                alarms: failed.iter().map(alarm).collect(),
+                done: steps[..turns].iter().map(|step| step.to_string()).collect(),
+                ..Round::default()
+            }
+        };
+        let (mut control, mut last) = (round(&[]), round(&["silver"]));
+        assert_eq!(last.bad_luck(&control).unwrap().node, "silver");
+        last.fill_in(&control);
+        assert!(control.also(last));
+        assert!(control.counts("silver") && control.counts("marts") && control.done == ["marts".to_string()].into());
+        let fluke = |failed: &[&str]| round(failed).fluke(&control).map(|alarm| alarm.node.clone());
+        assert_eq!(
+            [fluke(&["silver"]), fluke(&["marts"]), fluke(&["silver", "marts"]), fluke(&[])],
+            [Some("silver".into()), None, None, None]
+        );
+    }
+
+    /// What comes of an attack when these machines did this: the name, what it's made from, and what it did. What's before a dot in
+    /// the name is the step that makes it. After what it did comes how it would get broken data as well: from the load, from
+    /// another step, or in the next run. That's from everything that it's made from, unless it says from what. `stopped` has
+    /// whatever went off.
+    fn verdict(stopped: &str, machines: &[(&str, &str, &str)]) -> Verdict {
+        let step_of = |name: &str| name.split('.').next().unwrap_or_default().to_string();
+        let nodes = machines.iter().map(|(name, parents, _)| {
+            let parents: Vec<String> = parents.split_whitespace().map(str::to_string).collect();
+            let maker = Maker { step: step_of(name), run: String::new(), takes: parents.clone(), old: Vec::new() };
+            let kind = match *name {
+                "export" => Kind::Step,
+                "view" => Kind::View,
+                _ => Kind::Table,
+            };
+            Node { parents, makers: vec![maker], ..blank(name.to_string(), name.to_string(), kind) }
+        });
+        let project = Project {
+            name: String::new(),
+            target: String::new(),
+            nodes: nodes.collect(),
+            notices: Vec::new(),
+            obstacles: Vec::new(),
+            tests: String::new(),
+            profile: Profile::default(),
+        };
+        let print = |rows: &str| digest(&Connection::open_in_memory().unwrap(), &format!("(FROM (VALUES {rows}) t(id))"), &BTreeSet::new());
+        let look = |rows: &str| Look { built: true, digest: print(rows).ok(), ..Look::default() };
+        let (mut control, mut round, mut restless) = (Round::default(), Round::default(), Restless::default());
+        round.live.insert("view".into());
+        for (name, parents, did) in machines {
+            let has = |word: &str| did.split(", ").any(|part| part == word);
+            let now = match did.split(", ").next().unwrap() {
+                _ if has("held") || has("elsewhere") => Look { held: true, ..Look::default() },
+                "fine" => look("(1)"),
+                "broken" => look("(2)"),
+                "varies" => look("(1), (1)"),
+                "slow" | "unread" => Look { digest: None, ..look("(1)") },
+                "never" => Look::default(),
+                other => panic!("{other}?"),
+            };
+            if has("varies") {
+                restless.0.insert(name.to_string(), Difference { rows: true, ..Difference::default() });
+            }
+            // Nobody can say what's in these when the data is good.
+            if !has("slow") && !has("elsewhere") {
+                control.looks.insert(name.to_string(), if has("never") { Look::default() } else { look("(1)") });
+            }
+            // This one only took too long this time.
+            if !has("unread") {
+                round.looks.insert(name.to_string(), now);
+            }
+            for part in did.split(", ") {
+                let (word, from) = part.split_once(" from ").unwrap_or((part, parents));
+                let Some((_, when)) =
+                    [("load", When::Load), ("other", When::Run), ("next", When::Next)].into_iter().find(|(w, _)| *w == word)
+                else {
+                    continue;
+                };
+                let ways = from.split_whitespace().map(|from| Way { when, step: word.into(), from: from.into() });
+                round.ways.insert(name.to_string(), ways.collect());
+            }
+        }
+        for name in stopped.split(", ").filter(|name| !name.is_empty()) {
+            let (name, stops) = name.strip_suffix(" warns").map_or((name, true), |name| (name, false));
+            let step = name.strip_prefix("step ").map(str::to_string);
+            let mine = |id: &str| step.as_ref().is_some_and(|step| step_of(id) == *step);
+            let node = machines.iter().map(|(id, ..)| *id).find(|id| mine(id)).unwrap_or(name).to_string();
+            let changed = machines.iter().filter(|(id, _, did)| mine(id) && *did == "broken").map(|(id, ..)| id.to_string()).collect();
+            control.done.extend(step.clone());
+            let check = step.is_none().then(|| "check".to_string());
+            round.alarms.push(Alarm { node, check, step, stops, changed, ..Alarm::default() });
+        }
+        judge(&project, "raw", &control, &restless, &round)
+    }
+
+    fn judged(stopped: &str, machines: &[(&str, &str, &str)]) -> String {
+        let verdict = verdict(stopped, machines);
+        let doubt = verdict
+            .doubt
+            .unwrap_or_default()
+            .replace(", where nobody can tell what it did. The notes say why.", "")
+            .replace("a check on ", "");
+        let said = [format!("{:?}", verdict.outcome), verdict.reached.join(" "), doubt];
+        said.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": ")
+    }
+
+    #[test]
+    fn people_can_look_at_something_in_between_as_well() {
+        let far = |stopped: &str, machines: &[(&str, &str, &str)]| verdict(stopped, machines).far.join(" ");
+        let (raw, clean) = (("raw", "", "broken"), ("clean", "raw", "broken"));
+        // Such as a table that a log is made from.
+        let log = |sales, view, log| [raw, clean, ("sales", "clean", sales), ("view", "clean", view), ("log", "sales view", log)];
+        assert_eq!(far("", &log("broken", "broken", "fine")), "sales view");
+        assert_eq!(far("", &log("fine", "fine", "fine")), "clean");
+        assert_eq!(far("", &log("broken", "broken", "broken")), "", "it's at the end of the line");
+        // Whoever noticed something has seen that one.
+        assert_eq!(far("clean", &log("held", "broken", "held")), "view");
+        for stopped in ["view warns", "clean warns, view warns"] {
+            assert_eq!(far(stopped, &log("fine", "broken", "fine")), "", "{stopped}");
+        }
+        assert_eq!(far("clean", &log("held", "held", "held")), "");
+        // But a step can stop halfway.
+        let half = |two| [raw, ("silver.one", "raw", "broken"), ("silver.two", "raw", two), ("total", "silver.one silver.two", "held")];
+        assert_eq!([far("step silver", &half("held")), far("silver.two", &half("broken"))], ["silver.one", ""]);
+        let shown = [raw, ("silver.one", "raw", "broken"), ("silver.two", "raw", "broken"), ("view", "silver.two", "broken")];
+        let shown = [&shown[..], &[("total", "silver.one view", "held")]].concat();
+        assert_eq!(far("step silver", &shown), "silver.one view");
+    }
+
+    #[test]
+    fn a_result_is_only_clear_when_the_end_of_the_line_is() {
+        let (raw, clean) = (("raw", "", "broken"), ("clean", "raw", "broken"));
+        // Nobody knows what's in a table that takes too long to read, only whether a step got to it.
+        let huge = |did, sales| [raw, ("huge", "raw", did), ("sales", "raw", sales)];
+        assert_eq!(judged("", &huge("slow", "fine")), "Harmless: This can get to huge");
+        assert_eq!(judged("sales", &huge("slow", "held")), "Caught: sales noticed this, but it can also get to huge");
+        assert_eq!(judged("sales", &huge("slow, held", "held")), "Caught");
+        assert_eq!(judged("", &huge("unread", "fine")), "Harmless: This can get to huge");
+        // It can also be the raw table that takes too long. When Postgres refuses the rows, nothing changes.
+        let export = |raw, rest| [("raw", "", raw), ("export", "raw", rest), ("sales", "raw", rest)];
+        for raw in ["slow", "unread"] {
+            assert_eq!(judged("", &export(raw, "fine")), "Harmless: This can get to export", "{raw}");
+        }
+        assert_eq!(judged("raw", &export("slow, held", "held")), "Caught");
+        // A step that stops with an error is how people write checks of their own.
+        assert_eq!(judged("export", &[raw, ("export", "raw", "held"), ("sales", "raw", "fine")]), "Caught");
+
+        // In the middle, it doesn't matter.
+        let line = |total| [raw, clean, ("some", "clean", "varies"), ("huge", "some", "slow"), ("total", "huge", total)];
+        assert_eq!([judged("", &line("fine")), judged("", &line("broken"))], ["Harmless", "Missed: total"]);
+        assert_eq!(judged("total", &line("held")), "Caught");
+        // But the line can also end there.
+        assert_eq!(judged("", &line("fine")[..4]), "Missed: clean");
+        assert_eq!(judged("", &[raw, ("some", "raw", "varies"), ("huge", "some", "slow")]), "Harmless: This can get to huge");
+        // What never works stays the way it is.
+        assert_eq!(
+            [judged("", &[raw, clean, ("dead", "clean", "never")]), judged("clean", &[raw, clean, ("dead", "clean", "never")])],
+            ["Harmless", "Caught"]
+        );
+        // Whatever it is, it's fine when it didn't get its turn.
+        for last in ["held", "slow, held", "varies, held", "elsewhere"] {
+            assert_eq!(judged("clean", &[raw, clean, ("last", "clean", last)]), "Caught", "{last}");
+        }
+    }
+
+    /// Not every step runs in a trial. What the others make would get broken data in real life.
+    #[test]
+    fn what_is_not_in_the_trial_proves_nothing() {
+        let (raw, clean, forecast) = (("raw", "", "broken"), ("clean", "raw", "broken"), ("forecast", "clean", "elsewhere, other"));
+        assert_eq!(judged("", &[raw, clean, forecast]), "Missed: clean");
+        let direct = |sales| [raw, ("forecast", "raw", "elsewhere, other"), ("sales", "raw", sales)];
+        assert_eq!(judged("", &direct("fine")), "Harmless: This can get to forecast");
+        assert_eq!(judged("sales", &direct("held")), "Caught: sales noticed this, but it can also get to forecast");
+        // The attack doesn't get as far as the forecast.
+        assert_eq!(judged("", &[raw, ("clean", "raw", "fine"), forecast]), "Harmless");
+
+        // The same goes for what's made from it, also when that gets broken data in another way.
+        for parents in ["forecast", "clean forecast"] {
+            let total = |did| [raw, clean, ("sales", "clean", "fine"), forecast, ("total", parents, did), ("last", "total", did)];
+            assert_eq!(judged("", &total("fine")), "Harmless: This can get to last", "{parents}");
+            assert_eq!(judged("", &total("broken")), "Missed: last", "{parents}");
+            assert_eq!(judged("clean", &total("held")), "Caught", "{parents}");
+        }
+
+        // A view shows what's in its tables, also when nothing about it changes here.
+        for did in ["fine", "held"] {
+            let view = [raw, ("forecast", "raw", "elsewhere, other"), ("view", "forecast", did)];
+            assert_eq!(judged("", &view), "Harmless: This can get to view", "{did}");
+        }
+
+        // Two steps can work on one table, and only one of them is in the trial.
+        for did in ["fine", "held", "varies", "slow", "unread"] {
+            for way in ["load", "other", "next"] {
+                let both = &*format!("{did}, {way}");
+                assert_eq!(judged("", &[raw, clean, ("both", "raw", both)]), "Missed: clean", "{both}");
+                assert_eq!(judged("", &[raw, ("both", "raw", both)]), "Harmless: This can get to both", "{both}");
+                // Nobody can keep the load from what it does itself, and there's still time before the next run.
+                let sure = ["fine", "held"].contains(&did) && way != "other";
+                let wanted = if sure { "Caught" } else { "Caught: clean noticed this, but it can also get to both" };
+                assert_eq!(judged("clean", &[raw, clean, ("sales", "clean", "held"), ("both", "raw", both)]), wanted, "{both}");
+            }
+        }
+        assert_eq!(judged("", &[raw, ("both", "raw", "broken, other")]), "Missed: both");
+        // Nothing gets there from what stayed the same.
+        let same = ("same", "raw", "fine");
+        assert_eq!(judged("", &[raw, same, ("both", "same", "fine, other"), ("last", "both", "fine")]), "Harmless");
+        for (way, wanted) in [("other from same", "Harmless"), ("other from raw", "Harmless: This can get to both")] {
+            assert_eq!(judged("", &[raw, same, ("both", "raw same", &format!("fine, {way}"))]), wanted, "{way}");
+        }
+        // A step can also look up how far it got the last time, in a table that comes after it. That only matters in the next
+        // run, and only when this one left broken data there.
+        let far = |newest| [raw, ("sales", "raw", "fine, next from newest"), ("newest", "sales", newest), ("total", "sales", "fine")];
+        for (newest, wanted) in [("fine", "Harmless"), ("varies", "Harmless"), ("broken", "Missed: newest")] {
+            assert_eq!(judged("", &far(newest)), wanted, "{newest}");
+        }
+        let far = [raw, ("sales", "raw", "fine, next from newest"), ("newest", "raw", "broken"), ("total", "newest", "fine")];
+        assert_eq!(judged("", &far), "Harmless: This can get to sales");
+        // It takes one run more to get to what's older than that.
+        let older = [raw, ("oldest", "", "fine, next from older"), ("older", "", "fine, next from raw"), ("total", "raw", "fine")];
+        assert_eq!(judged("", &older), "Harmless: This can get to oldest, older");
+        assert_eq!(judged("total", &older), "Caught");
+        // Nobody can say what's in a table that comes after it.
+        let around = [raw, ("sales", "raw", "fine, other from newest"), ("newest", "sales", "fine")];
+        assert_eq!(judged("", &around), "Harmless: This can get to newest");
+    }
+
+    /// What the load makes itself is there before anything can notice. That's no reason to doubt who did.
+    #[test]
+    fn nobody_is_in_time_for_what_the_load_does_itself() {
+        let (raw, clean, log) = (("raw", "", "broken"), ("clean", "raw", "broken"), ("log", "raw", "elsewhere, load"));
+        // A view always shows what's in its tables, also when a step doesn't get its turn.
+        for (name, parents, quiet, stopped) in [
+            ("total", "log", "elsewhere, load", "elsewhere, load"),
+            ("total", "log", "fine", "held"),
+            ("view", "log", "elsewhere", "elsewhere"),
+            ("view", "log sales", "fine", "held"),
+        ] {
+            assert_eq!(judged("clean", &[raw, clean, ("sales", "clean", "held"), log, (name, parents, stopped)]), "Caught", "{parents}");
+            let found = judged("", &[raw, ("sales", "raw", "fine"), log, (name, parents, quiet)]);
+            assert_eq!(found, format!("Harmless: This can get to {name}"));
+        }
+        // But whatever works with that later could have waited.
+        let (sales, total) = (("sales", "raw", "fine"), ("total", "log", "fine"));
+        for more in [vec![total], vec![("export", "log", "fine")], vec![total, ("view", "log total", "fine")]] {
+            let last = more.last().unwrap().0;
+            let found = judged("sales warns", &[vec![raw, sales, log], more].concat());
+            assert_eq!(found, format!("Caught: sales noticed this, but it can also get to {last}"));
+        }
+        // So can another step that brings something in.
+        let forecast = ("forecast", "raw", "elsewhere, other");
+        let found = judged("sales", &[raw, sales, log, forecast, ("view", "log forecast", "elsewhere")]);
+        assert_eq!(found, "Caught: sales noticed this, but it can also get to view");
+    }
+
+    /// The load can also count its rows, for example. When less comes in, that count is lower too.
+    #[test]
+    fn an_alarm_about_something_else_than_real_life_proves_nothing() {
+        let (raw, count) = (("raw", "", "broken"), ("count", "raw", "elsewhere, load"));
+        let report = |did| [raw, count, ("clean", "raw", "broken"), ("report", "clean count", did)];
+        let doubt = "would be different in real life. The notes say why.";
+        assert_eq!(judged("step report", &report("held")), format!("Caught: The step report noticed this, but count {doubt}"));
+        // Then what it left behind proves nothing either, but it's no secret when it got through somewhere else.
+        assert_eq!(judged("step report", &report("broken")), format!("TooLate: report: The step report noticed this, but count {doubt}"));
+        let sales = [report("broken").to_vec(), vec![("sales", "clean", "broken")]].concat();
+        assert_eq!(judged("step report", &sales), "TooLate: report sales");
+        // A view shows what it had already changed by then.
+        let half = [raw, count, ("report.total", "raw", "broken"), ("report.ratio", "count", "held"), ("view", "report.total", "broken")];
+        assert_eq!(judged("step report", &half), format!("TooLate: view: The step report noticed this, but count {doubt}"));
+        // Someone else noticed it as well, or the step doesn't work with that.
+        assert_eq!(judged("clean, step report", &report("held")), "Caught");
+        assert_eq!(judged("step sales", &[raw, count, ("total", "count", "held"), ("sales", "raw", "held")]), "Caught");
+        // A check on something that's made from it.
+        let total = [raw, count, ("total", "raw count", "broken"), ("last", "total", "held")];
+        assert_eq!(judged("total", &total), format!("Caught: total noticed this, but total {doubt}"));
+    }
+
     /// This once took all the memory there was.
     #[test]
     fn a_table_can_have_very_many_columns() {
@@ -385,12 +687,7 @@ mod tests {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             readable: true,
         };
-        let verdict = |outcome, a, b| Verdict {
-            outcome,
-            alarms: Vec::new(),
-            nodes: [("a".to_string(), a), ("b".to_string(), b)].into(),
-            reached: Vec::new(),
-        };
+        let verdict = |outcome, a, b| Verdict { outcome, nodes: [("a".to_string(), a), ("b".to_string(), b)].into(), ..Verdict::nothing() };
         let empty = || Rows { columns: Vec::new(), rows: Vec::new(), more: false };
         let change = |node: &str| Change { node: node.into(), before: empty(), now: empty() };
         let mut details = Details { sample: None, changes: vec![change("a"), change("b")], advice: Some(Advice::default()) };
@@ -468,6 +765,11 @@ impl Restless {
         self.0.get(id).map(|what| what.columns.clone()).unwrap_or_default()
     }
 
+    /// Whether it has another number of rows after every run. Then nothing can be said about it.
+    fn counts(&self, id: &str) -> bool {
+        self.0.get(id).is_some_and(|what| what.rows)
+    }
+
     /// In words, for people who wonder why something isn't mentioned.
     pub fn notes(&self, project: &Project) -> Vec<String> {
         let name = |id: &str| project.node(id).map_or(id.to_string(), |n| n.name.clone());
@@ -490,25 +792,59 @@ impl Restless {
 }
 
 /// What people see when they look at a node after a run.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Look {
     /// False when building it failed, or when something before it did.
     pub built: bool,
     /// It wasn't rebuilt, so the table from the last good run is still there.
     pub held: bool,
-    /// Nothing when it can't be read any more.
+    /// Nothing when it can't be read any more. Empty for a step that makes no table.
     pub digest: Option<Digest>,
+    /// What was there before, when nothing got as far as making it again. If that's still the same, it's held as well.
+    pub was: Option<Digest>,
+    /// How many rows there still are when it's held, if that isn't what the good data gives.
+    pub rows: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// How broken data gets to a machine in real life, although a trial doesn't show it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Way {
+    pub when: When,
+    /// The step that brings it there.
+    pub step: String,
+    /// The machine that it comes from.
+    pub from: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum When {
+    /// The load does it itself, so before anything can notice.
+    Load,
+    /// Another step does it that isn't in the trial.
+    Run,
+    /// It takes another run.
+    Next,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Alarm {
     pub node: String,
     /// The check that noticed. None when the node couldn't be built at all.
     pub check: Option<String>,
+    /// The step that ended with an error, in a pipeline of someone's own code.
+    pub step: Option<String>,
     /// Whether it keeps everything that follows from being built.
     pub stops: bool,
     pub failures: Option<u64>,
     pub message: Option<String>,
+    /// The tables that the step had already changed by then.
+    pub changed: Vec<String>,
+}
+
+impl Alarm {
+    fn is_like(&self, other: &Self) -> bool {
+        self.node == other.node && self.check == other.check && self.step == other.step
+    }
 }
 
 /// One time through everything that uses the raw table.
@@ -516,6 +852,17 @@ pub struct Alarm {
 pub struct Round {
     pub looks: BTreeMap<String, Look>,
     pub alarms: Vec<Alarm>,
+    /// The checks that had something to look at, but never got their turn: the machine and the check.
+    pub waiting: BTreeSet<(String, String)>,
+    /// The steps that got to the end, in a pipeline of someone's own code.
+    pub done: BTreeSet<String>,
+    /// How broken data would get to these machines as well. So they aren't as broken as they'd be in real life, and neither is
+    /// what's made from them.
+    pub ways: BTreeMap<String, Vec<Way>>,
+    /// The views that always show what's in their tables, whatever stops.
+    pub live: BTreeSet<String>,
+    /// What stopped a run on the same data, but not every one of them.
+    flukes: Vec<Alarm>,
 }
 
 impl Round {
@@ -530,8 +877,33 @@ impl Round {
     }
 
     /// Nobody looks up from a light that's always red. One that turns from yellow to red is news.
-    fn expects(&self, alarm: &Alarm) -> bool {
-        self.alarms.iter().any(|a| a.node == alarm.node && a.check == alarm.check && (a.stops || !alarm.stops))
+    pub(crate) fn expects(&self, alarm: &Alarm) -> bool {
+        self.alarms.iter().any(|a| a.is_like(alarm) && (a.stops || !alarm.stops))
+    }
+
+    /// What stopped this round and didn't stop the other one. On the same data, that's bad luck.
+    pub fn bad_luck(&self, other: &Self) -> Option<&Alarm> {
+        let stopped = |alarm: &Alarm| other.alarms.iter().any(|a| a.stops && a.is_like(alarm));
+        self.alarms.iter().find(|alarm| alarm.stops && !stopped(alarm))
+    }
+
+    /// What didn't get its turn in this run is no reason to doubt what another one on the same data found there.
+    pub fn fill_in(&mut self, other: &Self) {
+        for (id, look) in &other.looks {
+            if self.looks.get(id).is_none_or(|own| !own.built) {
+                self.looks.insert(id.clone(), look.clone());
+            }
+        }
+        let failed = |step: &String| self.alarms.iter().any(|alarm| alarm.step.as_ref() == Some(step));
+        self.done.extend(other.done.iter().filter(|step| !failed(step)).cloned());
+    }
+
+    /// What stopped this run, when all of that also goes wrong now and then on good data.
+    fn fluke(&self, control: &Self) -> Option<&Alarm> {
+        let known = |alarm: &Alarm| control.flukes.iter().any(|fluke| fluke.is_like(alarm));
+        let mut stops = self.alarms.iter().filter(|alarm| alarm.stops && (known(alarm) || !control.expects(alarm)));
+        let first = stops.next().filter(|alarm| known(alarm))?;
+        stops.all(known).then_some(first)
     }
 
     /// Takes over what else went wrong in another run on the same data. Returns whether that was
@@ -542,8 +914,10 @@ impl Round {
         for id in &failed {
             self.looks.entry(id.clone()).or_default().built = false;
         }
+        self.done.retain(|step| other.done.contains(step));
         let new: Vec<Alarm> = other.alarms.into_iter().filter(|a| !self.expects(a)).collect();
         let found = !new.is_empty() || !failed.is_empty();
+        self.flukes.extend(new.iter().filter(|alarm| alarm.stops).cloned());
         self.alarms.extend(new);
         found
     }
@@ -563,6 +937,31 @@ impl Round {
     }
 }
 
+/// The step, the check or the machine that this is about.
+fn culprit(project: &Project, alarm: &Alarm) -> String {
+    let node = project.node(&alarm.node);
+    let name = node.map_or("", |node| node.name.as_str());
+    match (&alarm.step, &alarm.check) {
+        (Some(step), _) => format!("The step {step}"),
+        (None, Some(check)) => {
+            let check = node.and_then(|node| node.checks.iter().find(|c| c.id == *check)).map_or("a check", |c| c.name.as_str());
+            format!("{check} on {name}")
+        }
+        (None, None) => name.into(),
+    }
+}
+
+/// What went wrong there, for someone who wants to do something about it. It comes after another sentence.
+pub fn reason(project: &Project, alarm: &Alarm) -> String {
+    let message = alarm.message.as_deref().map(|message| format!(" {message}")).unwrap_or_default();
+    let what = match (&alarm.step, &alarm.check) {
+        (Some(_), _) => " stops with an error:",
+        (None, Some(_)) => " stops everything.",
+        (None, None) => ":",
+    };
+    format!(" {}{what}{message}", culprit(project, alarm))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -572,7 +971,7 @@ pub enum Outcome {
     TooLate,
     /// Broken data got through, and nothing noticed.
     Missed,
-    /// Nothing noticed, but nothing that people look at has changed either.
+    /// Nothing noticed, but nothing that people look at has changed either. Only when it's clear that nothing has.
     Harmless,
 }
 
@@ -595,6 +994,13 @@ pub struct Fate {
     pub readable: bool,
 }
 
+impl Fate {
+    /// For what nobody can look into, although it's clear what became of it.
+    fn unseen(state: State) -> Self {
+        Self { state, before: None, rows: None, columns: Vec::new(), readable: true }
+    }
+}
+
 /// What came of an attack.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Verdict {
@@ -603,6 +1009,33 @@ pub struct Verdict {
     pub nodes: BTreeMap<String, Fate>,
     /// The ends of the line that got broken data.
     pub reached: Vec<String>,
+    /// How far it got when that's none of them, because people may look at something in between as well. After an alarm, only
+    /// what comes after it.
+    pub far: Vec<String>,
+    /// The checks that didn't get to look at what's new, on machines that aren't held: the machine and the check.
+    pub waiting: Vec<(String, String)>,
+    /// Why nobody can tell what came of it after all.
+    #[serde(skip)]
+    pub doubt: Option<String>,
+    /// What people have to know to make sense of this: the machines that would get broken data in another way as well.
+    #[serde(skip)]
+    pub blind: Vec<(String, Way)>,
+}
+
+impl Verdict {
+    /// For an attack that had nothing to break.
+    pub fn nothing() -> Self {
+        Self {
+            outcome: Outcome::Harmless,
+            alarms: Vec::new(),
+            nodes: BTreeMap::new(),
+            reached: Vec::new(),
+            far: Vec::new(),
+            waiting: Vec::new(),
+            doubt: None,
+            blind: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -625,65 +1058,236 @@ pub struct Report {
 
 /// Compares a round with what the same project makes of good data.
 pub fn judge(project: &Project, target: &str, control: &Round, restless: &Restless, round: &Round) -> Verdict {
-    let mut nodes: BTreeMap<String, Fate> = BTreeMap::new();
-    for node in &project.nodes {
-        let broken = |id: &String| nodes.get(id).is_some_and(|fate| fate.state == State::Broken);
-        let fate = if node.kind == Kind::Exposure {
-            let any = |state| node.parents.iter().any(|p| nodes.get(p).is_some_and(|fate| fate.state == state));
-            // A failed check doesn't bring back the old table, so whoever reads it sees the new one.
-            let state = if node.parents.iter().any(broken) {
-                State::Broken
-            } else if any(State::Held) {
-                State::Held
-            } else if any(State::Clean) {
-                State::Clean
-            } else {
-                continue;
-            };
-            Fate { state, before: None, rows: None, columns: Vec::new(), readable: true }
-        } else {
-            let Some(look) = round.looks.get(&node.id).filter(|_| control.works(&node.id)) else { continue };
-            let before = control.looks[&node.id].digest.as_ref();
-            let rows = before.map(|d| d.rows);
-            let difference =
-                before.zip(look.digest.as_ref()).and_then(|(a, b)| Difference::between(a, b).without(restless.0.get(&node.id)));
-            let (state, now, readable) = match (&look.digest, look.held) {
-                (_, true) => (State::Held, rows, true),
-                (None, _) => (State::Broken, None, false),
-                (Some(digest), _) if difference.is_some() || node.id == target => (State::Broken, Some(digest.rows), true),
-                (Some(digest), _) => (State::Clean, Some(digest.rows), true),
-            };
-            let columns = difference.filter(|d| !d.rows).map(|d| d.columns.into_iter().collect()).unwrap_or_default();
-            Fate { state, before: rows, rows: now, columns, readable }
-        };
-        nodes.insert(node.id.clone(), fate);
-    }
-
-    let ends = ends(project).into_iter().filter(|n| n.id != target);
-    let reached: Vec<String> = ends.filter(|n| nodes.get(&n.id).is_some_and(|f| f.state == State::Broken)).map(|n| n.id.clone()).collect();
-    let mut alarms: Vec<Alarm> = round.alarms.iter().filter(|a| !control.expects(a) && control.counts(&a.node)).cloned().collect();
+    // A step that normally gets to the end says something when it doesn't, whatever its tables are like.
+    let counts = |a: &&Alarm| control.counts(&a.node) || a.step.as_ref().is_some_and(|step| control.done.contains(step));
+    let mut alarms: Vec<Alarm> = round.alarms.iter().filter(|a| !control.expects(a)).filter(counts).cloned().collect();
     let place = |id: &str| project.nodes.iter().position(|n| n.id == id);
     alarms.sort_by_key(|a| (place(&a.node), a.check.clone()));
+    let alarmed = !alarms.is_empty();
+    let mut all = fates(project, target, control, restless, round, None);
+    // Whoever was warned can do something before the next run. Otherwise it goes on from there, run after run.
+    while !alarmed && round.ways.values().flatten().any(|way| way.when == When::Next) {
+        let next = fates(project, target, control, restless, round, Some(&all));
+        let further = next.dark.len() > all.dark.len();
+        all = next;
+        if !further {
+            break;
+        }
+    }
+    let Fates { nodes, dark, spared, loaded, ways } = all;
+
+    let broken = |node: &&Node| node.id != target && nodes.get(&node.id).is_some_and(|fate| fate.state == State::Broken);
+    let reached: Vec<String> = ends(project, &dark).into_iter().filter(broken).map(|node| node.id.clone()).collect();
+    let far = if reached.is_empty() { furthest(project, target, &nodes, &alarms) } else { Vec::new() };
     let outcome = match (alarms.is_empty(), reached.is_empty()) {
         (false, true) => Outcome::Caught,
         (false, false) => Outcome::TooLate,
         (true, false) => Outcome::Missed,
         (true, true) => Outcome::Harmless,
     };
-    Verdict { outcome, alarms, nodes, reached }
+
+    let doubt = if let Some(fluke) = round.fluke(control) {
+        // Nobody knows how far it would have got without that.
+        Some(format!("{} stopped this one, but it also goes wrong now and then with good data.", culprit(project, fluke)))
+    } else {
+        // It doesn't matter what's in a table when it's clear what became of everything that's made from it. What a step does
+        // that makes no table is always an end. And no alarm can keep the load from what it does itself.
+        let last: HashSet<&str> = ends(project, &HashSet::new()).into_iter().map(|node| node.id.as_str()).collect();
+        let shows = |node: &&Node| {
+            let id = node.id.as_str();
+            dark.contains(id) && (node.kind == Kind::Step || last.contains(id)) && !(alarmed && loaded.contains(id))
+        };
+        let hidden = project.nodes.iter().filter(shows).map(|node| node.name.as_str()).collect::<Vec<_>>().join(", ");
+        let there = format!("get to {hidden}, where nobody can tell what it did. The notes say why.");
+        // What stopped it, or else whatever warned.
+        let stops = alarms.iter().any(|alarm| alarm.stops);
+        let loud: Vec<&Alarm> = alarms.iter().filter(|alarm| alarm.stops == stops).collect();
+        let other = |alarm: &Alarm| behind(project, alarm).into_iter().filter(|id| spared.contains(id)).collect::<HashSet<_>>();
+        // With what's really in there, it might not have gone off. Then what it left behind says nothing either, and neither
+        // does a view of that.
+        let shaky = loud.iter().all(|alarm| !other(alarm).is_empty());
+        let mut vague: HashSet<&str> = spared.iter().copied().chain(loud.iter().flat_map(|a| &a.changed).map(String::as_str)).collect();
+        for node in project.nodes.iter().filter(|node| round.live.contains(&node.id)) {
+            if node.parents.iter().any(|id| vague.contains(id.as_str())) {
+                vague.insert(&node.id);
+            }
+        }
+        match loud.first() {
+            Some(alarm) if shaky && reached.iter().all(|id| vague.contains(id.as_str())) => {
+                let names = project.nodes.iter().filter(|node| other(alarm).contains(node.id.as_str())).map(|node| node.name.as_str());
+                let names = names.collect::<Vec<_>>().join(", ");
+                Some(format!("{} noticed this, but {names} would be different in real life. The notes say why.", culprit(project, alarm)))
+            }
+            _ if hidden.is_empty() || !reached.is_empty() => None,
+            // Nobody knows whether that was in time.
+            Some(alarm) => Some(format!("{} noticed this, but it can also {there}", culprit(project, alarm))),
+            None => Some(format!("This can {there}")),
+        }
+    };
+    let held = |id: &String| nodes.get(id).is_some_and(|fate| fate.state == State::Held);
+    let waiting = round.waiting.iter().filter(|(node, _)| !held(node)).cloned().collect();
+    let tells = |id: &str| doubt.is_some() || (alarmed && loaded.contains(id));
+    let blind = ways.into_iter().filter(|(id, _)| tells(id)).map(|(id, way)| (id.to_string(), way)).collect();
+    Verdict { outcome, alarms, nodes, reached, far, waiting, doubt, blind }
+}
+
+/// The last tables with broken data in them. After an alarm, those are the ones made from where it went off, and what a failing
+/// step left behind.
+fn furthest(project: &Project, target: &str, nodes: &BTreeMap<String, Fate>, alarms: &[Alarm]) -> Vec<String> {
+    let broken = |node: &&Node| {
+        let there = node.id != target && !matches!(node.kind, Kind::Step | Kind::Exposure);
+        there && nodes.get(&node.id).is_some_and(|fate| fate.state == State::Broken)
+    };
+    let after = |id: &str| project.after(id).into_iter().map(|i| &project.nodes[i]);
+    let past = |alarm: &Alarm, id: &String| {
+        alarm.changed.contains(id) || alarm.changed.iter().chain([&alarm.node]).any(|from| after(from).any(|node| node.id == *id))
+    };
+    let noticed = |id: &String| alarms.iter().any(|alarm| alarm.check.is_some() && alarm.node == *id);
+    let late = |id: &String| alarms.is_empty() || (!noticed(id) && alarms.iter().any(|alarm| past(alarm, id)));
+    let all = project.nodes.iter().filter(broken).filter(|node| late(&node.id) && !after(&node.id).any(|node| broken(&node)));
+    all.map(|node| node.id.clone()).collect()
+}
+
+/// The machines that something works with, by what it did in the end.
+fn behind<'p>(project: &'p Project, alarm: &Alarm) -> Vec<&'p str> {
+    if let Some(step) = &alarm.step {
+        let makers = project.nodes.iter().flat_map(|node| &node.makers).filter(|maker| maker.step == *step);
+        return makers.flat_map(|maker| &maker.takes).map(String::as_str).collect();
+    }
+    let Some(node) = project.node(&alarm.node) else { return Vec::new() };
+    let needs = node.checks.iter().filter(|check| Some(&check.id) == alarm.check.as_ref()).flat_map(|check| &check.needs);
+    needs.map(String::as_str).chain([node.id.as_str()]).collect()
+}
+
+#[derive(Default)]
+struct Fates<'p> {
+    /// What became of every machine, for as far as anyone can tell.
+    nodes: BTreeMap<String, Fate>,
+    /// Where broken data can be without anyone seeing it.
+    dark: HashSet<&'p str>,
+    /// What gets less broken data here than it would in real life.
+    spared: HashSet<&'p str>,
+    /// The dark ones that would be fine without what the load does itself.
+    loaded: HashSet<&'p str>,
+    /// How broken data would get to these machines as well.
+    ways: Vec<(&'p str, Way)>,
+}
+
+impl Fates<'_> {
+    /// Whether there's broken data in this machine, or there can be.
+    fn is_spoiled(&self, id: &str) -> bool {
+        self.dark.contains(id) || self.nodes.get(id).is_some_and(|fate| fate.state == State::Broken)
+    }
+}
+
+/// `now` is what this run left everywhere, for whoever wants to know what the next one does with that.
+fn fates<'p>(project: &'p Project, target: &str, control: &Round, restless: &Restless, round: &Round, now: Option<&Fates>) -> Fates<'p> {
+    let mut all = Fates::default();
+    for (at, node) in project.nodes.iter().enumerate() {
+        let look = round.looks.get(&node.id);
+        let known = control.looks.contains_key(&node.id);
+        let among = |some: &HashSet<&str>| node.parents.iter().any(|id| some.contains(id.as_str()));
+        let any = |state| node.parents.iter().any(|id| all.nodes.get(id).is_some_and(|fate| fate.state == state));
+        let (blind, less) = (among(&all.dark), among(&all.spared));
+        // What it looks like here.
+        let shown = match (node.kind, look) {
+            // A failed check doesn't bring back the old table, so whoever reads it sees the new one.
+            (Kind::Exposure, _) if any(State::Broken) => Some(Fate::unseen(State::Broken)),
+            (Kind::Exposure, _) if blind => None,
+            (Kind::Exposure, _) => [State::Held, State::Clean].into_iter().find(|state| any(*state)).map(Fate::unseen),
+            // Nobody can look into this one, but it's clear that it didn't get its turn, or who broke it.
+            (_, Some(look)) if look.held && !known => Some(Fate { before: look.rows, rows: look.rows, ..Fate::unseen(State::Held) }),
+            _ if node.id == target && (look.is_none() || !control.works(target)) => Some(Fate::unseen(State::Broken)),
+            (_, Some(look)) if control.works(&node.id) => match node.kind {
+                Kind::Step if !look.built => Some(Fate::unseen(State::Held)),
+                // Nobody can see what it did with that, only that it had to work with it.
+                Kind::Step if any(State::Broken) => Some(Fate::unseen(State::Broken)),
+                Kind::Step if blind => None,
+                Kind::Step => Some(Fate::unseen(State::Clean)),
+                _ => compare(node, target, control, restless, look),
+            },
+            _ => None,
+        };
+        // Nothing comes from a machine that's fine. Of one that's still to come, nobody can say that it is.
+        let brings = |way: &&Way| match (way.when, now) {
+            (When::Next, now) => now.is_some_and(|now| now.is_spoiled(&way.from)),
+            _ => all.is_spoiled(&way.from) || !project.nodes[..at].iter().any(|before| before.id == way.from),
+        };
+        let ways: Vec<&Way> = round.ways.get(&node.id).into_iter().flatten().filter(brings).collect();
+        let live = round.live.contains(&node.id);
+        // That something looks fine proves nothing when it would get more broken data in real life. What's already wrong is wrong.
+        let certain = |fate: &Fate| match fate.state {
+            State::Broken => fate.readable || ways.is_empty(),
+            State::Held => ways.is_empty() && !(live && less),
+            State::Clean => ways.is_empty() && !less,
+        };
+        let fate = shown.clone().filter(certain);
+        let held = fate.as_ref().is_some_and(|fate| fate.state == State::Held);
+        if !held && (less || !ways.is_empty()) {
+            all.spared.insert(&node.id);
+        }
+        let fed = blind || any(State::Broken) || !ways.is_empty();
+        // Of a step without a table, it's only clear that it had to work with broken data. One that stopped with an error
+        // did notice. That's how people write checks of their own.
+        let clear = fate.as_ref().is_some_and(|fate| fate.state != State::Broken || node.kind != Kind::Step);
+        // Something that never works has nothing to hide, unless it does work with broken data.
+        let works = if known { control.works(&node.id) || round.works(&node.id) } else { look.is_some() || node.kind == Kind::Exposure };
+        if fed && works && !clear {
+            let only_load = if live {
+                let fine = |id: &str| all.loaded.contains(id) || !(all.dark.contains(id) || all.spared.contains(id));
+                shown.is_some() && node.parents.iter().all(|id| fine(id))
+            } else {
+                let other = shown.is_none_or(|fate| fate.state == State::Broken || (fate.state == State::Clean && (less || blind)));
+                !ways.is_empty() && ways.iter().all(|way| way.when == When::Load) && !other
+            };
+            all.dark.insert(&node.id);
+            if only_load {
+                all.loaded.insert(&node.id);
+            }
+        }
+        all.ways.extend(ways.into_iter().map(|way| (node.id.as_str(), way.clone())));
+        all.nodes.extend(fate.map(|fate| (node.id.clone(), fate)));
+    }
+    all
+}
+
+/// What became of a table that people can read when the data is good. None when nobody can tell.
+fn compare(node: &Node, target: &str, control: &Round, restless: &Restless, look: &Look) -> Option<Fate> {
+    let known = restless.0.get(&node.id);
+    let before = control.looks[&node.id].digest.as_ref();
+    let rows = before.map(|d| d.rows);
+    let difference = before.zip(look.digest.as_ref()).and_then(|(one, now)| Difference::between(one, now).without(known));
+    // What nobody wrote in is exactly what it was, also when every run gives it another number of rows.
+    let same = |(was, now): (&Digest, &Digest)| {
+        was.is_same(now) || (!restless.counts(&node.id) && Difference::between(was, now).without(known).is_none())
+    };
+    let held = look.held || look.was.as_ref().zip(look.digest.as_ref()).is_some_and(same);
+    let (state, now, readable) = match (&look.digest, held) {
+        (digest, true) => (State::Held, digest.as_ref().map(|digest| digest.rows).or(look.rows).or(rows), true),
+        (None, _) => (State::Broken, None, false),
+        (Some(digest), _) if difference.is_some() || node.id == target => (State::Broken, Some(digest.rows), true),
+        // Nobody can say that this is the way it should be.
+        _ if restless.counts(&node.id) => return None,
+        (Some(digest), _) => (State::Clean, Some(digest.rows), true),
+    };
+    let columns = difference.filter(|d| !d.rows).map(|d| d.columns.into_iter().collect()).unwrap_or_default();
+    Some(Fate { state, before: if state == State::Held { now } else { rows }, rows: now, columns, readable })
 }
 
 /// The nodes at the end of the line. An ephemeral model is only a piece of SQL inside other models, so
-/// it's never an end itself, and nothing is used by it alone.
-fn ends(project: &Project) -> Vec<&Node> {
+/// it's never an end itself, and nothing is used by it alone. The same goes for a step that makes no table: people
+/// still look at what it reads. And when nobody can tell what became of the last machine, the line ends before it.
+/// A log of how many rows a table has isn't made from what's in it, so people look at that table as well.
+fn ends<'p>(project: &'p Project, vague: &HashSet<&str>) -> Vec<&'p Node> {
+    let passes = |node: &Node| matches!(node.kind, Kind::Ephemeral | Kind::Step);
     let mut used: HashSet<&str> = HashSet::new();
     // Parents come first, so going back, whoever uses a node has always been seen before it.
     for node in project.nodes.iter().rev() {
-        if node.kind != Kind::Ephemeral || used.contains(node.id.as_str()) {
-            used.extend(node.parents.iter().map(String::as_str));
+        if !(passes(node) || vague.contains(node.id.as_str())) || used.contains(node.id.as_str()) {
+            used.extend(node.parents.iter().filter(|id| !node.counts.contains(id)).map(String::as_str));
         }
     }
-    project.nodes.iter().filter(|n| n.kind != Kind::Ephemeral && !used.contains(n.id.as_str())).collect()
+    project.nodes.iter().filter(|node| !passes(node) && !used.contains(node.id.as_str())).collect()
 }
 
 /// Changes when the project handles this table differently, so what an attack showed may no longer hold.
@@ -745,6 +1349,8 @@ pub struct Advice {
     pub file: Option<String>,
     /// What to put in that file. It was tried on the good and on the broken data.
     pub code: Option<String>,
+    /// The lines for gremlin.yml that say what that file is for.
+    pub listing: Option<String>,
 }
 
 /// Collects the evidence while the broken tables are still there. What can't be shown is left out.
@@ -848,12 +1454,12 @@ fn advice(conn: &Connection, project: &Project, target: &Node, base: &str, attac
     let own = |what: &str, text: String, sql: &dyn Fn(&str) -> String| {
         let file = file_name(&format!("{short}_{what}"));
         let code = (!is_template(&sql("")) && notices(sql)).then(|| format!("{}\n", sql(&format!("{{{{ {} }}}}", reference(target)))))?;
-        Some(Advice { text, file: Some(format!("{}/{file}.sql", project.tests)), code: Some(code) })
+        Some(Advice { text, file: Some(format!("{}/{file}.sql", project.tests)), code: Some(code), listing: None })
     };
     let listed = |column: &str, test: &str, text: String, sql: &dyn Fn(&str) -> String| {
         let quoted = !plain(column) || is_keyword(conn, column);
         let code = Some(yaml(target, column, quoted, test)).filter(|code| !is_template(code) && notices(sql))?;
-        Some(Advice { text, file: target.listed.clone(), code: Some(code) })
+        Some(Advice { text, file: target.listed.clone(), code: Some(code), listing: None })
     };
     let words = |text: String| Advice { text, ..Advice::default() };
     match attack.trick {
@@ -904,11 +1510,8 @@ fn advice(conn: &Connection, project: &Project, target: &Node, base: &str, attac
         }
         Trick::Wild => {
             let highest = look(conn, &format!("(SELECT max({name})::DOUBLE AS highest FROM {base})"), 1).ok();
-            let highest = highest.and_then(|rows| rows.rows.first()?.first()?.as_ref()?.parse::<f64>().ok()).filter(|h| h.is_finite() && *h > 0.0);
-            let found = highest.and_then(|highest| {
-                // One digit is enough for a limit: 40 becomes 80, and 1,234 becomes 2,000.
-                let size = 10f64.powf((highest * 2.0).log10().floor());
-                let limit = (highest * 2.0 / size).floor() * size;
+            let highest = highest.and_then(|rows| rows.rows.first()?.first()?.as_ref()?.parse::<f64>().ok());
+            let found = highest.and_then(|highest| Some((highest, safe_limit(highest)?))).and_then(|(highest, limit)| {
                 let what = format!("{column}_too_big");
                 own(&what, format!("Check that {column} stays below a limit. It's {highest} at most today."), &|from| {
                     format!("select * from {from}\nwhere {name} > {limit}")
@@ -919,8 +1522,14 @@ fn advice(conn: &Connection, project: &Project, target: &Node, base: &str, attac
         Trick::Ahead => own(&format!("{column}_in_the_future"), format!("Check that {column} is never in the future."), &|from| {
             format!("select * from {from}\nwhere {name} > current_date + 1")
         })
-        .unwrap_or_else(|| words(format!("{column} already has dates in the future. Pick the last one that makes sense, and write a test that looks for later ones."))),
+        .unwrap_or_else(|| words(format!("Pick the last date that makes sense for {column}, and write a test that looks for later ones."))),
     }
+}
+
+/// Well above the highest value of today. One digit is enough: 40 becomes 80, and 1,234 becomes 2,000.
+pub(crate) fn safe_limit(highest: f64) -> Option<f64> {
+    let size = 10f64.powf((highest * 2.0).log10().floor());
+    Some((highest * 2.0 / size).floor() * size).filter(|limit| highest > 0.0 && limit.is_finite())
 }
 
 /// A column with another value in every row.
@@ -953,11 +1562,11 @@ fn is_template(code: &str) -> bool {
     ["{{", "{%", "{#"].iter().any(|start| code.contains(start))
 }
 
-fn file_name(text: &str) -> String {
+pub(crate) fn file_name(text: &str) -> String {
     text.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
 }
 
-fn plain(name: &str) -> bool {
+pub(crate) fn plain(name: &str) -> bool {
     let odd = ["y", "n", "yes", "no", "on", "off", "true", "false", "null"].contains(&name.to_lowercase().as_str());
     !odd && !name.starts_with(|c: char| c.is_ascii_digit())
         && !name.is_empty()
@@ -970,7 +1579,7 @@ fn is_keyword(conn: &Connection, name: &str) -> bool {
     conn.query_row(sql, [name], |r| r.get::<_, u64>(0)).map_or(true, |found| found > 0)
 }
 
-fn yaml_text(value: &str) -> String {
+pub(crate) fn yaml_text(value: &str) -> String {
     if plain(value) { value.into() } else { serde_json::Value::from(value).to_string() }
 }
 

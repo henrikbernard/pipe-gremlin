@@ -60,6 +60,12 @@ pub enum Kind {
 pub struct Maker {
     pub step: String,
     pub run: String,
+    /// The machines that it makes this one from.
+    #[serde(skip)]
+    pub takes: Vec<String>,
+    /// The ones that it only takes the old rows of, before it fills them again itself.
+    #[serde(skip)]
+    pub old: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -98,6 +104,9 @@ pub struct Node {
     pub revision: String,
     /// Machines with the same one stand together.
     pub group: Option<String>,
+    /// The parents that it only counts the rows of. So it isn't made from what's in them.
+    #[serde(skip)]
+    pub counts: Vec<String>,
     /// Nothing for a dbt project.
     pub makers: Vec<Maker>,
     /// Whether the gremlin can break a copy of it.
@@ -1133,6 +1142,7 @@ pub fn blank(id: String, name: String, kind: Kind) -> Node {
         fingerprint: String::new(),
         revision: String::new(),
         group: None,
+        counts: Vec::new(),
         makers: Vec::new(),
         breakable: matches!(kind, Kind::Source | Kind::Seed),
     }

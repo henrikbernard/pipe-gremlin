@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -20,7 +20,7 @@ use postgres::{
     Client, Config, GenericClient, NoTls, Transaction,
     config::SslMode,
     error::SqlState,
-    types::{FromSql, Type},
+    types::{FromSql, ToSql, Type},
 };
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
@@ -54,6 +54,11 @@ const OWN_NAME: &str = "gremlin";
 const MARK: &str = "Made by Pipe Gremlin, which can throw it away at any moment.";
 /// From this many rows, the number of different values is what Postgres itself estimates.
 const LARGE: f64 = 200_000.0;
+/// What the copies of a database are for. That's also the end of their name.
+const COPIES: [&str; 3] = ["good", "control", "trial"];
+/// How many connections a database allows that isn't finished yet. Nobody else would pick this number, so it says who made
+/// it, also when Gremlin is gone before it can write that down.
+const UNFINISHED: i32 = 1_747_474_747;
 
 /// What went wrong, in the words of Postgres.
 #[derive(Debug)]
@@ -96,12 +101,30 @@ pub fn is_refusal(error: &anyhow::Error) -> bool {
     error.is::<Refusal>() && !is(error, &SqlState::QUERY_CANCELED)
 }
 
+/// Whether Postgres turned down the data or the change itself. Not when it was out of space, busy with something else or told
+/// to stop, when its own files are damaged, when it couldn't get to another system, or when this login isn't allowed to.
+/// Extensions such as PostGIS also use the code of an internal error (XX000) for data that they can't handle.
+pub fn is_objection(error: &anyhow::Error) -> bool {
+    let code = error.downcast_ref::<Refusal>().and_then(|refusal| refusal.code.as_ref());
+    code.is_some_and(|code| {
+        ![SqlState::INSUFFICIENT_PRIVILEGE, SqlState::OBJECT_IN_USE].contains(code)
+            && !["08", "25", "28", "40", "53", "55P", "57", "58", "F0", "HV00N", "XX001", "XX002"]
+                .iter()
+                .any(|start| code.code().starts_with(start))
+    })
+}
+
+/// Whether this login isn't allowed to do that.
+pub fn is_forbidden(error: &anyhow::Error) -> bool {
+    is(error, &SqlState::INSUFFICIENT_PRIVILEGE)
+}
+
 /// Whether it went wrong because a table or schema isn't there.
 pub fn is_missing(error: &anyhow::Error) -> bool {
     is(error, &SqlState::UNDEFINED_TABLE) || is(error, &SqlState::INVALID_SCHEMA_NAME)
 }
 
-fn refused(error: postgres::Error) -> anyhow::Error {
+pub(crate) fn refused(error: postgres::Error) -> anyhow::Error {
     Refusal::from(error).into()
 }
 
@@ -579,6 +602,8 @@ pub struct Thing {
     pub definition: Option<String>,
     /// A materialized view: it has rows of its own, so Postgres counts who reads it.
     pub stored: bool,
+    /// Its rows are in another system, or some of them. Whoever writes here writes there.
+    pub foreign: bool,
     /// What a view reads.
     pub reads: BTreeSet<Name>,
     pub description: String,
@@ -588,6 +613,13 @@ pub struct Thing {
     pub scans: i64,
     /// Changes whenever something is written in it, or when it's made again.
     pub version: String,
+}
+
+impl Thing {
+    /// A plain view only shows what's in its tables.
+    pub fn has_rows(&self) -> bool {
+        self.definition.is_none() || self.stored
+    }
 }
 
 /// Everything in a database that someone could read from.
@@ -604,6 +636,9 @@ impl Name {
 #[derive(Default)]
 pub struct Reads(Mutex<HashMap<u32, i64>>);
 
+/// Whoever reads something for Gremlin needs both of these.
+pub type Reader<'a> = (&'a mut Client, &'a Reads);
+
 /// Looks at everything there is, without reading any of it.
 pub fn catalog(client: &mut Client, own: &Reads) -> Result<Catalog> {
     // While this is locked, nobody adds something to the counts that isn't in here yet.
@@ -618,7 +653,7 @@ pub fn catalog(client: &mut Client, own: &Reads) -> Result<Catalog> {
                           coalesce(s.n_tup_ins, 0) + coalesce(s.n_tup_upd, 0) + coalesce(s.n_tup_del, 0),
                           (SELECT w.xmin::text FROM pg_rewrite w WHERE w.ev_class = c.oid AND w.rulename = '_RETURN')),
                 CASE WHEN r.relkind IN ('v', 'm') THEN pg_get_viewdef(r.oid, true) END,
-                obj_description(r.oid, 'pg_class'), r.relkind = 'm'
+                obj_description(r.oid, 'pg_class'), r.relkind = 'm', c.relkind = 'f'
          FROM pg_class c
          JOIN pg_class r ON r.oid = coalesce(pg_partition_root(c.oid), c.oid)
          JOIN pg_namespace n ON n.oid = r.relnamespace
@@ -636,6 +671,7 @@ pub fn catalog(client: &mut Client, own: &Reads) -> Result<Catalog> {
         thing.definition = row.get(6);
         thing.description = row.get::<_, Option<String>>(7).unwrap_or_default();
         thing.stored = row.get(8);
+        thing.foreign |= row.get::<_, bool>(9);
         thing.scans += scans - own.get(&oid).copied().unwrap_or(0);
         thing.version = format!("{} {version}", thing.version).trim_start().into();
     }
@@ -716,6 +752,10 @@ pub fn reading<T>(
     })
 }
 
+pub fn is_empty(client: &mut impl GenericClient, from: &str) -> Result<bool> {
+    Ok(client.query_one(&format!("SELECT NOT EXISTS (SELECT FROM {from})"), &[]).map_err(refused)?.get(0))
+}
+
 /// How many rows there are in a table, or in a query in brackets with a name behind it.
 pub fn count(client: &mut impl GenericClient, from: &str) -> Result<u64> {
     let row = client.query_one(&format!("SELECT count(*) FROM {from}"), &[]).map_err(refused)?;
@@ -735,8 +775,14 @@ impl<'a> FromSql<'a> for Plan {
     }
 }
 
+/// How often something in this database was taken back, because of an error or because someone asked for that.
+pub fn undone(client: &mut Client) -> Result<i64> {
+    let sql = "SELECT pg_stat_get_db_xact_rollback(oid) FROM pg_database WHERE datname = current_database()";
+    Ok(client.query_one(sql, &[]).map_err(refused)?.get(0))
+}
+
 /// The tables that a query reads, also by way of views. Nothing is read to find out.
-pub fn tables(client: &mut Client, sql: &str) -> Result<BTreeSet<Name>> {
+pub fn tables(client: &mut Client, own: &Reads, sql: &str) -> Result<BTreeSet<Name>> {
     fn find(plan: &Json, found: &mut BTreeSet<Name>) {
         match plan {
             Json::Object(part) => {
@@ -749,25 +795,36 @@ pub fn tables(client: &mut Client, sql: &str) -> Result<BTreeSet<Name>> {
             _ => {}
         }
     }
-    let mut all = client.build_transaction().read_only(true).start().map_err(refused)?;
-    // Asked in this way, it can only be one statement.
-    let row = all.query_one(&format!("EXPLAIN (VERBOSE, FORMAT JSON) SELECT * FROM {sql}"), &[]).map_err(refused)?;
-    let mut found = BTreeSet::new();
-    find(&row.try_get::<_, Plan>(0).map_err(refused)?.0, &mut found);
-    // The pieces of a partitioned table count as that table, as they do in the catalog.
-    let pieces = all.query(
-        "SELECT n.nspname::text, c.relname::text, rn.nspname::text, r.relname::text
-         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-         JOIN pg_class r ON r.oid = pg_partition_root(c.oid) JOIN pg_namespace rn ON rn.oid = r.relnamespace
-         WHERE c.relispartition AND c.relkind IN ('r', 'p', 'f')",
-        &[],
-    );
-    for row in pieces.map_err(refused)? {
-        if found.remove(&Name::of(&row, 0)?) {
-            found.insert(Name::of(&row, 2)?);
+    reading(client, own, None, |t| {
+        // Asked in this way, it can only be one statement.
+        let row = t.query_one(&format!("EXPLAIN (VERBOSE, FORMAT JSON) SELECT * FROM {sql}"), &[]).map_err(refused)?;
+        let mut found = BTreeSet::new();
+        find(&row.try_get::<_, Plan>(0).map_err(refused)?.0, &mut found);
+        // The pieces of a partitioned table count as that table, as they do in the catalog.
+        let pieces = t.query(
+            "SELECT n.nspname::text, c.relname::text, rn.nspname::text, r.relname::text
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_class r ON r.oid = pg_partition_root(c.oid) JOIN pg_namespace rn ON rn.oid = r.relnamespace
+             WHERE c.relispartition AND c.relkind IN ('r', 'p', 'f')",
+            &[],
+        );
+        for row in pieces.map_err(refused)? {
+            if found.remove(&Name::of(&row, 0)?) {
+                found.insert(Name::of(&row, 2)?);
+            }
         }
-    }
-    Ok(found)
+        Ok(found)
+    })
+}
+
+/// Throws a database away, together with everyone who's still in it.
+fn discard(client: &mut Client, name: &str) -> Result<()> {
+    // WITH (FORCE) would do both at once, but it also wants to end what Postgres does in there by itself, such as cleaning up
+    // after a large change. Only a superuser may do that. A plain DROP lets Postgres get out of its own way.
+    let guests = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+                  WHERE datname = $1 AND pid <> pg_backend_pid() AND usesysid IS NOT NULL AND pg_has_role(usesysid, 'USAGE')";
+    client.execute(guests, &[&name]).map_err(refused)?;
+    client.batch_execute(&format!("DROP DATABASE IF EXISTS {}", quote_ident(name))).map_err(refused)
 }
 
 /// How many rows a view has, if that doesn't take too long to find out.
@@ -776,7 +833,7 @@ pub fn quick_count(client: &mut Client, own: &Reads, from: &str) -> Result<u64> 
 }
 
 /// The columns of a table or query, and the number of the type of each.
-fn describe(t: &mut Transaction, from: &str) -> Result<Vec<(Column, u32)>> {
+pub(crate) fn describe(t: &mut Transaction, from: &str) -> Result<Vec<(Column, u32)>> {
     let statement = t.prepare(&format!("SELECT * FROM {from}")).map_err(refused)?;
     let types: Vec<u32> = statement.columns().iter().map(|column| column.type_().oid()).collect();
     let names = t.query("SELECT format_type(o, NULL) FROM unnest($1::oid[]) WITH ORDINALITY AS t(o, i) ORDER BY i", &[&types]);
@@ -786,13 +843,18 @@ fn describe(t: &mut Transaction, from: &str) -> Result<Vec<(Column, u32)>> {
 }
 
 /// Several columns of a query can have the same name, so they get other ones for a moment.
-fn numbered(from: &str, columns: usize) -> String {
+pub(crate) fn numbered(from: &str, columns: usize) -> String {
     let names: Vec<String> = (0..columns).map(|i| format!("c{i}")).collect();
     format!("(SELECT * FROM {from}) AS numbered({})", names.join(", "))
 }
 
 /// The first rows of a table, or of a query in brackets with a name behind it.
 pub fn look(client: &mut Client, own: &Reads, from: &str, limit: usize) -> Result<Rows> {
+    look_for(client, own, from, &[], limit)
+}
+
+/// The same for a query with something to fill in: $1 and so on.
+pub fn look_for(client: &mut Client, own: &Reads, from: &str, about: &[&(dyn ToSql + Sync)], limit: usize) -> Result<Rows> {
     reading(client, own, Some(LOOK_LIMIT), |t| {
         let columns: Vec<Column> = describe(t, from)?.into_iter().map(|(column, _)| column).collect();
         if columns.is_empty() {
@@ -800,7 +862,7 @@ pub fn look(client: &mut Client, own: &Reads, from: &str, limit: usize) -> Resul
         }
         let cells: Vec<String> = (0..columns.len()).map(|i| format!("left(c{i}::text, {CELL_LIMIT})")).collect();
         let sql = format!("SELECT {} FROM {} LIMIT {}", cells.join(", "), numbered(from, columns.len()), limit + 1);
-        let mut rows = texts(t, &sql)?;
+        let mut rows = texts(t, &sql, about)?;
         let more = rows.len() > limit;
         rows.truncate(limit);
         Ok(Rows { columns, rows, more })
@@ -808,8 +870,8 @@ pub fn look(client: &mut Client, own: &Reads, from: &str, limit: usize) -> Resul
 }
 
 /// The answer to a question in which everything is text.
-fn texts(t: &mut Transaction, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-    let rows = t.query(sql, &[]).map_err(refused)?;
+fn texts(t: &mut Transaction, sql: &str, about: &[&(dyn ToSql + Sync)]) -> Result<Vec<Vec<Option<String>>>> {
+    let rows = t.query(sql, about).map_err(refused)?;
     rows.iter().map(|row| (0..row.len()).map(|i| row.try_get(i).map_err(refused)).collect()).collect()
 }
 
@@ -864,7 +926,7 @@ pub fn profile(client: &mut Client, own: &Reads, name: &Name, rows: Option<u64>)
         // One row can hold 1,664 values.
         let mut found = Vec::new();
         for some in parts.chunks(1_600) {
-            found.extend(texts(t, &format!("SELECT {} FROM {}", some.join(", "), numbered(&from, columns.len())))?.remove(0));
+            found.extend(texts(t, &format!("SELECT {} FROM {}", some.join(", "), numbered(&from, columns.len())), &[])?.remove(0));
         }
         let about = columns.into_iter().zip(found.chunks(4).map(<[_]>::to_vec).collect::<Vec<_>>());
         Ok(about.map(|((column, _), rest)| [Some(column.name), Some(column.kind)].into_iter().chain(rest).collect()).collect())
@@ -904,11 +966,13 @@ pub struct Own {
     pub reads: Reads,
     /// Connections that nobody uses right now.
     idle: Mutex<Vec<Client>>,
+    /// Keeps everyone out for a moment.
+    gate: RwLock<()>,
 }
 
 impl Own {
     pub fn new(server: Address, name: &str) -> Self {
-        Self { server, name: name.into(), reads: Reads::default(), idle: Mutex::default() }
+        Self { server, name: name.into(), reads: Reads::default(), idle: Mutex::default(), gate: RwLock::default() }
     }
 
     pub fn server(&self) -> &Address {
@@ -922,8 +986,12 @@ impl Own {
 
     /// Checks whether it's there. The answer is the word that was left in it when it was made.
     pub fn find(&self) -> Result<Option<String>> {
-        let mut client = self.server.connect(None).with_context(|| format!("Can't get into the Postgres at {}", self.server.place()))?;
-        self.find_with(&mut client)
+        self.find_with(&mut self.outside()?)
+    }
+
+    /// A connection to the server, but not to this database.
+    fn outside(&self) -> Result<Client> {
+        self.server.connect(None).with_context(|| format!("Can't get into the Postgres at {}", self.server.place()))
     }
 
     fn find_with(&self, client: &mut Client) -> Result<Option<String>> {
@@ -932,9 +1000,13 @@ impl Own {
         if version.get::<_, i32>(0) < OLDEST {
             bail!("The Postgres at {} is version {}. Gremlin needs 15 or newer.", self.server.place(), version.get::<_, String>(1));
         }
-        let sql = "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = $1";
-        let Some(row) = client.query_opt(sql, &[&self.name]).map_err(refused)? else { return Ok(None) };
-        let word = row.get::<_, Option<String>>(0).and_then(|about| Some(about.strip_prefix(MARK)?.trim().to_string()));
+        let sql =
+            "SELECT shobj_description(oid, 'pg_database'), datconnlimit = $2 AND NOT datallowconn FROM pg_database WHERE datname = $1";
+        let Some(row) = client.query_opt(sql, &[&self.name, &UNFINISHED]).map_err(refused)? else { return Ok(None) };
+        let word = match row.get::<_, Option<String>>(0) {
+            None => row.get::<_, bool>(1).then(String::new),
+            Some(about) => about.strip_prefix(MARK).map(|word| word.trim().to_string()),
+        };
         word.map(Some).with_context(|| {
             format!("There's a database called {} at {}, and Gremlin didn't make it. Rename it first.", self.name, self.server.place())
         })
@@ -943,12 +1015,16 @@ impl Own {
     /// Makes it, and leaves this word in it. If it's there already, it's thrown away first. The last word that we
     /// left in it says whether it's still ours: a copy of this computer would use the same name.
     pub fn make(&self, word: &str, last: &str) -> Result<()> {
-        let mut client = self.server.connect(None).with_context(|| format!("Can't get into the Postgres at {}", self.server.place()))?;
+        let mut client = self.outside()?;
+        self.create(&mut client, word, last, None)?;
+        client.batch_execute(&self.finished()).map_err(refused)
+    }
+
+    fn create(&self, client: &mut Client, word: &str, last: &str, from: Option<&Self>) -> Result<()> {
         lock(&self.idle).clear();
         lock(&self.reads.0).clear();
-        let name = quote_ident(&self.name);
         // Only what Gremlin made itself is ever dropped.
-        if let Some(found) = self.find_with(&mut client)? {
+        if let Some(found) = self.find_with(client)? {
             let busy = "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND backend_type = 'client backend'";
             if (last.is_empty() || found != last) && client.query_one(busy, &[&self.name]).map_err(refused)?.get::<_, i64>(0) > 0 {
                 bail!(
@@ -957,21 +1033,134 @@ impl Own {
                     self.server.place()
                 );
             }
-            client.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).map_err(refused)?;
+            discard(client, &self.name)?;
         }
-        client.batch_execute(&format!("CREATE DATABASE {name}")).map_err(|error| {
-            let error = refused(error);
-            if is(&error, &SqlState::INSUFFICIENT_PRIVILEGE) {
-                return anyhow!("The login for the Postgres at {} isn't allowed to make databases. Give it CREATEDB.", self.server.place());
+        let name = quote_ident(&self.name);
+        let source = match from {
+            Some(from) => {
+                let sql = "SELECT format('TEMPLATE %I OWNER %I', datname, pg_get_userbyid(datdba)) FROM pg_database WHERE datname = $1";
+                client.query_one(sql, &[&from.name]).map_err(refused)?.get(0)
             }
-            error.context(format!("Can't make a database at {}", self.server.place()))
-        })?;
-        let mark = client.batch_execute(&format!("COMMENT ON DATABASE {name} IS {}", quote_text(&format!("{MARK} {word}"))));
-        mark.map_err(|error| {
-            // Without the mark, nobody would dare to touch it any more.
-            let _ = client.batch_execute(&format!("DROP DATABASE {name}"));
-            refused(error)
-        })
+            None => String::new(),
+        };
+        // Nobody gets in before it's finished.
+        let create = format!("CREATE DATABASE {name} {source} ALLOW_CONNECTIONS false CONNECTION LIMIT {UNFINISHED}");
+        if let Err(error) = client.batch_execute(&create).map_err(refused) {
+            if is(&error, &SqlState::INSUFFICIENT_PRIVILEGE) {
+                bail!("The login for the Postgres at {} isn't allowed to make databases. Give it CREATEDB.", self.server.place());
+            }
+            if let Some(from) = from.filter(|_| is(&error, &SqlState::OBJECT_IN_USE)) {
+                bail!(
+                    "Something else is looking into {} at {}{}. Close that first, because Postgres only copies a database that nobody is using.",
+                    from.name,
+                    self.server.place(),
+                    from.guests(client)?
+                );
+            }
+            return Err(error.context(format!("Can't make a database at {}", self.server.place())));
+        }
+        client.batch_execute(&format!("COMMENT ON DATABASE {name} IS {}", quote_text(&format!("{MARK} {word}")))).map_err(refused)
+    }
+
+    /// From here on, everyone gets in.
+    fn finished(&self) -> String {
+        format!("ALTER DATABASE {} ALLOW_CONNECTIONS true CONNECTION LIMIT -1", quote_ident(&self.name))
+    }
+
+    /// Who else is in this database: " (psql, DBeaver)". Not every program says what it's called.
+    fn guests(&self, client: &mut Client) -> Result<String> {
+        // Postgres doesn't tell everyone what kind of connection someone else has.
+        let sql = "SELECT DISTINCT coalesce(nullif(application_name, ''),
+                          format('one without a name, that you can end with SELECT pg_terminate_backend(%s)', pid))
+                   FROM pg_stat_activity WHERE datname = $1 AND usesysid IS NOT NULL AND application_name <> $2
+                   AND coalesce(backend_type, 'client backend') = 'client backend' ORDER BY 1";
+        let all = client.query(sql, &[&self.name, &OWN_NAME]).map_err(refused)?;
+        let all: Vec<String> = all.iter().map(|row| row.get(0)).collect();
+        Ok(if all.is_empty() { String::new() } else { format!(" ({})", all.join(", ")) })
+    }
+
+    /// The databases that this one can be copied to: one that stays the way it is now, one for what the good data
+    /// gives, and one for everything that's tried out.
+    pub fn copies(&self) -> [Self; 3] {
+        COPIES.map(|what| Self::new(self.server.clone(), &format!("{}_{what}", self.name)))
+    }
+
+    /// Makes this an exact copy of another database, and leaves this word in it. Whoever wants to look into that one
+    /// waits until it's done.
+    pub fn copy(&self, from: &Self, word: &str, started: impl FnOnce(Halt)) -> Result<()> {
+        let mut client = self.outside()?;
+        started(halt(&self.server, std::slice::from_ref(&client)));
+        let _alone = from.gate.write().unwrap_or_else(|e| e.into_inner());
+        lock(&from.idle).clear();
+        self.create(&mut client, word, word, Some(from))?;
+        // The settings of a database aren't in the database itself, so they don't come along.
+        let settings = "SELECT CASE WHEN s.setrole <> 0 THEN pg_get_userbyid(s.setrole)::text END, unnest(s.setconfig)
+                        FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = $1";
+        let settings = client.query(settings, &[&from.name]).map_err(refused)?;
+        let mut all = client.transaction().map_err(refused)?;
+        for row in settings {
+            let (role, setting): (Option<String>, String) = (row.get(0), row.get(1));
+            let Some((key, value)) = setting.split_once('=') else { continue };
+            let role = role.map(|role| format!("ROLE {} IN ", quote_ident(&role))).unwrap_or_default();
+            let named: Vec<String> = key.split('.').map(quote_ident).collect();
+            let value = if key == "role" {
+                // Whoever took on that role here couldn't change this database any more.
+                format!("= {}", quote_text(value))
+            } else {
+                // Postgres knows best how to write down a value.
+                all.execute("SELECT set_config($1, $2, true)", &[&key, &value]).map_err(refused)?;
+                "FROM CURRENT".into()
+            };
+            all.batch_execute(&format!("ALTER {role}DATABASE {} SET {} {value}", quote_ident(&self.name), named.join(".")))
+                .map_err(refused)?;
+        }
+        // Neither is who may get in.
+        let access = "SELECT 1, format('REVOKE ALL ON DATABASE %I FROM PUBLIC, %I', $2::text, pg_get_userbyid(datdba))
+                      FROM pg_database WHERE datname = $1 AND datacl IS NOT NULL
+                      UNION ALL
+                      SELECT 2, format('GRANT %s ON DATABASE %I TO %s%s', a.privilege_type, $2::text,
+                                       CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END,
+                                       CASE WHEN a.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END)
+                      FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a WHERE d.datname = $1 ORDER BY 1";
+        for row in all.query(access, &[&from.name, &self.name]).map_err(refused)? {
+            all.batch_execute(row.get(1)).map_err(refused)?;
+        }
+        // Otherwise a large table can start halfway, and what depends on the order of its rows would be different every time.
+        all.batch_execute(&format!("ALTER DATABASE {} SET synchronize_seqscans = off", quote_ident(&self.name))).map_err(refused)?;
+        all.batch_execute(&self.finished()).map_err(refused)?;
+        all.commit().map_err(refused)
+    }
+
+    /// A foreign server can lead back to the database that it's in, for lines in a log that stay when the rest is taken back.
+    /// In a copy, it has to lead to that copy. Otherwise whoever writes through it would still write in the first one.
+    pub fn lead_back(&self, client: &mut Client, first: &Self) -> Result<()> {
+        let names: Vec<String> = first.copies().into_iter().map(|copy| copy.name).chain([first.name.clone()]).collect();
+        let sql = "SELECT s.srvname::text FROM pg_foreign_server s, pg_options_to_table(s.srvoptions) o
+                   WHERE o.option_name = 'dbname' AND o.option_value = ANY($1) AND o.option_value <> $2 ORDER BY 1";
+        for row in client.query(sql, &[&names, &self.name]).map_err(refused)? {
+            let server: String = row.get(0);
+            let turned = format!("ALTER SERVER {} OPTIONS (SET dbname {})", quote_ident(&server), quote_text(&self.name));
+            client.batch_execute(&turned).map_err(refused).with_context(|| {
+                format!(
+                    "The foreign server {server} leads back to the database that it's in, and Gremlin can't make it lead to a copy instead. \
+                     So what a step writes through it wouldn't stay in the copy"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Throws away the copies of this database that have this word in them.
+    pub fn sweep(&self, word: &str) -> Result<()> {
+        let names: Vec<String> = self.copies().into_iter().map(|copy| copy.name).collect();
+        let mut client = self.outside()?;
+        // One that was never finished has no word in it yet.
+        let sql = "SELECT datname::text FROM pg_database CROSS JOIN LATERAL shobj_description(oid, 'pg_database') AS about
+                   WHERE datname = ANY($1) AND (about = $2 OR about IS NULL AND datconnlimit = $3 AND NOT datallowconn)";
+        let found = client.query(sql, &[&names, &format!("{MARK} {word}"), &UNFINISHED]).map_err(refused)?;
+        // Also when one of them won't go.
+        let gone: Vec<Result<()>> = found.iter().map(|row| discard(&mut client, row.get(0))).collect();
+        gone.into_iter().collect()
     }
 
     pub fn connect(&self) -> Result<Client> {
@@ -980,6 +1169,7 @@ impl Own {
 
     /// Does something with a connection that may have been used before.
     pub fn with<T>(&self, work: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+        let _inside = self.gate.read().unwrap_or_else(|e| e.into_inner());
         let mut idle = std::mem::take(&mut *lock(&self.idle));
         let used =
             std::iter::from_fn(|| idle.pop()).find_map(|mut client| client.is_valid(Duration::from_secs(1)).is_ok().then_some(client));

@@ -267,6 +267,122 @@ fn a_light_that_was_already_red_notices_nothing() {
     assert!(notes[0].ends_with(": broken, behind.") && notes[1].ends_with(": not_null on bad."), "{notes:?}");
 }
 
+/// Nobody has ever seen what comes after that light, until nothing arrives and it turns green.
+#[test]
+fn what_only_works_with_broken_data_is_not_harmless() {
+    let bad = "select * from {{ ref('orders') }}";
+    let dir = project(&[
+        ("seeds/orders.csv", "id,amount\n1,10\n2,\n3,30\n"),
+        ("models/bad.sql", bad),
+        ("models/behind.sql", "{{ config(materialized='table') }} select * from {{ ref('bad') }}"),
+        ("models/s.yml", "models:\n  - name: bad\n    columns:\n      - {name: amount, data_tests: [not_null]}\n"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let reports = raid(&engine, "seed.orders");
+    // The light stays red here, so behind isn't built this time either.
+    assert_eq!(after(&reports, "empty:id").verdict.outcome, Outcome::Harmless);
+    // Nobody can say what should be in behind, but they can for what it's made from.
+    let nothing = &after(&reports, "nothing").verdict;
+    assert_eq!((nothing.outcome, nothing.reached.join(" ").as_str()), (Outcome::Missed, "model.bad"));
+    let notes = engine.reports("seed.orders").1;
+    assert!(notes.iter().any(|note| note.starts_with("Left out") && note.ends_with(": behind.")), "{notes:?}");
+
+    // Without a table or a view in between, there's nothing else to go by.
+    write(dir.path(), "models/bad.sql", &format!("{{{{ config(materialized='ephemeral') }}}} {bad}"));
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    raid(&engine, "seed.orders");
+    assert_eq!(doubt(&engine, "nothing"), "This can get to behind, where nobody can tell what it did. The notes say why.");
+}
+
+/// When something goes wrong for the first time after the last attack, the attacks before it still did what they did.
+#[test]
+fn bad_luck_at_the_end_does_not_make_everything_harmless() {
+    let dir = project(&[
+        ("seeds/orders.csv", ORDERS),
+        // It stops working once the report only shows an older version. That's what the last attack leaves behind.
+        (
+            "models/moody.sql",
+            "{{ config(materialized='table') }} select id, amount from {{ ref('orders') }} where case when exists (select 1 from duckdb_views()
+             where database_name = 'gremlin_trial' and view_name = 'report') then error('not now') else true end",
+        ),
+        ("models/report.sql", "{{ config(materialized='table') }} select id, amount from {{ ref('moody') }}"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let attack = |ids: &[&str]| {
+        let raid = engine.plan_raid(&RaidRequest { node: "seed.orders".into(), attacks: ids.iter().map(|id| id.to_string()).collect() });
+        engine.execute_raid(raid.unwrap()).unwrap();
+        (engine.reports("seed.orders"), engine.unclear("seed.orders"))
+    };
+    let ((reports, notes), unclear) = attack(&["lost", "gone:amount"]);
+    assert_eq!((after(&reports, "lost").verdict.outcome, reports.len()), (Outcome::Missed, 1), "{notes:?} {unclear:?}");
+    assert!(notes.iter().any(|note| note.starts_with("Something goes wrong now and then, also without the gremlin. moody:")), "{notes:?}");
+    // That one was stopped by the same model, so it can have been bad luck too.
+    let why = "moody stopped this one, but it also goes wrong now and then with good data.";
+    assert_eq!(
+        unclear.iter().map(|unclear| (unclear.attack.id.as_str(), unclear.why.as_str())).collect::<Vec<_>>(),
+        [("gone:amount", why)]
+    );
+}
+
+/// A check can need more than one model. When one of those isn't built, the other one is new and nobody checked it.
+#[test]
+fn a_check_that_has_to_wait_says_so() {
+    let dir = project(&[
+        ("seeds/orders.csv", "id,shop\n1,a\n2,b\n"),
+        ("models/sold.sql", "{{ config(materialized='table') }} select * from {{ ref('orders') }}"),
+        (
+            "models/shops.sql",
+            "{{ config(materialized='table') }} select shop, 1 / count(shop) as share from {{ ref('orders') }} group by 1",
+        ),
+        ("models/seen.sql", "{{ config(materialized='table') }} select shop from {{ ref('shops') }}"),
+        (
+            "models/s.yml",
+            "models:\n  - name: sold\n    columns:\n      - name: shop\n        data_tests:
+          - relationships: {arguments: {to: ref('seen'), field: shop}}
+  - name: shops\n    columns:\n      - {name: shop, data_tests: [not_null]}
+  - name: seen\n    columns:\n      - {name: shop, data_tests: [unique]}\n",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let reports = raid(&engine, "seed.orders");
+    // Without that check, a shop without a name would be in sold and nobody would know.
+    let verdict = &after(&reports, "empty:shop").verdict;
+    assert_eq!((verdict.outcome, verdict.alarms[0].node.as_str()), (Outcome::TooLate, "model.shops"));
+    assert_eq!(verdict.nodes["model.seen"].state, State::Held);
+    assert_eq!(verdict.waiting.iter().map(|(node, _)| node.as_str()).collect::<Vec<_>>(), ["model.sold"]);
+    assert!(after(&reports, "lost").verdict.waiting.is_empty());
+}
+
+/// After one stroke of bad luck, everything behind it would count as something that never works.
+#[test]
+fn bad_luck_is_not_the_end_of_every_attack() {
+    let dir = project(&[
+        ("seeds/orders.csv", ORDERS),
+        // It only works the first time. After that, there's a good version next to it.
+        (
+            "models/moody.sql",
+            "{{ config(materialized='table') }} select id, amount from {{ ref('orders') }} where
+             case when exists (select 1 from duckdb_databases() where database_name = 'gremlin_control') then error('not now') else true end",
+        ),
+        ("models/report.sql", "{{ config(materialized='table') }} select sum(amount) as total from {{ ref('moody') }}"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let raid = engine.plan_raid(&RaidRequest { node: "seed.orders".into(), attacks: Vec::new() }).unwrap();
+    let error = engine.execute_raid(raid).unwrap_err().to_string();
+    assert!(
+        error.contains("Something goes wrong now and then, also without the gremlin")
+            && error.contains(" moody:")
+            && error.contains("not now"),
+        "{error}"
+    );
+    assert!(engine.reports("seed.orders").0.is_empty());
+}
+
 #[test]
 fn checks_elsewhere_count_too() {
     let dir = project(&[
@@ -558,6 +674,120 @@ fn the_advice_quotes_names_that_mean_something_in_sql() {
     engine.reload().unwrap();
     let again = raid(&engine, "source.app.t");
     assert_eq!(after(&again, "empty:order").verdict.outcome, Outcome::Caught);
+}
+
+/// Nobody can say that something is fine when it's different every time, and neither can whoever uses that.
+#[test]
+fn what_is_never_the_same_is_not_called_clean() {
+    let dir = project(&[
+        ("seeds/orders.csv", ORDERS),
+        ("models/some.sql", "{{ config(materialized='table') }} select id from {{ ref('orders') }}, range(100000) where random() < 0.5"),
+        ("models/number.sql", "{{ config(materialized='table') }} select count(*) as n from {{ ref('orders') }}"),
+        ("models/notes.sql", "{{ config(materialized='table') }} select note from {{ ref('orders') }}"),
+        (
+            "models/s.yml",
+            "exposures:\n  - {name: board, type: dashboard, owner: {name: me}, depends_on: [ref('some'), ref('number')]}\n
+  - {name: plate, type: dashboard, owner: {name: me}, depends_on: [ref('number')]}\n",
+        ),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let reports = raid(&engine, "seed.orders");
+    let states = |id: &str| {
+        let nodes = after(&reports, id).verdict.nodes.iter().filter(|(id, _)| *id != "seed.orders");
+        nodes.map(|(id, fate)| format!("{id} {:?}", fate.state)).collect::<Vec<_>>().join(", ")
+    };
+    assert_eq!(states("empty:note"), "exposure.plate Clean, model.notes Broken, model.number Clean");
+    assert_eq!(states("lost"), "exposure.board Broken, exposure.plate Broken, model.notes Broken, model.number Broken");
+    let notes = engine.reports("seed.orders").1;
+    assert!(notes.iter().any(|note| note.starts_with("some has another number of rows after every run")), "{notes:?}");
+    // Nothing else shows the amounts, and nobody can say whether that one does.
+    assert_eq!(doubt(&engine, "empty:amount"), "This can get to board, where nobody can tell what it did. The notes say why.");
+}
+
+/// Why nobody can tell what came of this attack.
+fn doubt(engine: &Engine, attack: &str) -> String {
+    let unclear = engine.unclear("seed.orders");
+    unclear.into_iter().find(|unclear| unclear.attack.id == attack).unwrap_or_else(|| panic!("{attack} is clear")).why
+}
+
+/// A check says that something is wrong, and not how far it got.
+#[test]
+fn what_someone_noticed_can_still_be_at_the_end_of_the_line() {
+    let checks = "models:\n  - name: clean\n    columns:\n      - {name: amount, data_tests: [{not_null: {config: {severity: warn}}}]}\n";
+    let dir = project(&[
+        ("seeds/orders.csv", ORDERS),
+        ("models/clean.sql", "{{ config(materialized='table') }} select * from {{ ref('orders') }}"),
+        ("models/number.sql", "{{ config(materialized='table') }} select count(*) as n from {{ ref('clean') }}"),
+        ("models/some.sql", "{{ config(materialized='table') }} select amount from {{ ref('clean') }}, range(100000) where random() < 0.5"),
+        ("models/s.yml", checks),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    raid(&engine, "seed.orders");
+    let why = "not_null on clean noticed this, but it can also get to some, where nobody can tell what it did. The notes say why.";
+    assert_eq!(doubt(&engine, "empty:amount"), why);
+
+    // This one stops everything after it.
+    write(dir.path(), "models/s.yml", &checks.replace("warn", "error"));
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    assert_eq!(after(&raid(&engine, "seed.orders"), "empty:amount").verdict.outcome, Outcome::Caught);
+
+    // But not what doesn't use that table. A dashboard shows both.
+    let board = "exposures:\n  - {name: board, type: dashboard, owner: {name: me}, depends_on: [ref('some'), ref('number')]}\n";
+    write(dir.path(), "models/s.yml", &(checks.replace("warn", "error") + board));
+    write(
+        dir.path(),
+        "models/some.sql",
+        "{{ config(materialized='table') }} select amount from {{ ref('orders') }}, range(100000) where random() < 0.5",
+    );
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    raid(&engine, "seed.orders");
+    assert_eq!(doubt(&engine, "empty:amount"), why.replace("some", "board"));
+}
+
+/// People look at the end of the line.
+#[test]
+fn what_nobody_can_judge_does_not_matter_when_the_end_is_fine() {
+    let dir = project(&[
+        ("seeds/orders.csv", ORDERS),
+        ("models/some.sql", "{{ config(materialized='table') }} select * from {{ ref('orders') }}, range(100000) where random() < 0.5"),
+        ("models/lowest.sql", "{{ config(materialized='table') }} select min(amount) as amount from {{ ref('some') }}"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let reports = raid(&engine, "seed.orders");
+    let outcome = |attack: &str| after(&reports, attack).verdict.outcome;
+    assert_eq!([outcome("empty:note"), outcome("nothing")], [Outcome::Harmless, Outcome::Missed]);
+}
+
+/// An ephemeral model is no table, but broken data goes through it all the same.
+#[test]
+fn an_ephemeral_model_passes_broken_data_on() {
+    let dir = project(&[
+        ("seeds/orders.csv", ORDERS),
+        ("models/first.sql", "{{ config(materialized='ephemeral') }} select * from {{ ref('orders') }}"),
+        ("models/second.sql", "{{ config(materialized='ephemeral') }} select * from {{ ref('first') }}"),
+        ("models/some.sql", "{{ config(materialized='table') }} select id from {{ ref('second') }}, range(100000) where random() < 0.5"),
+        ("models/notes.sql", "{{ config(materialized='table') }} select note from {{ ref('orders') }}"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    raid(&engine, "seed.orders");
+    assert_eq!(doubt(&engine, "empty:amount"), "This can get to some, where nobody can tell what it did. The notes say why.");
+
+    // Now it's the model itself that nobody can judge.
+    let some = "{{ config(materialized='ephemeral') }} select * from {{ ref('first') }}, range(100000) where random() < 0.5";
+    write(dir.path(), "models/second.sql", some);
+    write(dir.path(), "models/some.sql", "{{ config(materialized='table') }} select id from {{ ref('second') }}");
+    let board = "exposures:\n  - {name: board, type: dashboard, owner: {name: me}, depends_on: [ref('second')]}\n";
+    write(dir.path(), "models/s.yml", board);
+    engine.reload().unwrap();
+    run(&engine, RunRequest::default());
+    raid(&engine, "seed.orders");
+    assert_eq!(doubt(&engine, "empty:amount"), "This can get to board, some, where nobody can tell what it did. The notes say why.");
 }
 
 /// The numbers are handed out by chance, next to a column that's chance itself.

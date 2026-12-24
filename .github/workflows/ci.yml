@@ -48,6 +48,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Every attack throws a whole database away. This Postgres is a throwaway too, so it doesn't have to wait for the disk.
+      - name: Speed up Postgres
+        run: docker exec ${{ job.services.postgres.id }} psql -U postgres -q -c 'ALTER SYSTEM SET fsync = off' -c 'SELECT pg_reload_conf()'
+
       # One of the tests runs the example project without dbt.
       - name: Set up Python
         uses: actions/setup-python@v5

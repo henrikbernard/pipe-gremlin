@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Alarm, Attack, Fate, Project, ProjectNode, Report } from "../src/api";
-import { attackable, beltIn, checkIn, fateText, healthIn, openAttacks, raidRemark, rawFor, rowsIn, sorted, verdictText } from "../src/trial";
+import type { Alarm, Attack, Fate, Project, ProjectNode, Report, Trial, Unclear } from "../src/api";
+import { attackable, beltIn, checkIn, fateText, healthIn, openAttacks, raidOf, raidRemark, rawFor, rowsIn, sorted, triesOf, troubleIn, unseenIn, verdictText } from "../src/trial";
 
 const node = (id: string, parents: string[] = [], more: Partial<ProjectNode> = {}): ProjectNode => ({
   id, name: id, kind: parents.length ? "table" : "seed", file: null, description: "", tags: [], parents, checks: [], columns: {}, error: null, revision: "",
@@ -16,10 +16,12 @@ const project: Project = {
 const [orders, unused, clean, report, live, board] = project.nodes as [ProjectNode, ProjectNode, ProjectNode, ProjectNode, ProjectNode, ProjectNode];
 const fate = (state: Fate["state"], more: Partial<Fate> = {}): Fate => ({ state, before: 100, rows: 100, columns: [], readable: true, ...more });
 const attack = (id: string): Attack => ({ id, trick: "empty", column: "amount", text: `${id} is sometimes empty` });
-const alarm: Alarm = { node: "clean", check: "c1", stops: true, failures: 2, message: null };
+const alarm: Alarm = { node: "clean", check: "c1", step: null, stops: true, failures: 2, message: null, changed: [] };
 const made = (id: string, more: Partial<Report> = {}): Report => ({
-  ...attack(id), node: "orders", outcome: "missed", broken: 2, total: 100, alarms: [], nodes: { orders: fate("broken") }, reached: ["report"], outdated: false, raid: 1, ...more,
+  ...attack(id), node: "orders", outcome: "missed", broken: 2, total: 100, alarms: [], nodes: { orders: fate("broken") }, reached: ["report"], far: [], waiting: [], outdated: false, raid: 1, ...more,
 });
+const lost = (id: string, more: Partial<Unclear> = {}): Unclear => ({ ...attack(id), why: "It took too long.", raid: 1, ...more });
+const trial = (reports: Report[], unclear: Unclear[] = []): Trial => ({ reports, unclear, notes: [] });
 /** The check on clean goes off, but the view and the dashboard read clean all the same. */
 const late = made("amount", {
   outcome: "too_late", alarms: [alarm], reached: ["live", "board"],
@@ -34,6 +36,15 @@ describe("a trial on the floor", () => {
     expect(project.nodes.map((n) => healthIn(n, late))).toEqual(["tainted", null, "bad", "blocked", "tainted", "tainted"]);
     expect(checkIn("clean", "c1", late)).toEqual({ status: "failed", stops: true });
     expect(checkIn("clean", "other", late)).toBeNull();
+  });
+  it("only says that a check is fine when it had a look", () => {
+    const waiting = { status: "waiting", stops: false };
+    expect(checkIn("report", "any", late)).toEqual(waiting);
+    // This one is new, but something else stopped before the check had its turn.
+    const halfway = { ...late, waiting: [["live", "c2"]] as [string, string][] };
+    expect(checkIn("live", "c2", halfway)).toEqual(waiting);
+    expect(checkIn("live", "c3", halfway)).toBeNull();
+    expect(checkIn("clean", "c1", halfway)!.status).toBe("failed");
   });
   it("only colours belts that carry broken data to someone who takes it", () => {
     expect(beltIn("orders", "clean", late)!.flow).not.toBeNull();
@@ -62,6 +73,21 @@ describe("a trial on the floor", () => {
     expect(rowsIn(fate("held"))).toBe("100 rows");
     expect(rowsIn(fate("broken", { readable: false, rows: null }))).toBe("only errors");
   });
+  it("doesn't call a machine fine when it couldn't follow it", () => {
+    const nodes = [...project.nodes, node("piece", ["clean"], { kind: "ephemeral" }), node("wrong", ["clean"], { error: "no such model" }), node("last", ["live"])];
+    const blind = made("x", { nodes: { orders: fate("broken"), clean: fate("broken"), board: fate("broken") } });
+    const unseen = unseenIn(nodes, blind);
+    expect([...unseen]).toEqual(["report", "live", "last"]);
+    expect(nodes.map((n) => healthIn(n, blind, unseen))).toEqual(["tainted", null, "tainted", "idle", "idle", "tainted", null, null, "idle"]);
+    // Its own check can still say something.
+    expect(healthIn(clean, { ...blind, nodes: {}, alarms: [alarm] }, new Set(["clean"]))).toBe("bad");
+    expect(beltIn("clean", "live", blind, unseen)).toEqual({ flow: null });
+    expect(beltIn("live", "last", blind, unseen)).toEqual({ flow: null });
+    expect(beltIn("clean", "board", blind, unseen)!.flow).not.toBeNull();
+    expect(fateText({ ...project, nodes }, live, blind)).toBe("the gremlin can't tell what happened here. The notes below the attacks on orders say why.");
+    expect(fateText({ ...project, nodes }, unused, blind)).toBeNull();
+    expect(unseenIn(project.nodes, late).size).toBe(0);
+  });
 });
 
 describe("what the gremlin says about it", () => {
@@ -71,16 +97,35 @@ describe("what the gremlin says about it", () => {
     expect(verdictText(project, made("x", { outcome: "caught", alarms: [{ ...alarm, check: null }], reached: [] }))).toBe("Noticed, because clean can't be built.");
     expect(verdictText(project, made("x", { outcome: "harmless", nodes: {} }))).toBe("There was nothing to break.");
     // A column can disappear from a table without rows.
-    expect(verdictText(project, made("x", { outcome: "harmless", broken: 0 }))).toBe("Nothing at the end of the line changed.");
+    expect(verdictText(project, made("x", { outcome: "harmless", broken: 0 }))).toBe("Nothing that's made from it changed.");
+    expect(verdictText(project, made("x", { outcome: "harmless", far: ["clean", "live"] }))).toBe("It got no further than clean and live.");
+    expect(verdictText(project, made("x", { outcome: "caught", alarms: [alarm], reached: [], far: ["live"] }))).toBe('Noticed by "amount is never empty" on clean, but it did get to live.');
   });
   it("counts what slipped through", () => {
     const caught = made("c", { outcome: "caught" });
-    expect(raidRemark(project, "orders", [made("a"), made("b"), caught]).text).toBe("I broke a copy of orders in 3 ways. 2 went unnoticed.");
-    expect(raidRemark(project, "orders", [made("a"), made("b")]).text).toContain("Nobody noticed.");
-    expect(raidRemark(project, "orders", [late, caught]).text).toContain("1 too late");
-    expect(raidRemark(project, "orders", [caught, caught]).text).toContain("Well done");
-    expect(raidRemark(project, "orders", [made("a")]).text).toBe("a is sometimes empty. No check noticed, and it's in report.");
-    expect(raidRemark(project, "orders", []).text).toContain("didn't get to");
+    const said = (...reports: Report[]) => raidRemark(project, "orders", trial(reports)).text;
+    expect(said(made("a"), made("b"), caught)).toBe("I broke a copy of orders in 3 ways. 2 went unnoticed.");
+    expect(said(made("a"), made("b"))).toContain("Nobody noticed.");
+    expect(said(late, caught)).toContain("Your checks saw it all, but 1 too late.");
+    expect(said(caught, caught)).toContain("Well done");
+    expect(said(made("a"))).toBe("a is sometimes empty. No check noticed, and it's in report.");
+    expect(said()).toContain("didn't get to");
+  });
+  it("never calls it well done when it isn't sure", () => {
+    const [caught, harmless] = [made("c", { outcome: "caught" }), made("h", { outcome: "harmless" })];
+    const said = (...reports: Report[]) => raidRemark(project, "orders", trial(reports, [lost("x"), lost("y")])).text;
+    expect(said(made("a"), caught)).toBe("I broke a copy of orders in 4 ways. 1 went unnoticed. I can't tell what came of 2.");
+    expect(said(late)).toBe("I broke a copy of orders in 3 ways. Your checks saw 1 too late. I can't tell what came of 2.");
+    expect(said(caught, harmless)).toBe("I broke a copy of orders in 4 ways. I can't tell what came of 2. Your checks caught the rest.");
+    expect(said(harmless)).toBe("I broke a copy of orders in 3 ways. I can't tell what came of 2. Nobody at the end of the line would notice the rest.");
+    expect(said()).toBe("I broke a copy of orders in 2 ways. I can't tell what came of any of them.");
+    expect(raidRemark(project, "orders", trial([], [lost("x")])).text).toBe("x is sometimes empty. I can't tell what came of that. It took too long.");
+  });
+  it("only talks about this time", () => {
+    const before = trial([made("a"), made("b", { raid: 2 })], [lost("x"), lost("y", { raid: 2 })]);
+    const now = raidOf(before, 2);
+    expect([...now.reports, ...now.unclear].map(({ id }) => id)).toEqual(["b", "y"]);
+    expect(raidOf(undefined, 2)).toEqual({ reports: [], unclear: [] });
   });
   it("only wants to break raw data that something uses", () => {
     expect(project.nodes.filter((n) => attackable(project, n))).toEqual([orders]);
@@ -90,14 +135,77 @@ describe("what the gremlin says about it", () => {
   });
   it("comes back to what's still open", () => {
     expect(openAttacks(project, {})!.text).toContain("Press X");
-    const trial = (reports: Report[]) => ({ orders: { reports, notes: [] } });
-    expect(openAttacks(project, trial([made("a"), made("b")]))!.text).toContain("2 attacks went unnoticed");
-    expect(openAttacks(project, trial([made("a", { outdated: true })]))!.text).toContain("try again");
-    expect(openAttacks(project, trial([late]))).toBeNull();
+    expect(openAttacks(project, { orders: trial([made("a"), made("b")]) })!.text).toContain("2 attacks went unnoticed");
+    expect(openAttacks(project, { orders: trial([made("a", { outdated: true })]) })!.text).toContain("Press X and I'll try again.");
+    expect(openAttacks(project, { orders: trial([late], [lost("x")]) })!.text).toBe('orders: I couldn\'t tell what came of 1 attack. The first was "x is sometimes empty".');
+    expect(openAttacks(project, { orders: trial([late]) })).toBeNull();
   });
   it("puts the worst first and what wasn't tried last", () => {
     const reports = [made("a", { outcome: "harmless" }), made("b", { outcome: "caught" }), made("c"), late];
-    const order = sorted(["a", "b", "new", "c", "amount"].map(attack), { reports, notes: [] }).map(({ attack }) => attack.id);
-    expect(order).toEqual(["c", "amount", "b", "a", "new"]);
+    const tries = triesOf(["a", "b", "new", "x", "c", "amount"].map(attack), trial(reports, [lost("x")]));
+    expect(tries.map(({ result }) => result)).toEqual(["harmless", "caught", "untried", "unclear", "missed", "too_late"]);
+    expect(sorted(tries).map(({ attack }) => attack.id)).toEqual(["c", "amount", "x", "b", "a", "new"]);
+  });
+});
+
+describe("an attack on someone's own code", () => {
+  const by = (...steps: string[]) => ({ makers: steps.map((step) => ({ step, run: step })) });
+  const own: Project = {
+    ...project,
+    nodes: [
+      node("SQL Server", [], { kind: "origin", breakable: false, ...by("load") }), node("raw", ["SQL Server"], { breakable: true, ...by("load") }),
+      node("silver", ["raw"], by("tables", "silver")), node("names", ["raw"], by("tables", "silver")), node("sales", ["silver"], { kind: "view", ...by("marts") }),
+      node("mail", ["sales"], { kind: "step", ...by("mail") }),
+    ],
+  };
+  const [server, raw, silver, names, sales, mail] = own.nodes as [ProjectNode, ProjectNode, ProjectNode, ProjectNode, ProjectNode, ProjectNode];
+  const held = { raw: fate("held"), silver: fate("held"), names: fate("held"), sales: fate("held"), mail: fate("held") };
+  const step: Alarm = { node: "silver", check: null, step: "silver", stops: true, failures: null, message: "no such column", changed: [] };
+
+  it("blames the step for everything that it makes", () => {
+    const report = made("x", { node: "raw", outcome: "caught", alarms: [step], reached: [], nodes: { ...held, raw: fate("broken") } });
+    expect(own.nodes.map((n) => healthIn(n, report))).toEqual([null, "tainted", "bad", "bad", "blocked", "blocked"]);
+    expect(verdictText(own, report)).toBe("Noticed, because the step silver stopped with an error.");
+    expect(troubleIn(report)).toBe("no such column");
+    expect(fateText(own, names, report)).toBe("the step silver stopped with an error, so this still has its last good data.");
+    expect(fateText(own, sales, report)).toContain("wasn't rebuilt");
+    expect(fateText(own, mail, report)).toBe("it didn't run.");
+    expect(fateText(own, server, report)).toBeNull();
+  });
+  it("says when a step stopped halfway", () => {
+    const nodes = { ...held, raw: fate("broken"), silver: fate("broken", { rows: 0 }), sales: fate("broken", { rows: 0 }) };
+    const report = made("x", { node: "raw", outcome: "too_late", alarms: [{ ...step, changed: ["silver"] }], reached: ["sales"], nodes });
+    expect(verdictText(own, report)).toBe("Noticed, because the step silver stopped with an error. By then it was already in sales.");
+    expect(fateText(own, silver, report)).toBe("the step silver stopped with an error. By then it had already changed this.");
+    expect(fateText(own, sales, report)).toContain("0 rows instead of 100");
+    // It made this one too, but that only shows what's in another table.
+    expect(fateText(own, { ...sales, ...by("silver") }, report)).toBe("the step silver stopped with an error, but this shows broken data all the same.");
+  });
+  it("starts with what went wrong, wherever that is", () => {
+    const said = (...lines: string[]) => troubleIn(made("x", { alarms: [{ ...step, message: lines.join("\n") }] }));
+    const psql = ['psql:silver.sql:1: ERROR:  column "amount" does not exist', "LINE 1: SELECT", "        ^", "CONTEXT:  SQL function", "  one", "  two", "ERROR:  current transaction is aborted"];
+    expect(said("BEGIN", ...psql)).toBe(psql.join("\n"));
+    const python = ["psycopg.errors.UndefinedColumn: column does not exist", "LINE 1: SELECT", "        ^", "The command ended with code 1."];
+    const trace = ["Traceback (most recent call last):", '  File "silver.py", line 3, in <module>', "KeyError: 'amount'", "", "During handling of the above exception, another exception occurred:", ""];
+    expect(said(...trace, ...python)).toBe(python.join("\n"));
+    expect(said("no database here", "The command ended with code 2.")).toBe("no database here\nThe command ended with code 2.");
+  });
+  it("first says what it means to break something", () => {
+    expect(openAttacks(own, {})!.text).toContain("Press X to see how I could break a copy.");
+    expect(openAttacks(own, { raw: trial([made("a", { node: "raw", outdated: true })]) })!.text).toContain("Press X to let me try again.");
+  });
+  it("knows that Postgres can say no", () => {
+    const report = made("x", { node: "raw", outcome: "caught", alarms: [{ ...step, node: "raw", step: null }], reached: [], nodes: held });
+    expect(verdictText(own, report)).toBe("Noticed, because Postgres wouldn't take it.");
+    expect(fateText(own, raw, report)).toBe("Postgres wouldn't take it, so nothing after it ran.");
+    expect(healthIn(raw, report)).toBe("bad");
+    expect(beltIn("SQL Server", "raw", report)).toEqual({ flow: null });
+  });
+  it("doesn't hide what nobody can see", () => {
+    const nodes = { raw: fate("broken"), silver: fate("broken"), names: fate("clean"), sales: fate("broken"), mail: fate("broken") };
+    const report = made("x", { node: "raw", reached: ["sales"], nodes });
+    expect(verdictText(own, report)).toBe("No check noticed, and it's in sales. mail worked with the broken data as well, and nobody can see what came of that.");
+    expect(fateText(own, mail, report)).toContain("nobody can see what it did");
+    expect(troubleIn(report)).toBeNull();
   });
 });

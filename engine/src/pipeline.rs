@@ -1,22 +1,21 @@
 //! A pipeline of someone's own code, as it's described in gremlin.yml.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    env,
-    fs::{self, File},
-    io::Read,
-    path::{Component, Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    env, fs,
+    ops::Range,
+    path::Path,
 };
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
 
 use crate::{
+    files::{Ledger, Library, News, Source, inside},
     jinja::{Relation, quote_ident, quote_text},
-    lineage::{self, Flow, Said, Seen},
+    lineage::{self, Said, Seen},
     postgres::{Address, Catalog, Name, encode, is_address, scheme},
     process::Surroundings,
     production::hex,
@@ -27,30 +26,6 @@ use crate::{
 pub const FILE: &str = "gremlin.yml";
 /// A host that can't exist. Whatever leads to production leads here while Gremlin runs a step.
 pub const NOWHERE: &str = "gremlin-keeps-this-out-of-reach.invalid";
-/// Files with code in them, and how a comment starts there.
-const CODE: [(&str, &str); 18] = [
-    ("sql", "--"),
-    ("py", "#"),
-    ("sh", "#"),
-    ("bash", "#"),
-    ("zsh", "#"),
-    ("ksh", "#"),
-    ("mk", "#"),
-    ("rb", "#"),
-    ("r", "#"),
-    ("pl", "#"),
-    ("js", "//"),
-    ("mjs", "//"),
-    ("ts", "//"),
-    ("go", "//"),
-    ("java", "//"),
-    ("kt", "//"),
-    ("cs", "//"),
-    ("php", "//"),
-];
-/// Bigger files than this aren't read. A change shows in their size and date.
-const MAX_FILE: u64 = 4 << 20;
-const MAX_FILES: usize = 400;
 /// Parts of a name that say that there's a secret behind it.
 const TELLING: [&str; 9] = ["PASSWORD", "PASSWD", "PASS", "PWD", "SECRET", "TOKEN", "KEY", "CREDENTIAL", "CREDENTIALS"];
 /// Where Postgres' own programs look when nobody tells them where to go.
@@ -182,10 +157,12 @@ pub struct Step {
     pub only_release: bool,
     /// The settings with another Postgres that it needs, such as the one that it gets its data from.
     pub uses: Vec<String>,
-    /// The files that belong to it, as far as Gremlin can tell.
+    /// The files that belong to it, as far as Gremlin can tell. Also the ones that it writes itself.
     pub files: Vec<Source>,
-    /// Changes when the command or one of its files does.
+    /// Changes when the command or one of its files does, unless a step did that itself.
     pub fingerprint: String,
+    /// What's different since it ran.
+    pub news: News,
     /// Why it's too dangerous to run.
     pub danger: Option<String>,
 }
@@ -200,68 +177,69 @@ impl Step {
     /// benefit of the doubt as soon as it mentions the table.
     pub fn may_write(&self, name: &Name) -> bool {
         let flows = self.said().flows;
-        let same = |flow: &Flow| flow.into.name == name.name && flow.into.schema.as_ref().is_none_or(|schema| *schema == name.schema);
-        if flows.is_empty() { self.mentions(name) } else { flows.iter().any(same) }
+        if flows.is_empty() { self.mentions(name) } else { flows.iter().any(|flow| flow.into.is(name)) }
     }
 
     /// Everything that the SQL in its code says.
     fn said(&self) -> Said {
         let mut said = Said::default();
+        self.say(&mut said);
+        said
+    }
+
+    fn say(&self, said: &mut Said) {
         // A command can have SQL in it as well.
         lineage::strings(&self.run, "#").iter().for_each(|sql| said.add(sql));
-        for (file, text) in self.files.iter().filter_map(|file| Some((file, file.text.as_ref()?))) {
+        for (file, text) in self.files.iter().filter_map(|file| Some((file, file.text()?))) {
             if file.is("sql") {
                 said.add(text);
             } else {
                 lineage::strings(text, file.comment().unwrap_or("#")).iter().for_each(|sql| said.add(sql));
             }
         }
-        said
     }
 
     pub fn mentions(&self, name: &Name) -> bool {
-        self.run.contains(&name.name) || self.files.iter().any(|file| file.text.as_ref().is_some_and(|text| text.contains(&name.name)))
+        self.run.contains(&name.name) || self.files.iter().filter_map(Source::text).any(|text| text.contains(&name.name))
     }
-}
 
-/// A file that a step uses.
-#[derive(Clone, Debug)]
-pub struct Source {
-    /// Seen from the folder of the project.
-    pub path: PathBuf,
-    /// Only for code.
-    pub text: Option<String>,
-    /// What it's written in, as the end of a file name.
-    kind: String,
-}
+    /// What it's told to do.
+    pub fn order(&self) -> String {
+        digest([&self.run].into_iter().chain(&self.uses).map(String::as_str))
+    }
 
-impl Source {
-    /// Without its text. A script without anything behind its name says on its first line what it's written in.
-    fn new(root: &Path, path: PathBuf) -> Self {
-        let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-        let kind = match path.extension() {
-            _ if name.starts_with("makefile") || name.starts_with("gnumakefile") => "mk".into(),
-            Some(extension) => extension.to_string_lossy().to_lowercase(),
-            None => {
-                let mut start = Vec::new();
-                let _ = File::open(root.join(&path)).and_then(|file| file.take(200).read_to_end(&mut start));
-                let start = String::from_utf8_lossy(&start).into_owned();
-                let program = start.strip_prefix("#!").and_then(|rest| rest.lines().next()).unwrap_or_default();
-                let kinds =
-                    [("python", "py"), ("node", "js"), ("ruby", "rb"), ("perl", "pl"), ("Rscript", "r"), ("php", "php"), ("sh", "sh")];
-                kinds.iter().find(|(name, _)| program.contains(name)).map(|(_, kind)| kind.to_string()).unwrap_or_default()
+    /// Finds out what's different since the last time that it ran, and so which version of it this is.
+    fn compare(&mut self, root: &Path, trace: Option<&Trace>, ledger: &Ledger, earlier: impl Fn(&str) -> bool + Copy) {
+        let order = self.order();
+        let telling = ledger.telling(&self.name, &self.files, self.rests(), earlier);
+        let about: Vec<(String, &str)> = telling.into_iter().map(|file| (file.name(), file.print())).collect();
+        let version = digest([order.as_str()].into_iter().chain(about.iter().flat_map(|(name, print)| [name.as_str(), print])));
+        // The last time can be one that didn't get to the end. If someone undoes what they did after it did, that's fine too.
+        let tries = trace.and_then(|trace| trace.half.as_deref()).into_iter().chain(trace.filter(|trace| trace.ever()));
+        (self.news, self.fingerprint) = (News::Changed, version);
+        for last in tries {
+            let news = match last.order == order {
+                true => ledger.news(root, &self.name, &self.files, &last.files, earlier),
+                false => News::Changed,
+            };
+            // Any other step runs every time, so what an earlier one gives it is never news.
+            if news == News::Nothing || (news == News::Fed && !self.rests()) || last.fingerprint == self.fingerprint {
+                (self.news, self.fingerprint) = (News::Nothing, last.fingerprint.clone());
+                return;
             }
-        };
-        Self { path, text: None, kind }
+            self.news = news;
+        }
     }
+}
 
-    fn is(&self, extension: &str) -> bool {
-        self.kind == extension
+/// One short text for all of these, in this order.
+fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut all = Sha256::new();
+    for part in parts {
+        all.update(part.as_bytes());
+        all.update([0]);
     }
-
-    fn comment(&self) -> Option<&'static str> {
-        CODE.iter().find(|(extension, _)| self.is(extension)).map(|(_, comment)| *comment)
-    }
+    hex(&all.finalize())[..16].into()
 }
 
 /// A check that someone asked for.
@@ -290,12 +268,21 @@ pub struct Pipeline {
 pub struct Trace {
     pub writes: BTreeSet<Name>,
     pub reads: BTreeSet<Name>,
+    /// The tables that it left empty, for a step after it to fill.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub empties: BTreeSet<Name>,
     /// The version of the step that did this. Empty if it never got to the end.
     pub fingerprint: String,
     /// What it did when it started again after that and didn't get to the end. What it left behind can still be
     /// there, and nobody knows whether that's right.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub half: Option<Box<Trace>>,
+    /// What it was told to do.
+    #[serde(default)]
+    pub order: String,
+    /// What was in the files that it uses, by name.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
 }
 
 impl Trace {
@@ -316,6 +303,8 @@ impl Trace {
             half.reads.retain(|name| step.mentions(name));
             half.fingerprint.clone_from(&step.fingerprint);
         }
+        half.order = step.order();
+        half.files = step.files.iter().map(|file| (file.name(), file.print().to_string())).collect();
     }
 }
 
@@ -343,7 +332,7 @@ fn text(value: &Json, place: &str) -> Result<String> {
 }
 
 impl Pipeline {
-    pub fn load(root: &Path, settings: &Settings) -> Result<Self> {
+    pub fn load(root: &Path, settings: &Settings, library: &mut Library) -> Result<Self> {
         let written = fs::read_to_string(root.join(FILE)).with_context(|| format!("Can't read {FILE}"))?;
         let yml = yaml::parse(&written).with_context(|| format!("{FILE} isn't valid YAML"))?;
         let Json::Object(yml) = yml else { bail!("{FILE} is empty. docs/custom-code.md shows what goes in it.") };
@@ -385,9 +374,7 @@ impl Pipeline {
         if steps.iter().all(|step| step.only_release) {
             bail!("{FILE} has no steps that Gremlin can run");
         }
-        for step in &mut steps {
-            step.files = reach(root, &step.run);
-            step.fingerprint = fingerprint(root, step);
+        for step in &steps {
             for name in &step.uses {
                 let target = targets.iter().find(|(_, slot)| slot.names().contains(&name.as_str())).map(|(target, _)| target.as_str());
                 let ours =
@@ -396,9 +383,6 @@ impl Pipeline {
                     bail!("{FILE}: the step {} can't use {name}, because that leads to {place}", step.name);
                 }
             }
-            let mut own = database.names();
-            own.extend(targets.iter().flat_map(|(_, slot)| slot.names()));
-            step.danger = danger(step, &own, &build_on, settings);
         }
         let checks = match yml.get("checks") {
             None | Some(Json::Null) => Vec::new(),
@@ -417,11 +401,46 @@ impl Pipeline {
                 slot.names()[0]
             ));
         }
-        Ok(Self { name, database, build_on, targets, steps, checks, notices })
+        let mut pipeline = Self { name, database, build_on, targets, steps, checks, notices };
+        pipeline.look(library);
+        for at in 0..pipeline.steps.len() {
+            pipeline.guard(at, settings);
+        }
+        pipeline.compare(root, &Traces::new(), &Ledger::default());
+        Ok(pipeline)
     }
 
     pub fn step(&self, name: &str) -> Option<&Step> {
         self.steps.iter().find(|step| step.name == name)
+    }
+
+    /// Finds the files behind every step, the way they are now.
+    pub fn look(&mut self, library: &mut Library) {
+        let found = library.find(self.steps.iter().map(|step| step.run.as_str()));
+        for (step, files) in self.steps.iter_mut().zip(found) {
+            step.files = files;
+        }
+    }
+
+    /// Finds out whether it's safe to run this step, with what's in its files and with these settings.
+    pub fn guard(&mut self, at: usize, settings: &Settings) {
+        let own = self.database.names().into_iter().chain(self.targets.iter().flat_map(|(_, slot)| slot.names()));
+        let danger = danger(&self.steps[at], &own.collect::<Vec<_>>(), &self.build_on, settings);
+        self.steps[at].danger = danger;
+    }
+
+    /// Finds out for every step what's different since it ran. What the steps write themselves is no news.
+    pub fn compare(&mut self, root: &Path, traces: &Traces, ledger: &Ledger) {
+        let names: Vec<String> = self.steps.iter().map(|step| step.name.clone()).collect();
+        for (at, step) in self.steps.iter_mut().enumerate() {
+            step.compare(root, traces.get(&step.name.clone()), ledger, |name: &str| names[..at].iter().any(|other| other == name));
+        }
+    }
+
+    /// The same pipeline with another version of this step.
+    pub fn with(&self, step: &Step) -> Self {
+        let steps = self.steps.iter().map(|old| if old.name == step.name { step } else { old });
+        Self { steps: steps.cloned().collect(), ..self.clone() }
     }
 
     /// The Postgres to build on.
@@ -496,15 +515,30 @@ impl Pipeline {
         };
         let made: Vec<BTreeSet<Name>> = steps.iter().map(|step| made(step)).collect();
         let all: BTreeSet<&Name> = made.iter().flatten().collect();
+        // Whether a step works with what a table got in the run before, because it's only filled after that step.
+        let fills = |some: Range<usize>, name: &Name| {
+            steps[some.clone()].iter().zip(&made[some]).any(|(step, made)| !step.once && made.contains(name))
+        };
+        let is_old = |at: usize, name: &Name| fills(at + 1..steps.len(), name) && !fills(0..at + 1, name);
+        let shown = |name: &Name| {
+            let mut shown = BTreeSet::from([name.clone()]);
+            lineage::behind(catalog, name, &mut shown);
+            shown
+        };
+        let old = |at: usize, name: &Name| shown(name).iter().any(|name| is_old(at, name));
 
         let mut web = Web::default();
         let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
         let mut last: Vec<String> = Vec::new();
-        for (step, made) in steps.iter().zip(&made) {
+        // These lead back to an earlier step. When that makes a circle, the ones that lead on count.
+        let mut back: Vec<(String, String)> = Vec::new();
+        // Whether a machine only counts the rows of another one, whoever fills it.
+        let mut counts: HashMap<(String, String), bool> = HashMap::new();
+        for (at, (step, made)) in steps.iter().zip(&made).enumerate() {
             let origin = step.from.as_ref().map(|from| {
                 let id = format!("origin.{from}");
                 let node = nodes.entry(id.clone()).or_insert_with(|| blank(id.clone(), from.clone(), Kind::Origin));
-                node.makers.push(step.maker());
+                node.makers.push(step.maker(Vec::new()));
                 node.fingerprint = hash(&[&node.fingerprint, &step.fingerprint]);
                 web.add(&id);
                 id
@@ -513,23 +547,34 @@ impl Pipeline {
             let reads: BTreeSet<Name> = trace.reads.iter().filter(|name| all.contains(*name)).cloned().collect();
             if made.is_empty() {
                 let id = format!("step.{}", step.name);
+                // Until it has run, all there is to know is what it comes after.
+                let ran = trace.ever();
+                let before: Vec<String> = if ran { reads.iter().map(table_id).collect() } else { std::mem::take(&mut last) };
                 let node = Node {
                     fingerprint: step.fingerprint.clone(),
-                    makers: vec![step.maker()],
+                    makers: vec![step.maker(before.clone())],
                     ..blank(id.clone(), step.name.clone(), Kind::Step)
                 };
                 nodes.insert(id.clone(), node);
                 web.add(&id);
-                // Until it has run, all there is to know is what it comes after.
-                let ran = trace.ever();
-                let before = if ran { reads.iter().map(table_id).collect() } else { std::mem::take(&mut last) };
                 for parent in origin.iter().chain(before.iter().filter(|_| origin.is_none() || ran)) {
                     web.join(parent, &id);
                 }
                 last = vec![id];
                 continue;
             }
-            let parents = Seen { written: made, read: &reads, catalog }.parents(&step.said());
+            let memory = match step.from {
+                Some(_) => made.iter().cloned().chain(all.iter().copied().filter(|name| is_old(at, name)).cloned()).collect(),
+                None => BTreeSet::new(),
+            };
+            let said = step.said();
+            let parents = Seen { written: made, read: &reads, catalog, memory: &memory }.parents(&said);
+            let takes = |name: &Name| parents.get(name).into_iter().flatten().filter(|parent| all.contains(parent));
+            // A step can also keep the old rows itself, before it makes new ones.
+            let keeps = |name: &Name, parent: &Name| {
+                let first = |table: &&Name| made.contains(*table) && !fills(0..at, table);
+                catalog[name].has_rows() && shown(parent).iter().filter(first).any(|table| said.takes_old(name, parent, table))
+            };
             for name in made {
                 let (id, thing) = (table_id(name), &catalog[name]);
                 let kind = if thing.definition.is_some() { Kind::View } else { Kind::Table };
@@ -541,20 +586,39 @@ impl Pipeline {
                     relation: Some(relation(name)),
                     ..blank(id.clone(), name.to_string(), kind)
                 });
-                node.makers.push(step.maker());
+                let old = takes(name).filter(|parent| keeps(name, parent)).map(table_id).collect();
+                node.makers.push(Maker { old, ..step.maker(takes(name).map(table_id).collect()) });
                 node.fingerprint = hash(&[&node.fingerprint, &step.fingerprint]);
                 web.add(&id);
             }
             for name in made {
                 let id = table_id(name);
+                let shows = catalog[name].definition.as_ref().map(|sql| Said::of(sql));
+                for parent in takes(name) {
+                    let only = match &shows {
+                        Some(shows) => shows.only_counts(parent),
+                        None => said.explains(name) && said.only_counts(parent),
+                    };
+                    *counts.entry((id.clone(), table_id(parent))).or_insert(true) &= only;
+                }
                 if let (Some(origin), None) = (&origin, &catalog[name].definition) {
                     web.join(origin, &id);
                 }
-                for parent in parents.get(name).into_iter().flatten().filter(|parent| all.contains(parent)) {
-                    web.join(&table_id(parent), &id);
-                }
+                // A plain view always shows what's in its tables now.
+                let is_late = |parent: &&Name| (catalog[name].has_rows() && old(at, parent)) || keeps(name, parent);
+                let (late, now): (Vec<&Name>, Vec<&Name>) = takes(name).partition(is_late);
+                now.into_iter().for_each(|parent| web.join(&table_id(parent), &id));
+                back.extend(late.into_iter().map(|parent| (table_id(parent), id.clone())));
             }
             last = made.iter().map(table_id).collect();
+        }
+        back.iter().for_each(|(from, to)| web.join(from, to));
+
+        // Only what comes from somewhere else, or is made once and never again. Breaking a table that a step makes
+        // again every time wouldn't last. And whoever writes in a foreign table writes in the other system.
+        for name in all.iter().filter(|name| catalog[**name].definition.is_none() && !catalog[**name].foreign) {
+            let Some(node) = nodes.get_mut(&table_id(name)) else { continue };
+            node.breakable = self.first_load(node).is_some();
         }
 
         let ran = |step: &&Step| traces.get(&step.name).is_some_and(|trace| trace.is_done(step));
@@ -578,7 +642,11 @@ impl Pipeline {
                 web.add(&id);
             }
             if let Some(node) = nodes.get_mut(&id) {
-                let check = wanted.check(&id, node.checks.len());
+                let mut check = wanted.check(&id, node.checks.len());
+                // It can compare the table with others.
+                let said = Said::of(&wanted.sql);
+                let others = all.iter().filter(|name| **name != &wanted.table && said.looks.iter().any(|(mention, _)| mention.is(name)));
+                check.needs.extend(others.map(|name| table_id(name)));
                 node.checks.push(check);
             }
         }
@@ -587,10 +655,12 @@ impl Pipeline {
         let mut sorted = Vec::new();
         for (id, parents) in order.drain(..) {
             let Some(mut node) = nodes.remove(&id) else { continue };
+            let counted = |parent: &&String| counts.get(&(id.clone(), parent.to_string())).is_some_and(|only| *only);
+            node.counts = parents.iter().filter(counted).cloned().collect();
             node.parents = parents;
             let files = self.files_of(&node);
             node.file = files.first().map(|file| file.path.to_string_lossy().into_owned());
-            let texts: Vec<&str> = files.iter().filter_map(|file| file.text.as_deref()).collect();
+            let texts: Vec<&str> = files.iter().filter_map(|file| file.text()).collect();
             node.revision = hash(&[&node.compiled, &node.fingerprint, &texts.concat()]);
             sorted.push(node);
         }
@@ -620,13 +690,33 @@ impl Pipeline {
         }
     }
 
+    /// The steps that bring this table in, if it's raw data. What's made once and never again counts as well.
+    pub fn loads(&self, node: &Node) -> Vec<usize> {
+        let makes = |i: &usize| node.makers.iter().any(|maker| maker.step == self.steps[*i].name);
+        let makers: Vec<usize> = (0..self.steps.len()).filter(makes).collect();
+        let loads: Vec<usize> = makers.iter().copied().filter(|i| self.steps[*i].from.is_some()).collect();
+        if loads.is_empty() && makers.iter().all(|i| self.steps[*i].rests()) { makers } else { loads }
+    }
+
+    /// Everything after this step can see new raw data.
+    pub fn first_load(&self, node: &Node) -> Option<usize> {
+        self.loads(node).first().copied()
+    }
+
+    /// What the code says that brings this table in.
+    pub fn said_by_loads(&self, node: &Node) -> Said {
+        let mut said = Said::default();
+        self.loads(node).into_iter().for_each(|i| self.steps[i].say(&mut said));
+        said
+    }
+
     /// The code behind a machine: what makes it, and nothing that's the same for everything first.
     pub fn files_of(&self, node: &Node) -> Vec<&Source> {
         let mut steps: Vec<&Step> = node.makers.iter().filter_map(|maker| self.step(&maker.step)).collect();
         steps.sort_by_key(|step| step.once);
         let mut files: Vec<(bool, &Source)> = Vec::new();
         for step in steps {
-            for file in step.files.iter().filter(|file| file.text.is_some()) {
+            for file in step.files.iter().filter(|file| file.text().is_some()) {
                 if !files.iter().any(|(_, other)| other.path == file.path) {
                     files.push((step.once, file));
                 }
@@ -636,7 +726,7 @@ impl Pipeline {
         // and SQL says more than what runs it.
         let name = node.name.rsplit('.').next().unwrap_or_default().to_string();
         files.sort_by_key(|(once, file)| {
-            let about = node.kind != Kind::Origin && file.text.as_ref().is_some_and(|text| text.contains(&name));
+            let about = node.kind != Kind::Origin && file.text().is_some_and(|text| text.contains(&name));
             (!about, *once, !file.is("sql"))
         });
         files.into_iter().map(|(_, file)| file).collect()
@@ -680,11 +770,11 @@ impl Step {
         };
         let list = format!("{name}.uses");
         let uses = uses.iter().map(|one| setting(one.as_str().unwrap_or_default(), &list)).collect::<Result<_>>()?;
-        Ok(Self { name, run, from, once, only_release, uses, files: Vec::new(), fingerprint: String::new(), danger: None })
+        Ok(Self { name, run, from, once, only_release, uses, files: vec![], fingerprint: String::new(), news: News::Changed, danger: None })
     }
 
-    fn maker(&self) -> Maker {
-        Maker { step: self.name.clone(), run: self.run.clone() }
+    fn maker(&self, takes: Vec<String>) -> Maker {
+        Maker { step: self.name.clone(), run: self.run.clone(), takes, old: Vec::new() }
     }
 }
 
@@ -806,6 +896,15 @@ fn table_checks(table: &str, value: &Json) -> Result<Vec<Wanted>> {
     Ok(all)
 }
 
+/// The checks on columns in a piece of a gremlin.yml: the table of each, and the query that finds the rows that are
+/// wrong. It's a way to try one out before anyone writes it down.
+pub fn checks_in(written: &str) -> Result<Vec<(Name, String)>> {
+    let yml = yaml::parse(written)?;
+    let checks = yml.get("checks").and_then(Json::as_object).context("There are no checks in here")?;
+    let all = checks.iter().map(|(table, value)| table_checks(table, value)).collect::<Result<Vec<_>>>()?;
+    Ok(all.concat().into_iter().map(|check| (check.table, check.sql)).collect())
+}
+
 /// The four checks that dbt has, with the same SQL.
 fn built_in(table: &Name, column: &str, check: &Json, place: &str) -> Result<Wanted> {
     let known = "unique, not_null, accepted_values and relationships";
@@ -858,7 +957,7 @@ fn built_in(table: &Name, column: &str, check: &Json, place: &str) -> Result<Wan
 }
 
 /// Everything that's set for this project: what the terminal has, and what's in .env.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     file: BTreeMap<String, String>,
 }
@@ -867,6 +966,14 @@ impl Settings {
     pub fn read(root: &Path) -> Self {
         let text = fs::read_to_string(root.join(".env")).unwrap_or_default();
         Self { file: dotenv(&text) }
+    }
+
+    /// The settings as they are now. What isn't in there any more still counts, because someone can be halfway through
+    /// saving the file, and what isn't known here can't be kept out of reach.
+    pub fn again(&self, root: &Path) -> Self {
+        let mut now = self.clone();
+        now.file.extend(Self::read(root).file);
+        now
     }
 
     /// The terminal wins, as it does everywhere else.
@@ -966,6 +1073,14 @@ impl Secrets {
         Self { all, plain }
     }
 
+    /// These, and the other ones as well.
+    pub fn and(&self, other: &Self) -> Self {
+        let both = |one: &[String], other: &[String]| one.iter().chain(other).cloned().collect::<BTreeSet<_>>();
+        let mut all: Vec<String> = both(&self.all, &other.all).into_iter().collect();
+        all.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        Self { all, plain: both(&self.plain, &other.plain).into_iter().collect() }
+    }
+
     pub fn hide(&self, text: &str) -> String {
         let text = self.all.iter().fold(text.to_string(), |text, secret| text.replace(secret.as_str(), "•••"));
         self.plain.iter().fold(text, |text, secret| hide_plain(&text, secret))
@@ -991,148 +1106,6 @@ fn hide_plain(text: &str, secret: &str) -> String {
     done + &text[from..]
 }
 
-/// The place of a file seen from the project, if it's really in there and isn't hidden.
-fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
-    let (root, path) = (root.canonicalize().ok()?, path.canonicalize().ok()?);
-    let own = path.strip_prefix(&root).ok()?;
-    let hidden = own.components().any(|part| matches!(part, Component::Normal(name) if name.to_string_lossy().starts_with('.')));
-    (!hidden && path.is_file()).then(|| own.to_path_buf())
-}
-
-/// Finds the files that a command uses: the ones it names, what those name in turn, and the modules that
-/// Python code imports. A folder counts with everything in it.
-fn reach(root: &Path, run: &str) -> Vec<Source> {
-    let mut found: Vec<Source> = Vec::new();
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-    let words = |text: &str| -> Vec<String> {
-        let part = |c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~'));
-        text.split(part).filter(|word| word.contains(['.', '/'])).map(String::from).collect()
-    };
-    let within = |folder: PathBuf| -> Vec<PathBuf> {
-        let own = folder.canonicalize().ok().filter(|path| path.is_dir() && root.canonicalize().is_ok_and(|root| *path != root));
-        let files = own.into_iter().flat_map(|path| WalkDir::new(path).max_depth(3).sort_by_file_name()).flatten();
-        files.filter(|file| file.file_type().is_file()).map(|file| file.into_path()).take(MAX_FILES).collect()
-    };
-    for word in run.split_whitespace().map(|word| word.trim_matches(['"', '\'', ';'])).filter(|word| !word.is_empty()) {
-        queue.extend(within(root.join(word)));
-        queue.push_back(root.join(word));
-    }
-    // Make has a file that nobody names, unless someone does.
-    let parts: Vec<&str> = run.split_whitespace().collect();
-    let mut chosen = None;
-    if parts.iter().any(|part| ["make", "gmake"].contains(part)) {
-        let named = parts.iter().position(|part| ["-f", "--file", "--makefile"].contains(part)).and_then(|at| parts.get(at + 1));
-        chosen = named.map(|name| root.join(name.trim_matches(['"', '\''])));
-        match &chosen {
-            Some(path) => queue.push_back(path.clone()),
-            None => queue.extend(["GNUmakefile", "makefile", "Makefile"].map(|name| root.join(name))),
-        }
-    }
-    let chosen = chosen.and_then(|path| inside(root, &path));
-    queue.extend(words(run).into_iter().map(|word| root.join(word)));
-    let mut parts = run.split_whitespace();
-    while let Some(part) = parts.next() {
-        if part == "-m" {
-            queue.extend(parts.next().into_iter().flat_map(|module| module_files(&[root.into()], module)));
-        }
-    }
-    let mut seen = HashSet::new();
-    while let Some(path) = queue.pop_front() {
-        let Some(own) = inside(root, &path).filter(|own| seen.insert(own.clone())) else { continue };
-        if found.len() >= MAX_FILES {
-            break;
-        }
-        let mut source = Source::new(root, own.clone());
-        if chosen.as_ref() == Some(&own) {
-            source.kind = "mk".into();
-        }
-        let small = fs::metadata(root.join(&own)).is_ok_and(|about| about.len() <= MAX_FILE);
-        if source.comment().is_some() && small {
-            source.text = fs::read(root.join(&own)).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-        }
-        if let Some(text) = &source.text {
-            let folder = root.join(&own).parent().map(Path::to_path_buf).unwrap_or_default();
-            let near = [folder.clone(), root.to_path_buf()];
-            for word in words(text) {
-                queue.extend(near.iter().map(|near| near.join(&word)));
-            }
-            if source.is("py") {
-                queue.extend(imports(text, &folder, root));
-            }
-            if !source.is("sql") {
-                for named in lineage::strings(text, source.comment().unwrap_or("#")) {
-                    let named = named.trim_end_matches('/');
-                    if !named.is_empty() && named.len() < 200 && !named.contains(['\n', '*', '?']) && !named.starts_with('.') {
-                        queue.extend(near.iter().flat_map(|near| within(near.join(named))));
-                    }
-                }
-            }
-        }
-        found.push(source);
-    }
-    found
-}
-
-/// Where a module can be. Python also runs the __init__.py of every folder on the way there.
-fn module_files(folders: &[PathBuf], module: &str) -> Vec<PathBuf> {
-    let path = module.replace('.', "/");
-    let above: Vec<&Path> = Path::new(&path).ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()).collect();
-    folders
-        .iter()
-        .flat_map(|folder| {
-            let own = [folder.join(format!("{path}.py")), folder.join(&path).join("__init__.py"), folder.join(&path).join("__main__.py")];
-            own.into_iter().chain(above.iter().map(|package| folder.join(package).join("__init__.py"))).collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// The files that a Python file imports, as far as they're in the project.
-fn imports(text: &str, folder: &Path, root: &Path) -> Vec<PathBuf> {
-    let near = [folder.to_path_buf(), root.to_path_buf(), root.join("src")];
-    let mut files = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("import ") {
-            files.extend(rest.split(',').filter_map(|part| part.split_whitespace().next()).flat_map(|module| module_files(&near, module)));
-        } else if let Some((module, names)) = line.strip_prefix("from ").and_then(|rest| rest.split_once(" import ")) {
-            let dots = module.chars().take_while(|c| *c == '.').count();
-            let up = (1..dots).fold(folder.to_path_buf(), |at, _| at.parent().map(Path::to_path_buf).unwrap_or(at));
-            let near = if dots > 0 { vec![up] } else { near.to_vec() };
-            let module = module.trim_start_matches('.').trim();
-            files.extend(module_files(&near, module));
-            for name in names.split(',').filter_map(|part| part.trim_matches(['(', ')', ' ']).split_whitespace().next()) {
-                files.extend(module_files(&near, if module.is_empty() { name.into() } else { format!("{module}.{name}") }.as_str()));
-            }
-        }
-    }
-    files
-}
-
-fn fingerprint(root: &Path, step: &Step) -> String {
-    let mut all = Sha256::new();
-    all.update(step.run.as_bytes());
-    for name in &step.uses {
-        all.update([1]);
-        all.update(name.as_bytes());
-    }
-    for file in &step.files {
-        all.update([0]);
-        all.update(file.path.to_string_lossy().as_bytes());
-        all.update([0]);
-        let path = root.join(&file.path);
-        let Ok(about) = fs::metadata(&path) else { continue };
-        if let Some(text) = &file.text {
-            all.update(text.as_bytes());
-        } else if about.len() <= MAX_FILE {
-            let mut bytes = Vec::new();
-            let _ = File::open(&path).and_then(|mut file| file.read_to_end(&mut bytes));
-            all.update(&bytes);
-        } else {
-            all.update(format!("{} {:?}", about.len(), about.modified().ok()).as_bytes());
-        }
-    }
-    hex(&all.finalize())[..16].into()
-}
-
 /// What's between the brackets of a call, without the first one.
 fn arguments(rest: &str) -> &str {
     let mut open = 1;
@@ -1148,20 +1121,22 @@ fn arguments(rest: &str) -> &str {
 /// every one of them, and docs/custom-code.md says so.
 fn danger(step: &Step, own: &[&str], build_on: &str, settings: &Settings) -> Option<String> {
     let other = settings.file.iter().filter(|(name, value)| is_address(value) && !step.uses.contains(name)).map(|(name, _)| name.as_str());
-    let texts = || step.files.iter().filter_map(|file| file.text.as_deref()).chain([step.run.as_str()]);
+    let texts = || step.files.iter().filter_map(Source::text).chain([step.run.as_str()]);
     // It's in most .env files, and only matters to code that knows about it.
     let other = other.filter(|name| *name != build_on || texts().any(|text| text.contains(build_on)));
     let name = own.iter().copied().chain(USUAL).filter(|name| settings.file.contains_key(*name)).chain(other).next()?;
 
+    if let Some((file, why)) = step.files.iter().find_map(|file| Some((file, file.trouble()?))) {
+        return Some(format!(
+            "Gremlin can't read {}: {why}. So it doesn't know whether that gets the real {name} from .env, and that has to stay out of reach. \
+             Try again, or take {name} out of .env.",
+            file.path.display()
+        ));
+    }
     let run = [("The command".to_string(), step.run.as_str(), "#", true)];
     let files = step.files.iter().filter_map(|file| {
         let sign = file.comment().filter(|_| !file.is("sql"))?;
-        Some((
-            file.path.display().to_string(),
-            file.text.as_deref()?,
-            sign,
-            ["sh", "bash", "zsh", "ksh", "mk"].contains(&file.kind.as_str()),
-        ))
+        Some((file.path.display().to_string(), file.text()?, sign, file.is_shell()))
     });
     run.into_iter().chain(files).find_map(|(place, text, sign, shell)| {
         let what = overrules(text, sign, shell)?;
@@ -1270,7 +1245,7 @@ steps:
 
     fn load(files: &[(&str, &str)]) -> Result<Pipeline> {
         let folder = project(files);
-        Pipeline::load(folder.path(), &Settings::read(folder.path()))
+        Pipeline::load(folder.path(), &Settings::read(folder.path()), &mut Library::new(folder.path()))
     }
 
     fn why(yml: &str) -> String {
@@ -1342,7 +1317,7 @@ UNIT_COLOUR=blue
         let yml = YML.replace("run: python load.py", "run: python load.py, uses: UNIT_CRM");
         let folder = project(&[(FILE, &yml), (".env", env)]);
         let settings = Settings::read(folder.path());
-        let pipeline = Pipeline::load(folder.path(), &settings).unwrap();
+        let pipeline = Pipeline::load(folder.path(), &settings, &mut Library::new(folder.path())).unwrap();
         let address = pipeline.server(&settings).unwrap();
         let [load, silver] = pipeline.steps.as_slice() else { panic!() };
         for step in [load, silver] {
@@ -1377,7 +1352,7 @@ UNIT_COLOUR=blue
         let folder =
             project(&[(FILE, &yml), (".env", "UNIT_BUILD=postgresql://me:mine@localhost:5433/postgres\nUNIT_PROD_HOST=prod.example\n")]);
         let settings = Settings::read(folder.path());
-        let pipeline = Pipeline::load(folder.path(), &settings).unwrap();
+        let pipeline = Pipeline::load(folder.path(), &settings, &mut Library::new(folder.path())).unwrap();
         let all = pipeline.surroundings(&pipeline.steps[1], &settings, &pipeline.server(&settings).unwrap(), "throwaway");
         let get = |name: &str| all[name].clone().unwrap();
         let parts = ["HOST", "PORT", "NAME", "USER", "PASSWORD"].map(|part| get(&format!("UNIT_{part}")));
@@ -1455,6 +1430,19 @@ UNIT_COLOUR=blue
         }
     }
 
+    /// Nobody knows what's in it, so it can also be something that reads .env.
+    #[test]
+    fn refuses_code_that_it_cannot_read() {
+        let folder = project(&[(FILE, YML), ("load.py", "print()"), (".env", "UNIT_TARGET=postgresql://app:real@real.example/shop")]);
+        let settings = Settings::read(folder.path());
+        let mut step = Pipeline::load(folder.path(), &settings, &mut Library::new(folder.path())).unwrap().steps.remove(0);
+        let danger = |step: &Step| danger(step, &["UNIT_TARGET"], "UNIT_BUILD", &settings).unwrap_or_default();
+        assert_eq!(danger(&step), "");
+        step.files.push(Source::broken("app/db.py", "the disk is gone"));
+        let wanted = "Gremlin can't read app/db.py: the disk is gone. So it doesn't know whether that gets the real UNIT_TARGET from .env";
+        assert!(danger(&step).starts_with(wanted), "{}", danger(&step));
+    }
+
     #[test]
     fn finds_the_files_behind_a_step() {
         let files = [
@@ -1468,7 +1456,7 @@ UNIT_COLOUR=blue
             ("sql/marts/other.sql", "SELECT 2"),
         ];
         let folder = project(&files);
-        let read = || Pipeline::load(folder.path(), &Settings::default()).unwrap();
+        let read = || Pipeline::load(folder.path(), &Settings::default(), &mut Library::new(folder.path())).unwrap();
         let paths = |step: &Step| step.files.iter().map(|file| file.path.display().to_string()).collect::<BTreeSet<_>>();
         let before = read();
         assert_eq!(paths(&before.steps[0]), ["app/__init__.py", "app/db.py", "load.py"].map(String::from).into());
@@ -1495,8 +1483,8 @@ UNIT_COLOUR=blue
             ("sql/silver/customers.sql", "INSERT INTO silver.customers SELECT 1"),
             ("sql/silver/sales.sql", "INSERT INTO silver.sales SELECT 1"),
         ]);
-        let pipeline = Pipeline::load(folder.path(), &Settings::default()).unwrap();
-        let makers = [&pipeline.steps[0], &pipeline.steps[2]].map(Step::maker).to_vec();
+        let pipeline = Pipeline::load(folder.path(), &Settings::default(), &mut Library::new(folder.path())).unwrap();
+        let makers = [&pipeline.steps[0], &pipeline.steps[2]].map(|step| step.maker(Vec::new())).to_vec();
         let node = Node { makers, ..blank("table.silver.sales".into(), "silver.sales".into(), Kind::Table) };
         let paths: Vec<String> = pipeline.files_of(&node).iter().map(|file| file.path.display().to_string()).collect();
         assert_eq!(paths, ["sql/silver/sales.sql", "sql/tables.sql", "sql/silver/customers.sql", "app/run.py"]);

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs a command with a throwaway Postgres next to it, for the tests in steps.rs. Its address is in GREMLIN_TEST_DB.
+# Runs a command with a throwaway Postgres next to it, for the tests that need one. Its address is in GREMLIN_TEST_DB.
 # If you've set that yourself, the tests use your server and make databases of their own there.
 set -eu
 
@@ -19,8 +19,10 @@ if [ -n "$why" ]; then
 fi
 
 password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-# Only this computer can reach it, and it's gone when it stops.
-box=$(POSTGRES_PASSWORD=$password docker run --rm --detach --pull=never --publish 127.0.0.1::5432 --env POSTGRES_PASSWORD "$image")
+# Only this computer can reach it, and it's gone when it stops. So it doesn't have to wait for the disk, and that makes
+# the attacks ten times as fast: each of them throws a whole database away.
+box=$(POSTGRES_PASSWORD=$password docker run --rm --detach --pull=never --publish 127.0.0.1::5432 --env POSTGRES_PASSWORD "$image" \
+    -c fsync=off -c max_connections=300)
 trap 'docker stop --time 1 "$box" >/dev/null 2>&1 || true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP

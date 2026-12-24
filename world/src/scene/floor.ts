@@ -167,11 +167,11 @@ export class Floor {
     for (const node of project.nodes) this.placed.get(node.id)!.node = node;
   }
 
-  /** With a report, this shows what that attack did instead of how things really are. */
-  setStates(states: States, report: Report | null = null): void {
+  /** With a report, this shows what that attack did instead of how things really are, for as far as anyone could see. */
+  setStates(states: States, report: Report | null, unseen: ReadonlySet<string>): void {
     const all = [...this.placed.values()];
     all.forEach((p, i) => {
-      p.health = (report && healthIn(p.node, report)) ?? healthOf(p.node, states[p.node.id]);
+      p.health = (report && healthIn(p.node, report, unseen)) ?? healthOf(p.node, states[p.node.id]);
       this.c.setHex(LAMPS[p.health]);
       this.lamps.setColorAt(i, this.c);
       this.glows.paint(i, this.c, p.health === "idle" ? 0 : GLOW);
@@ -185,7 +185,7 @@ export class Floor {
     });
     for (const mesh of [this.lamps, this.checkLamps]) if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     for (const belt of this.belts.all) {
-      const trial = report && beltIn(belt.path.from, belt.path.to, report);
+      const trial = report && beltIn(belt.path.from, belt.path.to, report, unseen);
       belt.tainted = trial !== null;
       if (trial) {
         belt.flow = trial.flow;

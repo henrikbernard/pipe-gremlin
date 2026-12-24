@@ -186,6 +186,24 @@ fn production_remembers_its_releases_itself() {
     assert_eq!(kinds, ["BIGINT", "TIMESTAMP WITH TIME ZONE", "VARCHAR"]);
 }
 
+/// Someone who decides about a release has to know about these too.
+#[test]
+fn attacks_that_nobody_can_judge_are_no_secret() {
+    let dir = shop(&[
+        ("seeds/orders.csv", "id,amount,note\n1,10,a\n2,20,b\n3,30,c\n"),
+        ("models/clean.sql", "{{ config(materialized='table') }} select id, amount from {{ ref('orders') }}"),
+        ("models/some.sql", "{{ config(materialized='table') }} select note from {{ ref('orders') }}, range(100000) where random() < 0.5"),
+        ("models/s.yml", "models: [{name: clean, columns: [{name: amount, data_tests: [not_null]}]}]\n"),
+    ]);
+    let pad = Pad::alone(dir.path()).unwrap();
+    let state = pad.rehearse(pad.start().unwrap(), &Wish { no_attacks: false, ..wish() }, What::Deploy).unwrap();
+    assert_eq!(state.stage, Stage::Ready, "{:?}", state.problems);
+    // Without the amounts, a red light keeps all of it in, also what nobody can judge.
+    let wanted = "The gremlin can't tell what these attacks on orders would do: note is sometimes empty, note has values nobody has seen \
+                  before. \"gremlin attack\" says why.";
+    assert!(state.notes.iter().any(|note| note == wanted), "{:?}", state.notes);
+}
+
 /// Production as other programs could have left it.
 const BEFORE: &str = "
     CREATE TABLE orders (id INTEGER PRIMARY KEY, amount DOUBLE DEFAULT 0 NOT NULL, twice DOUBLE GENERATED ALWAYS AS (amount * 2),

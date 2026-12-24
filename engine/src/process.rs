@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -77,15 +78,23 @@ fn plain(text: &str) -> String {
 /// The settings for a command. Without a value, it doesn't get to see that one at all.
 pub type Surroundings = BTreeMap<String, Option<String>>;
 
-/// Runs a command and waits for it. The answer says how it ended, if that wasn't well.
+/// Runs a command and waits for it, but no longer than this. The answer says how it ended, if that wasn't well.
 #[cfg(unix)]
-pub fn run(command: &str, folder: &Path, settings: &Surroundings, output: &Output, shift: &Shift) -> Result<Option<String>> {
+pub fn run(
+    command: &str,
+    folder: &Path,
+    settings: &Surroundings,
+    output: &Output,
+    shift: &Shift,
+    limit: Option<Duration>,
+) -> Result<Option<String>> {
     use std::{
         io::{ErrorKind, Read, pipe},
         os::unix::process::{CommandExt, ExitStatusExt},
         process::{Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
         thread,
-        time::{Duration, Instant},
+        time::Instant,
     };
 
     use anyhow::Context;
@@ -106,7 +115,9 @@ pub fn run(command: &str, folder: &Path, settings: &Surroundings, output: &Outpu
 
     impl Group {
         fn halt(&self) {
-            let Some(pid) = *lock(&self.pid) else { return };
+            // Held until the end, so the number can't become someone else's meanwhile.
+            let pid = lock(&self.pid);
+            let Some(pid) = *pid else { return };
             let mut asked = lock(&self.asked);
             let signal = match *asked {
                 None => Signal::TERM,
@@ -135,6 +146,20 @@ pub fn run(command: &str, folder: &Path, settings: &Surroundings, output: &Outpu
     let group = Arc::new(Group { pid: Mutex::new(Some(pid)), asked: Mutex::default() });
     let halting = group.clone();
     shift.on_stop(vec![Box::new(move || halting.halt())]);
+    let late = Arc::new(AtomicBool::new(false));
+    if let Some(limit) = limit {
+        let (group, late, since) = (group.clone(), late.clone(), Instant::now());
+        thread::spawn(move || {
+            while lock(&group.pid).is_some() {
+                if since.elapsed() > limit {
+                    // First, because it can be gone right after this.
+                    late.store(true, Ordering::SeqCst);
+                    group.halt();
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        });
+    }
 
     let output = output.clone();
     let listening = thread::spawn(move || {
@@ -179,6 +204,9 @@ pub fn run(command: &str, folder: &Path, settings: &Surroundings, output: &Outpu
     while !listening.is_finished() && since.elapsed() < Duration::from_secs(1) {
         thread::sleep(Duration::from_millis(2));
     }
+    if let Some(limit) = limit.filter(|_| asked.is_some() && late.load(Ordering::SeqCst)) {
+        return Ok(Some(format!("It was still running after {} seconds, so Gremlin stopped it.", limit.as_secs_f32().round())));
+    }
     Ok(match (status.success(), status.code(), status.signal()) {
         (true, ..) => None,
         (_, Some(code), _) => Some(format!("The command ended with code {code}.")),
@@ -188,16 +216,13 @@ pub fn run(command: &str, folder: &Path, settings: &Surroundings, output: &Outpu
 }
 
 #[cfg(not(unix))]
-pub fn run(_: &str, _: &Path, _: &Surroundings, _: &Output, _: &Shift) -> Result<Option<String>> {
+pub fn run(_: &str, _: &Path, _: &Surroundings, _: &Output, _: &Shift, _: Option<Duration>) -> Result<Option<String>> {
     anyhow::bail!("Gremlin can only run your own code on Linux and macOS")
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{thread, time::Instant};
 
     use super::*;
     use crate::floor::Shifts;
@@ -205,8 +230,19 @@ mod tests {
     fn say(command: &str) -> (Option<String>, String) {
         let (output, shift) = (Output::default(), Shifts::default().start(false).unwrap());
         let settings = [("GIVEN".to_string(), Some("here".to_string())), ("HOME".to_string(), None)].into();
-        let ending = run(command, Path::new("/"), &settings, &output, &shift).unwrap();
+        let ending = run(command, Path::new("/"), &settings, &output, &shift, None).unwrap();
         (ending, output.text())
+    }
+
+    #[test]
+    fn has_only_so_much_time() {
+        let (output, shift, start) = (Output::default(), Shifts::default().start(false).unwrap(), Instant::now());
+        let within = |command: &str, limit| run(command, Path::new("/"), &BTreeMap::new(), &output, &shift, Some(limit)).unwrap();
+        // Also when it says that everything went well.
+        let late = within("trap 'exit 0' TERM; echo hi; sleep 60 & wait", Duration::from_secs(1));
+        assert_eq!((late.as_deref(), output.text().as_str()), (Some("It was still running after 1 seconds, so Gremlin stopped it."), "hi"));
+        assert_eq!(within("true", Duration::from_secs(60)), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -249,6 +285,7 @@ mod tests {
                     &BTreeMap::new(),
                     &output,
                     &shift,
+                    None,
                 );
                 drop(shift);
                 ending

@@ -301,7 +301,7 @@ async fn run(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> R
 async fn attack(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
     let plan = |app: &App, request: RaidRequest| {
         app.workshop.reload()?;
-        app.workshop.clone().plan_attack(&request)
+        app.workshop.clone().plan_attack(&request, None)
     };
     start(app, &headers, &body, plan, |_, job| job()).await
 }
@@ -440,12 +440,16 @@ pub fn watch(app: Arc<App>) {
                 pad.project_changed();
             }
             match workshop.reload() {
-                Ok(true) => known = current,
+                Ok(true) => {
+                    known = current;
+                    // Whatever was wrong with the files isn't any more, also when the project is the way it was before that.
+                    workshop.publish(json!({"type": "files"}));
+                }
                 // A run is using the old version. Try again when it's done.
                 Ok(false) => {}
                 Err(error) => {
                     known = current;
-                    workshop.publish(json!({"type": "trouble", "message": format!("{error:#}")}));
+                    workshop.publish(json!({"type": "trouble", "message": format!("{error:#}"), "files": true}));
                 }
             }
         }

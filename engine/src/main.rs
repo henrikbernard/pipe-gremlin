@@ -6,11 +6,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,9 +19,9 @@ use serde_json::Value as Json;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use gremlin::{
-    attack::Outcome,
-    engine::{Engine, Raid},
-    floor::{CheckStatus, Factory, Floor, RaidRequest, RunRequest, RunState, Status, Stopped},
+    attack::{Outcome, Report, State as Fate},
+    engine::Engine,
+    floor::{CheckStatus, Factory, Floor, Job, RaidRequest, RunRequest, RunState, Status, Stopped},
     pipeline,
     production::{Entry, What},
     project::{Kind, Node, Project},
@@ -55,12 +55,15 @@ enum Action {
     Run(RunArgs),
     /// Let the gremlin break copies of your raw data, and see what your checks notice
     Attack {
-        /// The folder with dbt_project.yml. Build it first with "gremlin run"
+        /// The folder with dbt_project.yml or gremlin.yml. Build it first with "gremlin run"
         #[arg(default_value = ".")]
         project: PathBuf,
-        /// Only this source or seed
+        /// Only this source, seed or raw table
         #[arg(long, value_name = "NAME")]
         select: Option<String>,
+        /// Don't start another attack after this many minutes
+        #[arg(long, value_name = "NUMBER")]
+        minutes: Option<u32>,
     },
     /// Build the project next to production, show what would change, and change it all at once if you agree
     Deploy(DeployArgs),
@@ -123,7 +126,7 @@ struct RunArgs {
 fn only_dbt(folder: &Path, what: &str) -> Result<()> {
     if pipeline::exists(folder) {
         bail!(
-            "Gremlin can't {what} a pipeline of your own code yet. For now, it can run it (\"gremlin run\") and show it (\"gremlin open\")."
+            "Gremlin can't {what} a pipeline of your own code yet. For now, it can run it (\"gremlin run\"), attack it (\"gremlin attack\") and show it (\"gremlin open\")."
         );
     }
     Ok(())
@@ -133,7 +136,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Action::Open { project, port, no_browser } => open(project, port, no_browser),
         Action::Run(args) => run(args),
-        Action::Attack { project, select } => attack(project, select),
+        Action::Attack { project, select, minutes } => attack(project, select, minutes),
         Action::Deploy(args) => deploy(args),
         Action::Undo(args) => undo(args),
         Action::Refresh(args) => refresh(args),
@@ -224,16 +227,37 @@ fn browse(link: &Path) -> bool {
     Command::new(program).arg(link).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
 
+/// Whether Gremlin was told to go on when the terminal closes, for example with nohup. Listening for that would undo it.
+#[cfg(unix)]
+fn outlives_terminal() -> bool {
+    static OUTLIVES: LazyLock<bool> = LazyLock::new(|| {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let ignored = status.lines().find_map(|line| u64::from_str_radix(line.strip_prefix("SigIgn:")?.trim(), 16).ok());
+        ignored.is_some_and(|signals| signals & 1 != 0)
+    });
+    *OUTLIVES
+}
+
 /// Waits until someone presses Ctrl+C, closes the terminal or ends the program. A step has to stop with it.
 async fn asked_to_stop() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        if let (Ok(mut end), Ok(mut gone)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+        let closed = async {
+            // In this order, because listening already changes what it looks at.
+            if !outlives_terminal()
+                && let Ok(mut gone) = signal(SignalKind::hangup())
+            {
+                gone.recv().await;
+                return;
+            }
+            std::future::pending().await
+        };
+        if let Ok(mut end) = signal(SignalKind::terminate()) {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = end.recv() => {}
-                _ = gone.recv() => {}
+                _ = closed => {}
             }
             return;
         }
@@ -271,7 +295,7 @@ fn run_steps(args: RunArgs) -> Result<bool> {
     let node = args.select.as_deref().map(|name| find(&runner.project(), name)).transpose()?;
     let request = RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh, load: args.load };
     let plan = runner.plan(&request)?;
-    let names = plan.names();
+    let (names, whole) = (plan.names(), args.select.is_none());
     stop_when_asked(runner.clone())?;
     let run = followed(&runner, || runner.execute(plan))?;
     for notice in &runner.project().notices {
@@ -280,16 +304,24 @@ fn run_steps(args: RunArgs) -> Result<bool> {
     if run.stopped {
         return Err(Stopped.into());
     }
-    Ok(summary(&runner, &run, |node| node.error.is_some() || node.makers.iter().any(|maker| names.contains(&maker.step))))
+    let mine = |node: &Node| node.error.is_some() || node.makers.iter().any(|maker| names.contains(&maker.step));
+    // What nothing made this time is still part of it, and so is what's wrong with that.
+    let (project, states) = (runner.project(), runner.states());
+    let bad = |node: &Node| {
+        let checks = states.get(&node.id).into_iter().flat_map(|state| state.checks.values());
+        checks.into_iter().any(|check| matches!(check.status, CheckStatus::Failed | CheckStatus::Error))
+    };
+    let rest: HashSet<&str> = project.nodes.iter().filter(|node| whole && !mine(node) && bad(node)).map(|node| node.id.as_str()).collect();
+    Ok(summary(&runner, &run, |node| mine(node) || rest.contains(node.id.as_str())))
 }
 
 /// Whoever asks twice doesn't want to wait for it.
-fn stop_when_asked(runner: Arc<Runner>) -> Result<()> {
+fn stop_when_asked(factory: Arc<dyn Factory>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     thread::spawn(move || {
         runtime.block_on(async {
             asked_to_stop().await;
-            tokio::task::spawn_blocking(move || runner.close());
+            tokio::task::spawn_blocking(move || factory.close());
             asked_to_stop().await;
             std::process::exit(130);
         });
@@ -419,62 +451,132 @@ impl Lines {
     }
 }
 
-/// Attacks every raw table. Returns false when broken data got through without anyone noticing.
-fn attack(folder: PathBuf, select: Option<String>) -> Result<bool> {
-    only_dbt(&folder, "attack")?;
-    let engine = Arc::new(Engine::open(&folder)?);
-    let project = engine.project();
-    let raw = |n: &&gremlin::project::Node| matches!(n.kind, Kind::Source | Kind::Seed);
-    let tables: Vec<&gremlin::project::Node> = match &select {
-        None => project.nodes.iter().filter(raw).filter(|n| !project.after(&n.id).is_empty()).collect(),
+/// Whether anything is made from this, apart from other raw data. A view makes nothing, but people can look at one that nothing
+/// else is made from.
+fn is_used(project: &Project, node: &Node) -> bool {
+    let users = |node: &Node| -> Vec<&Node> {
+        project.nodes.iter().filter(|user| user.parents.contains(&node.id) && !user.counts.contains(&node.id)).collect()
+    };
+    let mut all = users(node).into_iter().filter(|user| !user.breakable);
+    all.any(|user| user.kind != Kind::View || users(user).is_empty() || is_used(project, user))
+}
+
+/// Attacks every raw table that something uses. Returns false when broken data got through without anyone noticing, or when nobody can tell.
+fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Result<bool> {
+    let until = minutes.map(|minutes| Instant::now() + Duration::from_secs(60 * u64::from(minutes)));
+    let own = pipeline::exists(&folder);
+    let factory: Arc<dyn Factory> = if own { Arc::new(Runner::open(&folder)?) } else { Arc::new(Engine::open(&folder)?) };
+    let project = factory.project();
+    let (used, unused): (Vec<&Node>, Vec<&Node>) = project.nodes.iter().filter(|n| n.breakable).partition(|n| {
+        let after: Vec<&Node> = project.after(&n.id).into_iter().map(|i| &project.nodes[i]).collect();
+        // Breaking something that only helps to bring other raw data in shows nothing, such as a list of tables to fetch.
+        let helps = !is_used(&project, n) && after.iter().any(|other| other.breakable && is_used(&project, other));
+        !after.is_empty() && !helps
+    });
+    let tables: Vec<&Node> = match &select {
+        None => used,
         Some(name) => match project.nodes.iter().find(|n| n.name == *name || n.id == *name) {
             Some(node) => vec![node],
             None => bail!("There is no '{name}' in {}", project.name),
         },
     };
-    let (mut totals, mut unsure) = ([0; 4], 0);
+    if tables.is_empty() {
+        if own {
+            bail!(
+                "There's no raw data that anything uses, so there's nothing to break. That's what the steps with \"from\" in gremlin.yml bring in, \
+                 and what's only made once. Gremlin only knows which tables those are after \"gremlin run\"."
+            );
+        }
+        println!("There's no raw data that anything uses, so there's nothing to break.");
+    }
+    stop_when_asked(factory.clone())?;
+    if own && !tables.is_empty() {
+        println!("Every attack runs your own steps again, in a copy of the database. What they do outside it is real. Ctrl+C stops it.");
+        if select.is_none() && !unused.is_empty() {
+            let names: Vec<&str> = unused.iter().map(|node| node.name.as_str()).collect();
+            println!("Left out, because nothing uses it once the data is in: {}.", names.join(", "));
+        }
+    }
+    let (mut totals, mut unclear, mut unsure, mut late, mut quiet) = ([0; 4], 0, 0, 0, Vec::new());
+    let any = !tables.is_empty();
     for table in tables {
-        println!("\n{}", table.name);
-        if let Err(error) =
-            engine.plan_raid(&RaidRequest { node: table.id.clone(), attacks: Vec::new() }).and_then(|raid| watched(&engine, raid))
-        {
-            println!("  {error:#}");
-            unsure += 1;
+        if until.is_some_and(|until| Instant::now() > until) {
+            late += 1;
             continue;
         }
-        let (reports, notes) = engine.reports(&table.id);
-        let width = reports.iter().map(|r| r.attack.text.chars().count()).max().unwrap_or(0);
+        println!("\n{}", table.name);
+        let request = RaidRequest { node: table.id.clone(), attacks: Vec::new() };
+        let run = factory.clone().plan_attack(&request, until).and_then(|raid| watched(&factory, raid));
+        let ((reports, notes), unknown) = (factory.reports(&table.id), factory.unclear(&table.id));
+        let texts = reports.iter().map(|r| &r.attack.text).chain(unknown.iter().map(|u| &u.attack.text));
+        let width = texts.map(|text| text.chars().count()).max().unwrap_or(0);
         for report in reports {
             let names = |ids: &[String]| list(&project, ids);
             let (mark, slot, what) = match report.verdict.outcome {
-                Outcome::Caught => ("✓", 0, format!("noticed by {}", alarms(&project, &report))),
+                Outcome::Caught => {
+                    let far = if report.verdict.far.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", but it did get to {}", names(&report.verdict.far))
+                    };
+                    ("✓", 0, format!("noticed by {}{far}", alarms(&project, &report)))
+                }
                 Outcome::TooLate => {
                     ("!", 1, format!("noticed by {}, but already in {}", alarms(&project, &report), names(&report.verdict.reached)))
                 }
                 Outcome::Missed => ("✗", 2, format!("nothing noticed, and it's in {}", names(&report.verdict.reached))),
                 Outcome::Harmless if report.verdict.nodes.is_empty() => ("-", 3, "there was nothing to break".into()),
-                Outcome::Harmless => ("-", 3, "nothing that people look at changed".into()),
+                Outcome::Harmless if report.verdict.far.is_empty() => ("-", 3, "nothing made from it changed".into()),
+                Outcome::Harmless => ("-", 3, format!("it got no further than {}", names(&report.verdict.far))),
             };
             totals[slot] += 1;
-            println!("{mark} {:<width$}  {what}", report.attack.text);
+            println!("{mark} {:<width$}  {what}{}", report.attack.text, unseen(&project, &report));
+        }
+        for attack in unknown {
+            unclear += 1;
+            println!("? {:<width$}  not clear. {}", attack.attack.text, attack.why);
+        }
+        if factory.is_quiet(&table.id) {
+            quiet.push(table.name.as_str());
         }
         for note in notes {
             println!("  Note: {note}");
         }
+        match run {
+            Ok(run) if run.stopped => return Err(Stopped.into()),
+            Ok(_) => {}
+            // Someone was in time, just before this one.
+            Err(error) if error.is::<Stopped>() => return Err(error),
+            Err(error) => {
+                println!("  {error:#}");
+                unsure += 1;
+            }
+        }
     }
-    let [caught, late, missed, harmless] = totals;
-    if totals != [0; 4] {
-        println!("\n{caught} caught, {late} noticed too late, {missed} missed, {harmless} harmless.");
+    let [caught, too_late, missed, harmless] = totals;
+    if totals != [0; 4] || unclear > 0 {
+        let unclear = if unclear > 0 { format!(", {unclear} not clear") } else { String::new() };
+        println!("\n{caught} caught, {too_late} noticed too late, {missed} missed, {harmless} harmless{unclear}.");
     }
-    if missed + late > 0 {
+    if late > 0 {
+        println!("There was no time for {late} more raw table{}.", if late == 1 { "" } else { "s" });
+    }
+    if missed + too_late > 0 {
         println!("Open the project with \"gremlin open\" to see what got through, and which check would have noticed.");
     }
-    Ok(missed + unsure == 0)
+    let nothing = any && totals == [0; 4] && unclear + unsure == 0;
+    if nothing {
+        println!("Nothing was tried to the end, so this says nothing about your checks.");
+    }
+    if !quiet.is_empty() {
+        println!("Nothing I did to {} changed anything, so that says nothing about your checks.", quiet.join(", "));
+    }
+    Ok(missed + unclear + unsure == 0 && quiet.is_empty() && !nothing)
 }
 
 /// Shows how far it is, unless the output goes to a file or to another program.
-fn watched(engine: &Engine, raid: Raid) -> Result<()> {
-    let mut events = engine.subscribe();
+fn watched(floor: &Floor, raid: Job) -> Result<RunState> {
+    let mut events = floor.subscribe();
     thread::scope(|scope| {
         if std::io::stderr().is_terminal() {
             scope.spawn(move || {
@@ -491,7 +593,7 @@ fn watched(engine: &Engine, raid: Raid) -> Result<()> {
                 eprint!("\r{:20}\r", "");
             });
         }
-        engine.execute_raid(raid).map(drop)
+        raid()
     })
 }
 
@@ -850,16 +952,26 @@ fn list(project: &Project, ids: &[String]) -> String {
     ids.iter().map(|id| project.node(id).map_or(id.as_str(), |n| n.name.as_str())).collect::<Vec<_>>().join(", ")
 }
 
+/// The steps that make no table. Nobody can see what they did with the broken data.
+fn unseen(project: &Project, report: &Report) -> String {
+    let silent = |id: &&String| project.node(id).is_some_and(|node| node.kind == Kind::Step);
+    let broken = report.verdict.nodes.iter().filter(|(_, fate)| fate.state == Fate::Broken).map(|(id, _)| id);
+    let steps: Vec<String> = broken.filter(silent).cloned().collect();
+    if steps.is_empty() { String::new() } else { format!(" ({} also worked with the broken data)", list(project, &steps)) }
+}
+
 /// The first thing that noticed, and how many more did.
-fn alarms(project: &Project, report: &gremlin::attack::Report) -> String {
+fn alarms(project: &Project, report: &Report) -> String {
     let alarms = &report.verdict.alarms;
     let Some(first) = alarms.first() else { return String::new() };
     let node = project.node(&first.node);
     let name = node.map_or(first.node.as_str(), |n| n.name.as_str());
     let check = node.and_then(|n| n.checks.iter().find(|c| Some(&c.id) == first.check.as_ref()));
-    let what = match check {
-        Some(check) => format!("{} on {name}", check.name),
-        None => format!("{name}, which can't be built"),
+    let what = match (check, &first.step) {
+        (Some(check), _) => format!("{} on {name}", check.name),
+        (None, Some(step)) => format!("the step {step}, which stopped with an error"),
+        (None, None) if first.node == report.node => "Postgres, which refused it".into(),
+        (None, None) => format!("{name}, which can't be built"),
     };
     if alarms.len() > 1 { format!("{what} and {} more", alarms.len() - 1) } else { what }
 }

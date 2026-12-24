@@ -38,6 +38,10 @@ a warning, so the marts are still made. Go there and press `E` to see which ones
 - Make a mistake in one, such as a column that doesn't exist, and run it. Everything after it waits, and
   the machine shows what the step said.
 - Go to the pump called SQL Server and load the data again.
+- Walk to `bronze.products`, press `X` and let the gremlin loose. A price that's 100 times too high ends up in both
+  marts and nothing notices. The gremlin has a check for that. A category that nobody knows is noticed too late: the
+  marts are views, so it's already in there when the check on `silver.products` goes off. The gremlin's check for
+  that one looks at `bronze.products`, so it's in time. Add it to `gremlin.yml`, press `R` and try again.
 - Take `WHERE s.voided = 0` out of `sql/silver/3_sales.sql`. Everything stays green, and the café suddenly
   sells more. Which check would have noticed?
 

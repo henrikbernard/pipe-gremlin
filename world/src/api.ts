@@ -61,6 +61,8 @@ export interface Run {
   ms: number;
   /** The raw table that the gremlin is attacking. Null for a normal run. */
   raid: string | null;
+  /** The number that everything has that it finds out this time. */
+  raid_number: number;
   /** The step that's running, in a pipeline of someone's own code. */
   now: string | null;
 }
@@ -77,9 +79,13 @@ export interface Alarm {
   node: string;
   /** Null when the machine couldn't be built at all. */
   check: string | null;
+  /** The step of someone's own code that stopped with an error. */
+  step: string | null;
   stops: boolean;
   failures: number | null;
   message: string | null;
+  /** The machines that the step had already changed by then. */
+  changed: string[];
 }
 
 /** What an attack did to one machine. */
@@ -104,23 +110,45 @@ export interface Report extends Attack {
   nodes: Record<string, Fate>;
   /** The ends of the line that got broken data. */
   reached: string[];
+  /** How far it got when that's none of them. After an alarm, only what comes after it. */
+  far: string[];
+  /** The checks that didn't get to look at what's new, on machines that aren't held: the machine and the check. */
+  waiting: [string, string][];
   outdated: boolean;
   /** Another number for every time the gremlin was let loose. */
   raid: number;
 }
 
+/** An attack that was carried out, although nobody can say what came of it. */
+export interface Unclear extends Attack {
+  why: string;
+  /** The same as in a report. */
+  raid: number;
+}
+
+/** What an earlier raid found stays until there's something new about the same attack. */
 export interface Trial {
   reports: Report[];
+  unclear: Unclear[];
   notes: string[];
 }
 
 /** By raw table. */
 export type Trials = Record<string, Trial>;
 
+/** Which check would have noticed. */
+export interface Advice {
+  text: string;
+  file: string | null;
+  code: string | null;
+  /** The lines in gremlin.yml that say what that file is about. */
+  listing: string | null;
+}
+
 export interface Evidence {
   sample: Rows | null;
   changes: { node: string; before: Rows; now: Rows }[];
-  advice: { text: string; file: string | null; code: string | null } | null;
+  advice: Advice | null;
 }
 
 /** A project, and what came of it. The workshop is one, and so is the release on the launch pad. */
@@ -242,7 +270,10 @@ export type ServerEvent =
   | { type: "node"; release: boolean; id: string; state: NodeState }
   | { type: "run"; release: boolean; run: Run }
   | { type: "attack"; release: boolean; report: Report; notes: string[] }
-  | { type: "trouble"; message: string };
+  /** Someone changed the files, and there's nothing wrong with them. */
+  | { type: "files"; release: boolean }
+  /** With `files` it's about what's in them, so another version of them can solve it. */
+  | { type: "trouble"; message: string; files?: boolean };
 
 export interface Rows {
   columns: Column[];

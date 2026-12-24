@@ -23,7 +23,7 @@ The [example](examples/harbour-bikes/README.md) has a mistake in its data for yo
 | `E` | Look inside the machine next to you: rows, checks, code and columns |
 | `R` | Run the factory, or stop it |
 | `G` | Ask the gremlin for the next problem |
-| `X` | At raw data: let the gremlin break a copy, or see what got through |
+| `X` | At raw data: let the gremlin break a copy, or see what got through. With [your own code](#without-dbt), it first shows you what it can do |
 | `L` | Go to the launch pad: see what would change in production, release it, or undo a release |
 | `/` | Find a machine and travel to it |
 
@@ -39,14 +39,17 @@ A green check only tells you that today's data is fine. Would you notice if tomo
 | --- | --- |
 | Nobody noticed | Broken data reached the end of the line and no check went off |
 | Noticed too late | A check went off, but a table, view or dashboard at the end already had the broken data |
-| Caught | A check or a failed build kept it away from the end of the line |
+| Caught | A check, or a build or step that failed, kept it away from the end of the line |
 | Harmless | Nothing at the end of the line changed |
+| Not clear | Nobody can tell, for example because it got to something that the gremlin can't see into. It says why |
+
+The end of the line is everything that nothing else is made from. People may look at something before that as well, so the gremlin also says how far it got.
 
 Open an attack to see the broken rows, what changed because of them and, where Gremlin has one, a check to paste into your project. Every check it suggests was tried on both versions: it's quiet on your real data and goes off on the broken copy. **Show on the map** lets you follow the broken data through the factory.
 
-Incremental tables are built from scratch for every attack. In real life they keep the rows they already have, so there an attack can do less, or stay longer.
+dbt's incremental tables are built from scratch for every attack. In real life they keep the rows they already have, so there an attack can do less, or stay longer.
 
-After you change a table, run the factory again before you attack it. The results are gone when you close Gremlin. `gremlin attack <path>` does the same in the terminal after a `gremlin run`, for every raw table or for one with `--select <name>`. It exits with 1 when something went unnoticed, or when a table couldn't be tried.
+After you change a table, run the factory again before you attack it. The results are gone when you close Gremlin. `gremlin attack <path>` does the same in the terminal after a `gremlin run`, for every raw table that something is made from, or for one with `--select <name>`. With `--minutes <number>` it starts no new attacks after that time. It exits with 1 when something went unnoticed, and also when it can't tell: when a result isn't clear, when a table couldn't be tried or no attack on it changed anything, or when there was no time for any attack.
 
 ### Taking it to production
 
@@ -65,7 +68,7 @@ After you change a table, run the factory again before you attack it. The result
 
 Is your pipeline a pile of Python and SQL that fills tables in Postgres (15 or newer)? Describe its steps in a small file called `gremlin.yml`. Gremlin then runs your own commands in a database that it can throw away, and asks Postgres what every step read and wrote. That's how it knows which machines there are and which belts go where. You don't have to change your code, as long as it gets its connection from a setting.
 
-[A pipeline of your own code](docs/custom-code.md) says how. [Harbour Café](examples/harbour-cafe/README.md) is an example, from SQL Server by way of bronze and silver to views in `marts`. The gremlin's attacks and the launch pad only work for dbt projects so far. They're [next](docs/postgres.md).
+[A pipeline of your own code](docs/custom-code.md) says how. [Harbour Café](examples/harbour-cafe/README.md) is an example, from SQL Server by way of bronze and silver to views in `marts`. The gremlin attacks these pipelines as well: [this is how](docs/custom-code.md#attacks). The launch pad only works for dbt projects so far. It's [next](docs/postgres.md).
 
 ### What happens to your data
 

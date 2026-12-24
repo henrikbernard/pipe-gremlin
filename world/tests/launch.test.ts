@@ -8,7 +8,7 @@ const cargo = (node: string, change: Cargo["change"], more: Partial<Cargo> = {})
   arriving: null, leaving: null, added: [], gone: [], retyped: [], values: [], tiny: false, lost: [], ...more,
 });
 const pad = (stage: Stage, more: Partial<Pad> = {}): Pad => ({ ...EMPTY, stage, id: "1", target: "prod", ...more });
-const run = (done: number, total: number, more: Partial<Run> = {}): Run => ({ running: true, total, done, stopped: false, ms: 0, raid: null, now: null, ...more });
+const run = (done: number, total: number, more: Partial<Run> = {}): Run => ({ running: true, total, done, stopped: false, ms: 0, raid: null, raid_number: 0, now: null, ...more });
 
 describe("what a release changes", () => {
   it("gives the numbers from production and from the release", () => {

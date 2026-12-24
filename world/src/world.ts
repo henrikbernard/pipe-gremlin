@@ -13,7 +13,7 @@ import { Land } from "./scene/land";
 import { LaunchPad } from "./scene/pad";
 import { COLORS } from "./scene/palette";
 import { Engineer, Gremlin } from "./scene/people";
-import { rowsIn } from "./trial";
+import { rowsIn, unseenIn } from "./trial";
 import { h, isTyping } from "./ui/dom";
 
 const WALK = 8.5;
@@ -180,7 +180,8 @@ export class World {
 
   setStates(states: States, notes = this.notes): void {
     [this.states, this.notes] = [states, notes];
-    this.floor?.setStates(states, this.report);
+    const unseen = this.report && this.project ? unseenIn(this.project.nodes, this.report) : new Set<string>();
+    this.floor?.setStates(states, this.report, unseen);
     for (const [id, placed] of this.floor?.placed ?? []) {
       const label = this.labels.get(id)!;
       label.root.dataset.health = placed.health;
@@ -188,7 +189,7 @@ export class World {
       const fate = this.report?.nodes[id];
       label.root.classList.toggle("changes", notes.has(id) && !fate);
       const usual = notes.get(id) ?? (rows == null ? "" : rowsText(rows));
-      label.rows.textContent = fate ? rowsIn(fate) : placed.health === "working" ? "working" : usual;
+      label.rows.textContent = fate ? rowsIn(fate) : unseen.has(id) ? "can't tell" : placed.health === "working" ? "working" : usual;
     }
   }
   /** The gremlin says something and, if it's about a machine, runs over to it. */

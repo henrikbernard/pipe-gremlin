@@ -5,17 +5,11 @@ It's about pipelines without dbt. For example: a Python script copies tables fro
 | | |
 | --- | --- |
 | 1. **Build:** `gremlin.yml`, running the steps, checks, and the world | Works. [A pipeline of your own code](custom-code.md) says how |
-| 2. **Attack** | Planned |
+| 2. **Attack** | Works. [The same guide](custom-code.md#attacks) says how |
 | 3. **Release,** undo and the daily refresh | Planned |
 | 4. **dbt on Postgres,** and then packages such as `dbt_utils` | Planned |
 
-Everything below is a plan. The only part that's there already is `only: release` in `gremlin.yml`: Gremlin leaves such a step out.
-
-## Attacks
-
-Gremlin copies the throwaway database, breaks one raw table in the copy, and runs every step after the load again. Then it looks at what reached the marts, and whether a step or a check noticed. SQL Server isn't involved.
-
-The load step itself isn't attacked. What happens when a column disappears in SQL Server is only tested from the raw tables on.
+Everything below is about the parts that are still planned. One of them is there already: Gremlin leaves out a step with `only: release` in `gremlin.yml`.
 
 ## Releasing
 
@@ -30,8 +24,8 @@ Views that other people made on your tables keep working. If Gremlin can't do th
 
 ## What can go wrong
 
-- **Steps that do more than fill tables,** such as sending mail or calling another system. They'd really do that in every rehearsal and every attack. Steps with `only: release` run once, after the swap.
-- **Slow steps.** Every attack runs all steps after the load again. You can pick one table, set a time limit or skip the attacks.
+- **Steps that do more than fill tables,** such as sending mail or calling another system. They already do that in every run and every attack, and they would in every rehearsal. Steps with `only: release` run once, after the swap.
+- **Slow steps.** The attacks in a release run all steps after the load again, every time. There will be a time limit, and a way to skip them.
 - **Large tables.** A release copies them twice: out for the rehearsal and back in if they changed. That takes time and space.
 
 ## What was tried first

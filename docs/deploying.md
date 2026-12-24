@@ -16,7 +16,7 @@ You pick a target from `profiles.yml` by name, such as `prod`. Gremlin never gue
 
 1. **Rehearse.** Gremlin builds a copy of your project with the settings and the raw data of the target, in a temporary database. Production is open read-only. Incremental tables start from a copy of the ones in production, so they keep their history.
 2. **Attack.** The gremlin breaks copies of the raw tables in this release, for five minutes at most. You can skip this.
-3. **Look.** You see what would change: tables that are new, changed or the same, rows before and after, columns that come and go, some of the rows themselves, and the attacks that got through. Tables in the same place that aren't in the project are listed and left alone, as in dbt. In the world you can walk through the whole release.
+3. **Look.** You see what would change: tables that are new, changed or the same, rows before and after, columns that come and go, some of the rows themselves, and the attacks that got through. When nobody can tell what some attacks would do, it says so and names the first three for each table. Tables in the same place that aren't in the project are listed and left alone, as in dbt. In the world you can walk through the whole release.
 4. **Confirm.** You type the name of the target.
 5. **Swap.** Gremlin saves the current tables, then replaces all of them in one transaction. Whoever reads production sees the old version or the new one, never a mix.
 

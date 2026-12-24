@@ -1,7 +1,7 @@
 //! What there is to see in a factory, and what goes on in there, whatever makes its tables.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -20,7 +20,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use crate::{
-    attack::{self, Attack, Details, Report},
+    attack::{self, Attack, Details, Outcome, Report, Verdict},
     project::{Node, Project},
     warehouse::{Rows, lock},
 };
@@ -91,6 +91,8 @@ pub struct RunState {
     pub ms: u64,
     /// The raw table that the gremlin is attacking. None for a normal run.
     pub raid: Option<String>,
+    /// The number that everything has that it finds out this time.
+    pub raid_number: u64,
     /// The step that's running, in a pipeline of someone's own code.
     pub now: Option<String>,
 }
@@ -143,7 +145,7 @@ impl Shifts {
     pub fn start(&self, release: bool) -> Result<Arc<Shift>> {
         let mut roster = lock(&self.0);
         match &roster.job {
-            _ if roster.closed => bail!("Gremlin is closing"),
+            _ if roster.closed => return Err(anyhow!(Stopped).context("Gremlin is closing")),
             Some(Busy { release: true, .. }) => bail!("Gremlin is busy with a release"),
             Some(_) => bail!("The factory is already running"),
             None => {}
@@ -235,12 +237,62 @@ impl Drop for Shift {
     }
 }
 
-/// What the attacks on one raw table showed.
+/// An attack that was carried out, although nobody can say what came of it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Unclear {
+    #[serde(flatten)]
+    pub attack: Attack,
+    pub why: String,
+    /// Another number for every time the gremlin was let loose, as in a report.
+    pub raid: u64,
+}
+
+/// What the attacks on one raw table showed. What an earlier raid found stays until there's something new about the same
+/// attack.
 #[derive(Default)]
 pub(crate) struct Trials {
     /// In the order in which they are listed.
     pub found: Vec<(Report, Details)>,
+    pub unclear: Vec<Unclear>,
     pub notes: Vec<String>,
+    /// Whether nothing changed, whatever the gremlin did. That says nothing about the checks.
+    pub quiet: bool,
+}
+
+impl Trials {
+    fn forget(&mut self, attack: &str) {
+        self.found.retain(|(old, _)| old.attack.id != attack);
+        self.unclear.retain(|old| old.attack.id != attack);
+    }
+
+    /// Nobody knows what this attack does after all.
+    pub fn doubt(&mut self, attack: &Attack, why: String, raid: u64) {
+        self.forget(&attack.id);
+        self.unclear.push(Unclear { attack: attack.clone(), why, raid });
+    }
+
+    /// Goes over an attack once more, now that it's clearer what also happens without the gremlin. `why` is there when
+    /// nobody can judge it after all.
+    pub fn revise(&mut self, attack: &Attack, raid: u64, verdict: Verdict, why: Option<String>, surprises: &BTreeSet<String>) {
+        let mine = |(report, _): &(Report, Details)| report.raid == raid && report.attack.id == attack.id;
+        let Some(i) = self.found.iter().position(mine) else { return };
+        if let Some(why) = why {
+            return self.doubt(attack, why, raid);
+        }
+        let (report, details) = &mut self.found[i];
+        details.revise(&report.verdict, &verdict, surprises);
+        report.verdict = verdict;
+    }
+
+    /// Whether each of these did nothing to this version of the project, although there was something to break.
+    pub fn is_quiet(&self, attacks: &[Attack], basis: &str) -> bool {
+        let report = |attack: &Attack| self.found.iter().map(|(report, _)| report).find(|r| r.attack.id == attack.id && r.basis == basis);
+        let reports: Option<Vec<&Report>> = attacks.iter().map(report).collect();
+        reports.is_some_and(|all| {
+            all.iter().all(|report| report.verdict.outcome == Outcome::Harmless && report.verdict.far.is_empty())
+                && all.iter().any(|report| !report.verdict.nodes.is_empty())
+        })
+    }
 }
 
 /// Everyone who follows along, in the browser or in the terminal.
@@ -261,7 +313,8 @@ pub trait Factory: Deref<Target = Floor> + Send + Sync {
     /// Picks up edits made on disk. Returns false when a run is still using the old version.
     fn reload(&self) -> Result<bool>;
     fn plan_run(self: Arc<Self>, request: &RunRequest) -> Result<Job>;
-    fn plan_attack(self: Arc<Self>, request: &RaidRequest) -> Result<Job>;
+    /// After this moment, it doesn't start with another attack.
+    fn plan_attack(self: Arc<Self>, request: &RaidRequest, until: Option<Instant>) -> Result<Job>;
     fn code(&self, id: &str) -> Result<Vec<Code>>;
     /// What the programs that make it said.
     fn output(&self, _: &str) -> Result<Vec<Code>> {
@@ -346,7 +399,7 @@ impl Floor {
             let basis = attack::basis(project, id);
             let reports: Vec<Report> =
                 trials.found.iter().map(|(report, _)| Report { outdated: report.basis != basis, ..report.clone() }).collect();
-            (id.clone(), json!({"reports": reports, "notes": trials.notes}))
+            (id.clone(), json!({"reports": reports, "unclear": trials.unclear, "notes": trials.notes}))
         });
         serde_json::Value::Object(all.collect())
     }
@@ -404,9 +457,30 @@ impl Floor {
         let trials = trials.entry(report.node.clone()).or_default();
         let event = json!({"type": "attack", "report": report, "notes": notes});
         trials.notes = notes;
-        trials.found.retain(|(old, _)| old.attack.id != report.attack.id);
+        trials.forget(&report.attack.id);
         trials.found.push((report, details));
         self.publish(event);
+    }
+
+    /// The same for an attack that nobody can judge.
+    pub fn unsure(&self, node: &str, attack: &Attack, why: String, raid: u64, notes: Vec<String>) {
+        {
+            let mut trials = lock(&self.trials);
+            let trials = trials.entry(node.into()).or_default();
+            trials.doubt(attack, why, raid);
+            trials.notes = notes;
+        }
+        self.publish(self.snapshot());
+    }
+
+    /// The attacks on this table that nobody can judge.
+    pub fn unclear(&self, id: &str) -> Vec<Unclear> {
+        lock(&self.trials).get(id).map(|trials| trials.unclear.clone()).unwrap_or_default()
+    }
+
+    /// Whether nothing changed after this table, whatever the gremlin did.
+    pub fn is_quiet(&self, id: &str) -> bool {
+        lock(&self.trials).get(id).is_some_and(|trials| trials.quiet)
     }
 
     pub fn reports(&self, id: &str) -> (Vec<Report>, Vec<String>) {

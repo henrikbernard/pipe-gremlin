@@ -7,7 +7,7 @@ import { api, enter, listen, type Factory, type Pad, type Report, type Run, type
 import { count } from "./flow";
 import { healthOf, isOwnCode, problems, remark, type Remark } from "./health";
 import { EMPTY, LAUNCH_PAD, lastText, padHealth, padRemark, platesOf, rocketOn, STAGE_TEXT, waitingText, working } from "./launch";
-import { attackable, openAttacks, raidRemark, rawFor, verdictText } from "./trial";
+import { attackable, openAttacks, raidOf, raidRemark, rawFor, verdictText } from "./trial";
 import { loadArt } from "./scene/assets";
 import { h, isTyping } from "./ui/dom";
 import { Finder } from "./ui/finder";
@@ -27,8 +27,8 @@ let pad: Pad = EMPTY;
 let inRelease = false;
 /** Whether you just asked for a release. Whoever does that wants to see it. */
 let expecting = false;
-/** What the gremlin has tried since it was let loose. */
-let tried = new Set<string>();
+/** Whether another version of the files can solve the trouble on screen. */
+let solvable = false;
 /** The attack that you're looking at on the floor. */
 let watched: { node: string; attack: string } | null = null;
 let near: string | null = null;
@@ -59,7 +59,7 @@ const keys = h("p", { class: "keys" },
 
 const panel = new Panel({
   onRun: (node, options) => start({ node, ...options }),
-  onAttack: (node, attacks) => begin(() => api.attack(node, attacks)),
+  onAttack: (node, attacks) => begin(() => api.attack(node, attacks), true),
   onWatch: (node, attack) => watch({ node, attack }),
   onTravel: (id) => {
     world.travel(id);
@@ -188,14 +188,15 @@ function releaseRemark(index = turn): Remark {
   return { text: `This can't go to ${pad.target}. ${text}`, node: node && inRelease ? node : LAUNCH_PAD };
 }
 
-const start = (options: Parameters<typeof api.run>[0]) => begin(() => api.run(options));
+const start = (options: Parameters<typeof api.run>[0]) => begin(() => api.run(options), true);
 
-async function begin(what: () => Promise<unknown>): Promise<void> {
+/** `inFiles` says whether a change in the project's files can solve what goes wrong here. */
+async function begin(what: () => Promise<unknown>, inFiles = false): Promise<void> {
   hideTrouble();
   try {
     await what();
   } catch (error) {
-    showTrouble((error as Error).message);
+    showTrouble((error as Error).message, inFiles);
   }
 }
 
@@ -230,9 +231,11 @@ function loose(id: string | null): void {
   const here = floor();
   if (!here || busy()) return;
   const node = here.project.nodes.find((n) => n.id === id);
-  if (node && attackable(here.project, node)) return known(node.id) || seesRelease() ? lookInside(node.id, "Attacks") : void begin(() => api.attack(node.id));
+  const own = isOwnCode(here.project);
+  // Someone's own code really runs, so they first get to read what that means.
+  if (node && attackable(here.project, node)) return known(node.id) || seesRelease() || own ? lookInside(node.id, "Attacks") : void begin(() => api.attack(node.id), true);
   const raw = rawFor(here.project, id);
-  world.say(raw ? { node: raw.id, text: `I only break raw data, like ${raw.name}. Come along!` } : { text: isOwnCode(here.project) ? "I can't break a pipeline of your own code yet. I'm working on it." : "There's no raw data here that I could break a copy of." });
+  world.say(raw ? { node: raw.id, text: `I only break raw data, like ${raw.name}. Come along!` } : { text: own ? 'I only break raw data: what the steps with "from" in gremlin.yml bring in, and what\'s only made once. After a run, I know which tables that is.' : "There's no raw data here that I could break a copy of." });
 }
 
 function watch(what: { node: string; attack: string } | null): void {
@@ -241,7 +244,7 @@ function watch(what: { node: string; attack: string } | null): void {
   if (!what || !report) return;
   closePanels();
   world.travel(what.node);
-  world.say({ node: report.reached[0] ?? report.alarms[0]?.node ?? what.node, text: verdictText(floor()!.project, report) });
+  world.say({ node: report.reached[0] ?? report.alarms[0]?.node ?? report.far[0] ?? what.node, text: verdictText(floor()!.project, report) });
 }
 
 /** Puts what you're watching on the floor, or takes it off again when it's gone. The banner always says
@@ -288,7 +291,8 @@ async function stop(): Promise<void> {
   runButton.disabled = false;
 }
 
-function showTrouble(message: string): void {
+function showTrouble(message: string, inFiles: boolean): void {
+  solvable = inFiles;
   trouble.replaceChildren(h("span", {}, message), h("button", { class: "plain", "aria-label": "Close message", onclick: hideTrouble }, "✕"));
   trouble.hidden = false;
 }
@@ -304,7 +308,7 @@ function drawPrompt(): void {
   if (prompts.hidden) return;
   const parts = [h("button", { class: "prompt", onclick: () => lookInside(near!) }, h("kbd", {}, "E"), node ? `Look inside ${node.name}` : "Open the launch pad")];
   if (node && attackable(here!.project, node) && !busy() && (known(node.id) || !seesRelease())) {
-    parts.push(h("button", { class: "prompt mischief", onclick: () => loose(node.id) }, h("kbd", {}, "X"), known(node.id) ? "What got through" : "Break a copy"));
+    parts.push(h("button", { class: "prompt mischief", onclick: () => loose(node.id) }, h("kbd", {}, "X"), known(node.id) ? "What got through" : isOwnCode(here!.project) ? "Ways to break it" : "Break a copy"));
   }
   swap(prompts, ...parts);
 }
@@ -395,7 +399,8 @@ enter()
   .catch((error: Error) => refused(error.message));
 
 function onEvent(event: ServerEvent): void {
-  if (event.type === "trouble") return showTrouble(event.message);
+  if (event.type === "trouble") return showTrouble(event.message, event.files ?? false);
+  if (event.type === "files") return solvable ? hideTrouble() : undefined;
   if (event.type === "all") {
     const first = workshop === null;
     changeFloor(() => {
@@ -419,9 +424,9 @@ function onEvent(event: ServerEvent): void {
   else if (event.type === "node") factory.states = { ...factory.states, [event.id]: event.state };
   else {
     const { report, notes } = event;
-    const others = (factory.trials[report.node]?.reports ?? []).filter((r) => r.id !== report.id);
-    factory.trials = { ...factory.trials, [report.node]: { reports: [...others, report], notes } };
-    if (!event.release) tried.add(report.id);
+    const { reports = [], unclear = [] } = factory.trials[report.node] ?? {};
+    const other = ({ id }: { id: string }) => id !== report.id;
+    factory.trials = { ...factory.trials, [report.node]: { reports: [...reports.filter(other), report], unclear: unclear.filter(other), notes } };
   }
   scheduleStates();
 }
@@ -434,13 +439,12 @@ function onWorkshop(now: Factory): void {
   const edited = before && !finished && !run.running;
   const started = !before?.run.running && run.running;
   drawFloor();
-  if (edited) hideTrouble();
-  if (started) tried = new Set();
+  if (started) hideTrouble();
   // It only talks about what you see.
   if (seesRelease()) return;
   if (started) world.say(run.raid ? { node: run.raid, text: "Watch this." } : { text: "Here we go." }, 2.5);
   else if (finished && run.stopped) world.say({ text: run.raid ? "Stopped. The broken copy is gone." : "Stopped. Nothing half-built was left behind." });
-  else if (finished && run.raid) world.say(raidRemark(project, run.raid, (trials[run.raid]?.reports ?? []).filter((r) => tried.has(r.id))));
+  else if (finished && run.raid) world.say(raidRemark(project, run.raid, raidOf(trials[run.raid], run.raid_number)));
   else if (!before || finished || edited) {
     turn = 1;
     world.say(remark(project, states, run), before ? 8 : 14);

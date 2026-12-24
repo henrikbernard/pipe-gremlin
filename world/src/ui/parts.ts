@@ -3,7 +3,8 @@ import type { Rows } from "../api";
 import { h } from "./dom";
 
 export function rowTable(rows: Rows, caption: string, marked?: string | null): HTMLElement {
-  const numeric = rows.columns.map((c) => /INT|DECIMAL|DOUBLE|FLOAT|NUMERIC/.test(c.type) && !c.type.includes("["));
+  // DuckDB writes its types in capitals, and Postgres doesn't.
+  const numeric = rows.columns.map((c) => /INT|DECIMAL|DOUBLE|FLOAT|NUMERIC|^(smallint|integer|bigint|numeric|real|double precision|money)/.test(c.type) && !c.type.includes("["));
   const style = (i: number) => [numeric[i] ? "number" : "", rows.columns[i]!.name === marked ? "marked" : ""].filter(Boolean).join(" ") || null;
   return h("div", { class: "rows" },
     caption ? h("p", { class: "hint" }, caption) : null,

@@ -222,6 +222,9 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
 [data-outcome="too_late"] .fold-head strong { color: var(--warn); }
 [data-outcome="caught"] .dot { background: var(--good); }
 [data-outcome="caught"] .fold-head strong { color: var(--good); }
+[data-outcome="unclear"] .dot { background: none; border: 2px solid var(--warn); }
+[data-outcome="unclear"] .fold-head strong { color: var(--warn); }
+.last-time .dot, .last-time .fold-head strong { opacity: 0.6; }
 [data-outcome="harmless"] .dot { background: none; border: 2px solid #8f998f; }
 
 /* The launch pad */

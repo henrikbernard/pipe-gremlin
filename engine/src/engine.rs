@@ -366,12 +366,8 @@ impl Engine {
         let target = &raid.plan.project.nodes[raid.target].id;
         // Two runs on good data come first, and one may follow at the end.
         let total = raid.attacks.len() + 2;
-        *lock(&self.run) = RunState { running: true, total, raid: Some(target.clone()), ..RunState::default() };
-        {
-            let mut trials = lock(&self.trials);
-            let trials = trials.entry(target.clone()).or_default();
-            trials.found.retain(|(report, _)| !raid.attacks.iter().any(|a| a.id == report.attack.id));
-        }
+        *lock(&self.run) = RunState { running: true, total, raid: Some(target.clone()), raid_number: raid.number, ..RunState::default() };
+        lock(&self.trials).entry(target.clone()).or_default();
         self.publish(self.snapshot());
         let result = guarded(|| self.attack_all(&raid));
         let run = self.finish(raid.plan.shift, started);
@@ -408,11 +404,22 @@ impl Engine {
         self.step_done();
         let after: Vec<usize> = plan.nodes.iter().copied().filter(|i| *i != raid.target).collect();
         let machines = after.iter().filter(|i| project.nodes[**i].kind != Kind::Exposure).count();
-        if machines > 0 && first.broken(project, &after).len() == machines {
-            bail!("Nothing after {} works yet, so there's nothing to break. Run the factory and fix it first.", target.name);
-        }
+        let something_works = |round: &Round| -> Result<()> {
+            if machines > 0 && round.broken(project, &after).len() == machines {
+                bail!("Nothing after {} works yet, so there's nothing to break. Run the factory and fix it first.", target.name);
+            }
+            Ok(())
+        };
+        something_works(&first)?;
         arena.keep_as_control()?;
         let Some(mut control) = play(&mut conns, &good(&base), &Restless::default())? else { return Ok(()) };
+        // Otherwise it would look as if nothing after that ever works.
+        if let Some(alarm) = control.bad_luck(&first).or(first.bad_luck(&control)) {
+            bail!(
+                "Something goes wrong now and then, also without the gremlin, so nobody can tell what an attack does.{}",
+                attack::reason(project, alarm)
+            );
+        }
         let mut restless = Restless::default();
         let moving = restless.learn(&first, &control);
         restless.settle();
@@ -429,6 +436,7 @@ impl Engine {
         }
         restless.learn(&again, &control);
         control.also(first);
+        something_works(&control)?;
         self.step_done();
         let notes = |control: &Round, restless: &Restless, left: usize| {
             let (broken, red) = (control.broken(project, &after), control.always_red(project));
@@ -444,14 +452,14 @@ impl Engine {
                 .then(|| format!("Left out, because it doesn't work without the gremlin either: {}.", broken.join(", ")));
             let red = (!red.is_empty())
                 .then(|| format!("Already failing on the good data, so these can't notice anything new: {}.", red.join(", ")));
-            let late = (left > 0).then(|| format!("There was no time for {left} more attacks."));
+            let late = (left > 0).then(|| format!("There was no time for {left} more attack{}.", if left == 1 { "" } else { "s" }));
             from_scratch.into_iter().chain(left_out).chain(red).chain(restless.notes(project)).chain(late).collect::<Vec<_>>()
         };
         let judge = |control: &Round, restless: &Restless, round: &Round| {
             let verdict = attack::judge(project, &target.id, control, restless, round);
-            // Everything is checked before a release goes out, so one red light is enough to keep it in.
+            // Everything is checked before a release goes out, so one red light is enough to keep it in, wherever it got to.
             let caught = self.production.is_some() && verdict.alarms.iter().any(|alarm| alarm.stops);
-            if caught { Verdict { outcome: Outcome::Caught, ..verdict } } else { verdict }
+            if caught { Verdict { outcome: Outcome::Caught, doubt: None, ..verdict } } else { verdict }
         };
         let (mut rounds, mut left) = (Vec::new(), 0);
         for (index, attack) in raid.attacks.iter().enumerate() {
@@ -468,10 +476,12 @@ impl Engine {
             if plan.shift.cancelled() {
                 return Ok(());
             }
-            let verdict = match &round {
-                Some(round) => judge(&control, &restless, round),
-                None => Verdict { outcome: Outcome::Harmless, alarms: Vec::new(), nodes: BTreeMap::new(), reached: Vec::new() },
-            };
+            let mut verdict = round.as_ref().map_or_else(Verdict::nothing, |round| judge(&control, &restless, round));
+            if let Some(why) = verdict.doubt.take() {
+                self.unsure(&target.id, attack, why, raid.number, notes(&control, &restless, 0));
+                self.step_done();
+                continue;
+            }
             let report = Report {
                 node: target.id.clone(),
                 attack: attack.clone(),
@@ -497,18 +507,19 @@ impl Engine {
         if !lock(&self.trials)[&target.id].found.iter().any(|(r, _)| suspects(r)) {
             return Ok(());
         }
-        let Some(last) = play(&mut conns, &good(&base), &restless)? else { return Ok(()) };
+        let Some(mut last) = play(&mut conns, &good(&base), &restless)? else { return Ok(()) };
+        let unlucky = last.bad_luck(&control).map(|alarm| attack::reason(project, alarm));
+        last.fill_in(&control);
         let surprises = restless.learn(&control, &last);
         if control.also(last) || !surprises.is_empty() {
             let mut trials = lock(&self.trials);
             let trials = trials.entry(target.id.clone()).or_default();
             trials.notes = notes(&control, &restless, left);
+            trials.notes.extend(unlucky.map(|why| format!("Something goes wrong now and then, also without the gremlin.{why}")));
             for (attack, round) in rounds {
-                if let Some((report, details)) = trials.found.iter_mut().find(|(r, _)| r.attack.id == attack.id) {
-                    let verdict = judge(&control, &restless, &round);
-                    details.revise(&report.verdict, &verdict, &surprises);
-                    report.verdict = verdict;
-                }
+                let mut verdict = judge(&control, &restless, &round);
+                let why = verdict.doubt.take();
+                trials.revise(attack, raid.number, verdict, why, &surprises);
             }
         }
         Ok(())
@@ -530,8 +541,7 @@ impl Engine {
                 let (look, bad) = match built {
                     Some(Ok(_)) => (Look { built: true, digest: read(conn, node, restless), ..Look::default() }, None),
                     Some(Err(why)) => {
-                        let alarm =
-                            Alarm { node: node.id.clone(), check: None, stops: true, failures: None, message: Some(why.to_string()) };
+                        let alarm = Alarm { node: node.id.clone(), stops: true, message: Some(why.to_string()), ..Alarm::default() };
                         lock(&round).alarms.push(alarm);
                         (leave(conn, node, restless), Some(node.name.clone()))
                     }
@@ -541,10 +551,11 @@ impl Engine {
                 bad
             }
             Unit::Check(n, c) => {
+                let (node, check) = (&project.nodes[n], &project.nodes[n].checks[c]);
                 if blocked.is_some() {
+                    lock(&round).waiting.insert((node.id.clone(), check.id.clone()));
                     return blocked;
                 }
-                let (node, check) = (&project.nodes[n], &project.nodes[n].checks[c]);
                 let result = match &check.sql {
                     Ok(sql) => guarded(|| warehouse::failures(conn, sql)).map_err(|e| e.to_string()),
                     Err(why) => Err(why.clone()),
@@ -555,7 +566,8 @@ impl Engine {
                     Ok(n) => (Some(n), None),
                     Err(why) => (None, Some(why)),
                 };
-                lock(&round).alarms.push(Alarm { node: node.id.clone(), check: Some(check.id.clone()), stops, failures, message });
+                let alarm = Alarm { node: node.id.clone(), check: Some(check.id.clone()), stops, failures, message, ..Alarm::default() };
+                lock(&round).alarms.push(alarm);
                 stops.then(|| node.name.clone())
             }
         });
@@ -589,8 +601,8 @@ impl Factory for Engine {
         Ok(Box::new(move || self.execute(plan)))
     }
 
-    fn plan_attack(self: Arc<Self>, request: &RaidRequest) -> Result<Job> {
-        let raid = self.plan_raid(request)?;
+    fn plan_attack(self: Arc<Self>, request: &RaidRequest, until: Option<Instant>) -> Result<Job> {
+        let raid = self.plan_raid_in(self.shifts.start(false)?, request, until)?;
         Ok(Box::new(move || self.execute_raid(raid)))
     }
 

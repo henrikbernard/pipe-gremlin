@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -21,12 +21,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::{
-    attack::Attack,
+    attack::{self, Alarm, Attack},
     engine::stops,
+    files::{Ledger, Library, Mark, Moments, News},
     floor::{
-        CheckState, CheckStatus, Code, Factory, Floor, Job, NodeState, RaidRequest, RunRequest, RunState, Shift, Shifts, Status, guarded,
-        now,
+        CheckState, CheckStatus, Code, Factory, Floor, Halt, Job, NodeState, RaidRequest, RunRequest, RunState, Shift, Shifts, Status,
+        guarded, now,
     },
+    lineage::Said,
     pipeline::{NOWHERE, Pipeline, Secrets, Settings, Step, Trace, Traces},
     postgres::{self, Catalog, Name, Own},
     process::{self, Output},
@@ -35,13 +37,19 @@ use crate::{
     warehouse::{Rows, lock, own_folder},
 };
 
+mod advice;
+mod raid;
+
 const WORKERS: usize = 4;
 /// A server needs a moment to notice that a program is gone.
 const SETTLE: Duration = Duration::from_secs(5);
+/// The same when someone stopped it, and waits for that.
+const HURRY: Duration = Duration::from_millis(200);
 /// This many of the last lines of a command are shown when it fails.
 const LAST_LINES: usize = 30;
 
 /// The pipeline as it was described the last time that we looked, and where it's built.
+#[derive(Clone)]
 struct Setup {
     pipeline: Pipeline,
     settings: Settings,
@@ -56,6 +64,17 @@ struct Notebook {
     word: String,
     traces: Traces,
     states: BTreeMap<String, NodeState>,
+    /// Which step wrote in which file. That stays true when the database is gone.
+    #[serde(default)]
+    files: Ledger,
+}
+
+impl Notebook {
+    /// For a new database, or for none at all. Returns what was known about the last one.
+    fn start_over(&mut self, word: String) -> Traces {
+        let files = std::mem::take(&mut self.files);
+        std::mem::replace(self, Self { word, files, ..Self::default() }).traces
+    }
 }
 
 /// What was there before everything started from scratch. It's still shown until something new takes its place.
@@ -87,6 +106,12 @@ impl Plan {
     pub fn names(&self) -> HashSet<String> {
         self.steps().iter().map(|step| step.name.clone()).collect()
     }
+
+    /// Whether this step can still get a turn, although nobody planned that. One that only runs in a new database can't.
+    fn can_wake(&self, at: usize, todo: &[usize]) -> bool {
+        let step = &self.setup.pipeline.steps[at];
+        self.whole && step.from.is_some() && !step.once && !step.only_release && !todo.contains(&at)
+    }
 }
 
 pub struct Runner {
@@ -94,10 +119,13 @@ pub struct Runner {
     folder: PathBuf,
     setup: Mutex<Arc<Setup>>,
     notebook: Mutex<Notebook>,
+    library: Mutex<Library>,
     /// What's in the database, as far as we know.
     catalog: Mutex<Arc<Catalog>>,
     /// What every step said, and the passwords that could be in there.
     outputs: Mutex<BTreeMap<String, (Output, Secrets)>>,
+    /// How often the gremlin was let loose.
+    raids: AtomicU64,
     /// Keeps a second Gremlin out for as long as this exists.
     _door: File,
 }
@@ -112,14 +140,137 @@ impl Deref for Runner {
 
 impl Setup {
     /// Goes on with the same connections if they still lead to the same place.
-    fn read(root: &Path, last: Option<&Setup>) -> Result<Self> {
+    fn read(root: &Path, library: &mut Library, last: Option<&Setup>) -> Result<Self> {
         let settings = Settings::read(root);
-        let pipeline = Pipeline::load(root, &settings)?;
+        let pipeline = Pipeline::load(root, &settings, library)?;
         let server = pipeline.server(&settings)?;
         let name = database_name(root, &pipeline.name);
         let same = last.map(|last| &last.own).filter(|own| own.name == name && own.server().is_same(&server));
         let own = same.cloned().unwrap_or_else(|| Arc::new(Own::new(server, &name)));
         Ok(Self { secrets: settings.secrets(&pipeline), pipeline, settings, own })
+    }
+}
+
+/// A step that's about to run.
+struct Turn<'a> {
+    setup: &'a Setup,
+    /// The place of the step in the pipeline.
+    at: usize,
+    output: &'a Output,
+    shift: &'a Shift,
+    limit: Option<Duration>,
+}
+
+/// What came of running a step.
+struct Act {
+    /// The version of it that ran.
+    step: Step,
+    secrets: Secrets,
+    /// What went wrong, if anything did.
+    failed: Option<String>,
+    /// Whether that's because Gremlin stopped it.
+    late: bool,
+    ms: u64,
+    /// How often Postgres took something back.
+    undone: i64,
+    after: Arc<Catalog>,
+    change: Change,
+    /// Everything that looks different now, also by way of a view.
+    touched: BTreeSet<Name>,
+    /// The files that it wrote in.
+    marks: BTreeMap<String, Mark>,
+    /// What was in the files that it used.
+    files: BTreeMap<String, String>,
+}
+
+impl Runner {
+    /// The pipeline with the files and the settings as they are at this moment. What the steps are told to do stays the same.
+    fn now(&self, setup: &Setup) -> Setup {
+        let (mut pipeline, settings) = (setup.pipeline.clone(), setup.settings.again(&self.root));
+        pipeline.look(&mut lock(&self.library));
+        let notebook = lock(&self.notebook);
+        pipeline.compare(&self.root, &notebook.traces, &notebook.files);
+        Setup { secrets: setup.secrets.and(&settings.secrets(&pipeline)), pipeline, settings, own: setup.own.clone() }
+    }
+
+    /// Runs a step in the database of this crew, and finds out what it did there. Someone can have saved a file since this
+    /// began, and what's in there now is what runs. So that's what has to be safe, and `ready` can still say no to it.
+    fn act(&self, turn: &Turn, crew: &mut Crew, ready: impl FnOnce(&Setup, &Step) -> Result<()>) -> Result<Act> {
+        let (own, shift) = (crew.own, turn.shift);
+        let before = own.catalog(&mut crew.clients[0])?;
+        let undone = postgres::undone(&mut crew.clients[0])?;
+        // Nothing that takes time comes between this and the command.
+        let mut now = self.now(turn.setup);
+        now.pipeline.guard(turn.at, &now.settings);
+        let step = &now.pipeline.steps[turn.at];
+        ready(&now, step)?;
+        let started = Instant::now();
+        let failed = now.launch(&self.root, step, own, turn);
+        let time = started.elapsed();
+        let (ms, late) = (time.as_millis() as u64, failed.is_some() && turn.limit.is_some_and(|limit| time >= limit));
+        let (marks, files) = self.learn(&now.pipeline, turn.at, failed.is_none() && !shift.cancelled());
+        // Its last connections can take a moment to go. Anything that stays doesn't belong to the step any more.
+        if !own.settle(&mut crew.clients[0], if shift.cancelled() { HURRY } else { SETTLE })? {
+            own.evict(&mut crew.clients[0])?;
+            own.settle(&mut crew.clients[0], SETTLE)?;
+        }
+        // Nobody interrupts this part, because otherwise nobody would know what the step did.
+        let undone = postgres::undone(&mut crew.clients[0])? - undone;
+        let after = Arc::new(own.catalog(&mut crew.clients[0])?);
+        let change = compare(&before, &after);
+        if !change.gone.is_empty() || change.written.iter().any(|name| after[name].definition.is_some()) {
+            crew.used.clear();
+        }
+        let touched = with_views(&change.written, &after);
+        Ok(Act { step: step.clone(), secrets: now.secrets, failed, late, ms, undone, after, change, touched, marks, files })
+    }
+
+    /// Writes down which files a step wrote in. From now on, those are no reason to think that someone changed something. The
+    /// other answer is what it had to work with.
+    fn learn(&self, before: &Pipeline, at: usize, done: bool) -> (BTreeMap<String, Mark>, BTreeMap<String, String>) {
+        let after = lock(&self.library).find(before.steps.iter().map(|step| step.run.as_str()));
+        let moments = Moments {
+            before: before.steps.iter().map(|step| step.files.as_slice()).collect(),
+            after: after.iter().map(Vec::as_slice).collect(),
+            at,
+        };
+        let notebook = &mut *lock(&self.notebook);
+        let marks = notebook.files.add(&self.root, &before.steps[at].name, done, &moments);
+        let tries = notebook.traces.values().flat_map(|trace| [Some(trace), trace.half.as_deref()]).flatten();
+        let used: HashSet<&String> = tries.flat_map(|trace| trace.files.keys()).collect();
+        let there: HashSet<String> = after.iter().flatten().map(|file| file.name()).collect();
+        notebook.files.keep(|name| there.contains(name) || used.contains(&name.to_string()));
+        let files = notebook.files.basis(&moments);
+        (marks, files)
+    }
+}
+
+impl Setup {
+    /// Runs the command. The answer says what went wrong, if anything did.
+    fn launch(&self, root: &Path, step: &Step, own: &Own, turn: &Turn) -> Option<String> {
+        if let Some(why) = &step.danger {
+            return Some(why.clone());
+        }
+        let Self { pipeline, settings, .. } = self;
+        let around = pipeline.surroundings(step, settings, own.server(), &own.name);
+        let ending = match process::run(&step.run, root, &around, turn.output, turn.shift, turn.limit) {
+            Ok(ending) => ending?,
+            Err(error) => format!("{error:#}"),
+        };
+        let last = turn.output.end(LAST_LINES);
+        let hint = if last.contains(NOWHERE) {
+            let closed = pipeline.closed(step, settings);
+            match closed.first() {
+                Some(name) => format!(
+                    "\nIt wanted to go to a Postgres that Gremlin keeps out of reach ({}). If it only gets data there, add \"uses: {name}\" to this step in gremlin.yml.",
+                    closed.join(", ")
+                ),
+                None => "\nIt wanted to go to a target, and Gremlin keeps those out of reach.".into(),
+            }
+        } else {
+            String::new()
+        };
+        Some(if last.is_empty() { ending } else { format!("{last}\n{ending}{hint}") })
     }
 }
 
@@ -161,7 +312,7 @@ fn compare(before: &Catalog, after: &Catalog) -> Change {
 fn with_views(names: &BTreeSet<Name>, catalog: &Catalog) -> BTreeSet<Name> {
     let mut all = names.clone();
     loop {
-        let more = catalog.iter().filter(|(_, thing)| thing.definition.is_some() && !thing.stored);
+        let more = catalog.iter().filter(|(_, thing)| !thing.has_rows());
         let more = more.filter(|(name, thing)| !all.contains(*name) && !thing.reads.is_disjoint(&all));
         let more: Vec<Name> = more.map(|(name, _)| name.clone()).collect();
         if more.is_empty() {
@@ -199,6 +350,21 @@ fn spread<T: Sync, R: Send>(clients: &mut [Client], all: &[T], work: impl Fn(&mu
 
 fn as_query(sql: &str) -> String {
     format!("({sql}\n) AS failures")
+}
+
+/// How many rows a check finds, or why it can't look.
+fn ask(client: &mut Client, own: &Own, check: &Check, secrets: &Secrets, limit: Option<Duration>) -> Result<u64, String> {
+    let sql = check.sql.as_deref().map_err(|why| anyhow!(why.clone()));
+    let result = sql.and_then(|sql| postgres::reading(client, &own.reads, limit, |t| postgres::count(t, &as_query(sql))));
+    result.map_err(|why| secrets.hide(&format!("{why:#}")))
+}
+
+/// Whether one of the steps that are still to come writes in this table, as far as we know.
+fn comes<'a>(later: &[&Step], trace: impl Fn(&str) -> Option<&'a Trace>, name: &Name) -> bool {
+    later.iter().any(|step| match trace(&step.name) {
+        Some(trace) if trace.fingerprint == step.fingerprint => trace.writes.contains(name),
+        trace => trace.is_some_and(|trace| trace.writes.contains(name)) || step.may_write(name),
+    })
 }
 
 /// Which steps a request is about, and whether it takes a new database.
@@ -251,8 +417,14 @@ impl Runner {
             Err(TryLockError::WouldBlock) => bail!("Another Gremlin already has this project open. Close it first."),
             Err(TryLockError::Error(error)) => return Err(error).context("Can't lock this project"),
         }
-        let setup = Setup::read(&root, None)?;
+        let mut library = Library::new(&root);
+        let mut setup = Setup::read(&root, &mut library, None)?;
         let (notebook, catalog) = recall(&folder, &setup.own)?;
+        setup.pipeline.compare(&root, &notebook.traces, &notebook.files);
+        if !notebook.word.is_empty() {
+            // From a raid that was cut short. If this doesn't work now, the next raid tries it again.
+            let _ = setup.own.sweep(&notebook.word);
+        }
         let project = setup.pipeline.draw(&catalog, &notebook.traces);
         let floor = Floor::new(root, false, project, notebook.states.clone(), Shifts::default(), broadcast::channel(4096).0);
         let runner = Self {
@@ -260,8 +432,10 @@ impl Runner {
             folder,
             setup: Mutex::new(Arc::new(setup)),
             notebook: Mutex::new(notebook),
+            library: Mutex::new(library),
             catalog: Mutex::new(Arc::new(catalog)),
             outputs: Mutex::default(),
+            raids: AtomicU64::default(),
             _door: door,
         };
         runner.flag_errors();
@@ -275,14 +449,18 @@ impl Runner {
     /// Looks at the files again. Only while nothing is running.
     fn refresh(&self) -> Result<()> {
         let last = self.setup();
-        let setup = Setup::read(&self.root, Some(&last))?;
+        let mut setup = Setup::read(&self.root, &mut lock(&self.library), Some(&last))?;
         if !Arc::ptr_eq(&setup.own, &last.own) {
             let (notebook, catalog) = recall(&self.folder, &setup.own)?;
             *lock(&self.states) = notebook.states.clone();
             *lock(&self.notebook) = notebook;
             *lock(&self.catalog) = Arc::new(catalog);
         }
-        let project = setup.pipeline.draw(&lock(&self.catalog).clone(), &lock(&self.notebook).traces);
+        let project = {
+            let notebook = lock(&self.notebook);
+            setup.pipeline.compare(&self.root, &notebook.traces, &notebook.files);
+            setup.pipeline.draw(&lock(&self.catalog).clone(), &notebook.traces)
+        };
         *lock(&self.setup) = Arc::new(setup);
         self.show(project);
         Ok(())
@@ -317,8 +495,8 @@ impl Runner {
         let word = setup.own.find()?;
         let there = word.is_some_and(|word| !word.is_empty() && word == lock(&self.notebook).word);
         if !there {
-            // Someone threw it away, so nothing that we remember is still true.
-            *lock(&self.notebook) = Notebook::default();
+            // Someone threw it away, so nothing that we remember about it is still true.
+            lock(&self.notebook).start_over(String::new());
             *lock(&self.catalog) = Arc::default();
             lock(&self.states).clear();
             self.renew(setup.pipeline.draw(&Catalog::new(), &Traces::new()));
@@ -334,7 +512,7 @@ impl Runner {
         let mut old = Old::default();
         let result = guarded(|| self.work(&plan, &mut old));
         // What's left from before a fresh start isn't there any more.
-        self.redraw(&plan.setup, &Old::default(), &[]);
+        self.redraw(&Old::default(), &[]);
         {
             let mut states = lock(&self.states);
             for (id, state) in states.iter_mut() {
@@ -377,7 +555,7 @@ impl Runner {
     }
 
     /// Draws what's in the database, and what was in the last one for the steps that are still to come.
-    fn redraw(&self, setup: &Setup, old: &Old, later: &[&Step]) {
+    fn redraw(&self, old: &Old, later: &[&Step]) {
         let (mut catalog, mut traces) = ((**lock(&self.catalog)).clone(), lock(&self.notebook).traces.clone());
         for step in later {
             let Some(trace) = old.traces.get(&step.name).filter(|_| !traces.get(&step.name).is_some_and(Trace::ever)) else { continue };
@@ -388,41 +566,33 @@ impl Runner {
             }
             traces.insert(step.name.clone(), trace.clone());
         }
-        self.show(setup.pipeline.draw(&catalog, &traces));
+        self.show(self.setup().pipeline.draw(&catalog, &traces));
     }
 
     fn work(&self, plan: &Plan, old: &mut Old) -> Result<()> {
-        let (setup, steps) = (&plan.setup, plan.steps());
+        let setup = &plan.setup;
         let own = &setup.own;
-        *lock(&self.run) = RunState { running: true, total: steps.len(), ..RunState::default() };
+        *lock(&self.run) = RunState { running: true, total: plan.steps.len(), ..RunState::default() };
         if plan.fresh {
             let word = new_id()?;
             let last = lock(&self.notebook).word.clone();
             own.make(&word, &last)?;
-            let notebook = std::mem::replace(&mut *lock(&self.notebook), Notebook { word, ..Notebook::default() });
-            *old = Old { traces: notebook.traces, catalog: std::mem::take(&mut *lock(&self.catalog)) };
+            let traces = lock(&self.notebook).start_over(word);
+            *old = Old { traces, catalog: std::mem::take(&mut *lock(&self.catalog)) };
             self.save()?;
         }
-        {
-            let (project, mut states) = (self.project(), lock(&self.states));
-            for node in project.nodes.iter().filter(|node| steps.iter().any(|step| made_by(node, &step.name))) {
-                let state = states.entry(node.id.clone()).or_default();
-                state.status = Status::Queued;
-                state.message = None;
-                state.checks = node.checks.iter().map(|check| (check.id.clone(), CheckState::default())).collect();
-            }
-        }
+        plan.steps().into_iter().for_each(|step| self.queue(step));
         self.publish(self.snapshot());
 
-        let mut crew =
-            Crew { clients: (0..WORKERS).map(|_| own.connect()).collect::<Result<_>>()?, due: BTreeSet::new(), used: HashMap::new() };
+        let mut crew = Crew::new(own)?;
         // From a Gremlin that was cut short.
         own.evict(&mut crew.clients[0])?;
         let mut blocked: Option<String> = None;
+        let mut todo = plan.steps.clone();
         if plan.whole {
             // What the resting steps made is still there, and so is what's wrong with it. This also goes for a
             // check that's new.
-            let (project, states) = (self.project(), self.states());
+            let (project, states, steps) = (self.project(), self.states(), plan.steps());
             for node in project.nodes.iter().filter(|node| node.error.is_none() && !steps.iter().any(|step| made_by(node, &step.name))) {
                 let passed = |check: &Check| {
                     let last = states.get(&node.id).and_then(|state| state.checks.get(&check.id));
@@ -430,13 +600,14 @@ impl Runner {
                 };
                 crew.due.extend(node.checks.iter().filter(|check| !passed(check)).map(|check| (node.id.clone(), check.id.clone())));
             }
-            plan.shift.on_stop(vec![postgres::halt(own.server(), &crew.clients)]);
-            blocked = self.check(plan, &mut crew, &steps, old, false);
+            plan.shift.on_stop(vec![crew.halt()]);
+            blocked = self.check(plan, &mut crew, &self.coming(plan, &todo), old, false);
         }
-        for (i, step) in steps.iter().enumerate() {
+        let mut turn = 0;
+        while let Some(step) = todo.get(turn).map(|at| &setup.pipeline.steps[*at]) {
             if plan.shift.cancelled() {
                 // An earlier step did a part of these, and the rest won't come.
-                for id in steps[i..].iter().flat_map(|step| self.mine(step)) {
+                for id in todo[turn..].iter().flat_map(|at| self.mine(&setup.pipeline.steps[*at])) {
                     self.update(&id, |s| {
                         if s.status == Status::Built {
                             *s = NodeState::default();
@@ -449,17 +620,61 @@ impl Runner {
                 Some(culprit) => self.skip(step, culprit),
                 None => {
                     lock(&self.run).now = Some(step.name.clone());
-                    blocked = self.step(plan, step, &steps[i + 1..], old, &mut crew)?;
+                    blocked = self.step(plan, &mut todo, turn, old, &mut crew)?;
                     self.save()?;
                 }
             }
             self.step_done();
+            turn += 1;
         }
         if blocked.is_none() && !plan.shift.cancelled() {
             // Nothing else is coming. Whatever these were waiting for isn't there.
             self.check(plan, &mut crew, &[], old, true);
         }
         Ok(())
+    }
+
+    /// Shows that everything that a step makes is waiting for its turn.
+    fn queue(&self, step: &Step) {
+        let (project, mut states) = (self.project(), lock(&self.states));
+        for node in project.nodes.iter().filter(|node| made_by(node, &step.name)) {
+            let state = states.entry(node.id.clone()).or_default();
+            state.status = Status::Queued;
+            state.message = None;
+            state.checks = node.checks.iter().map(|check| (check.id.clone(), CheckState::default())).collect();
+        }
+    }
+
+    /// The steps that can still change something: the ones in this list, those that one of them can wake up, and so on.
+    fn coming<'p>(&self, plan: &'p Plan, todo: &[usize]) -> Vec<&'p Step> {
+        let notebook = lock(&self.notebook);
+        let mut coming: Vec<&Step> = Vec::new();
+        for (at, step) in plan.setup.pipeline.steps.iter().enumerate() {
+            let before: Vec<&str> = coming.iter().map(|step| step.name.as_str()).collect();
+            if todo.contains(&at) || (plan.can_wake(at, todo) && notebook.files.feeds(&step.files, &before)) {
+                coming.push(step);
+            }
+        }
+        coming
+    }
+
+    /// Adds the resting steps that turn out to have something to do, now that this one is done. It can have downloaded a file
+    /// that another one brings in.
+    fn wake(&self, plan: &Plan, todo: &mut Vec<usize>, turn: usize) {
+        let after = todo[turn] + 1..plan.setup.pipeline.steps.len();
+        if !after.clone().any(|at| plan.can_wake(at, todo)) {
+            return;
+        }
+        let now = self.now(&plan.setup).pipeline;
+        for at in after {
+            if now.steps[at].news != News::Nothing && plan.can_wake(at, todo) {
+                let place = todo.partition_point(|other| *other < at);
+                todo.insert(place, at);
+                lock(&self.run).total += 1;
+                self.queue(&now.steps[at]);
+                self.publish(self.snapshot());
+            }
+        }
     }
 
     fn mine(&self, step: &Step) -> Vec<String> {
@@ -481,50 +696,50 @@ impl Runner {
     }
 
     /// Runs one step and looks at what it did. Returns the name to blame when nothing after it can go on.
-    fn step(&self, plan: &Plan, step: &Step, later: &[&Step], old: &Old, crew: &mut Crew) -> Result<Option<String>> {
+    fn step(&self, plan: &Plan, todo: &mut Vec<usize>, turn: usize, old: &Old, crew: &mut Crew) -> Result<Option<String>> {
         let setup = &plan.setup;
-        let own = &setup.own;
         self.publish(serde_json::json!({"type": "run", "run": *lock(&self.run)}));
-        for id in self.mine(step) {
+        for id in self.mine(&setup.pipeline.steps[todo[turn]]) {
             self.update(&id, |s| s.status = Status::Running);
         }
-        let before = own.catalog(&mut crew.clients[0])?;
-        if step.danger.is_none() {
-            // Written down first, for when Gremlin itself is stopped.
-            lock(&self.notebook).traces.entry(step.name.clone()).or_default().begin(step);
-            self.save()?;
-        }
-        let started = Instant::now();
-        let failed = self.launch(plan, step);
-        let ms = started.elapsed().as_millis() as u64;
-        // Its last connections can take a moment to go. Anything that stays doesn't belong to the step any more.
-        if !own.settle(&mut crew.clients[0], SETTLE)? {
-            own.evict(&mut crew.clients[0])?;
-            own.settle(&mut crew.clients[0], SETTLE)?;
+        let output = Output::default();
+        let this = Turn { setup, at: todo[turn], output: &output, shift: &plan.shift, limit: None };
+        let act = self.act(&this, crew, |now, step| {
+            if step.danger.is_none() {
+                lock(&self.outputs).insert(step.name.clone(), (output.clone(), now.secrets.clone()));
+                // Written down first, for when Gremlin itself is stopped.
+                lock(&self.notebook).traces.entry(step.name.clone()).or_default().begin(step);
+                self.save()?;
+            }
+            Ok(())
+        })?;
+        let Act { step, secrets, failed, ms, after, change, touched, files, .. } = act;
+        let step = &step;
+        {
+            let last = self.setup();
+            *lock(&self.setup) = Arc::new(Setup { pipeline: last.pipeline.with(step), ..(*last).clone() });
         }
         let stopped = plan.shift.cancelled();
-        // Nobody interrupts this part, because otherwise nobody would know what the step did.
-        let after = Arc::new(own.catalog(&mut crew.clients[0])?);
         *lock(&self.catalog) = after.clone();
-        let change = compare(&before, &after);
-        if !change.gone.is_empty() || change.written.iter().any(|name| after[name].definition.is_some()) {
-            crew.used.clear();
-        }
-        let touched = with_views(&change.written, &after);
-        if failed.is_some() || stopped {
-            // What it did is still there, and the next time it may skip that part.
-            if let Some(half) = lock(&self.notebook).traces.get_mut(&step.name).and_then(|trace| trace.half.as_mut()) {
+        let begun = step.danger.is_none();
+        if let Some(half) = lock(&self.notebook).traces.get_mut(&step.name).filter(|_| begun).and_then(|trace| trace.half.as_mut()) {
+            half.files.clone_from(&files);
+            if failed.is_some() || stopped {
+                // What it did is still there, and the next time it may skip that part.
                 half.writes.extend(change.written.iter().cloned());
                 half.reads.extend(change.read.iter().cloned());
             }
+        }
+        if failed.is_some() || stopped {
             self.doubt(plan, step, &touched, &change.gone, crew);
         }
         if stopped {
             return Ok(None);
         }
         if let Some(why) = failed {
-            let why = setup.secrets.hide(&why);
-            self.redraw(setup, old, &[&[step], later].concat());
+            let why = secrets.hide(&why);
+            let later = todo[turn..].iter().map(|at| &setup.pipeline.steps[*at]);
+            self.redraw(old, &later.collect::<Vec<_>>());
             let project = self.project();
             for node in project.nodes.iter().filter(|node| made_by(node, &step.name)) {
                 self.update(&node.id, |s| {
@@ -538,6 +753,13 @@ impl Runner {
             return Ok(Some(step.name.clone()));
         }
 
+        // Only what brings data in can leave something for the others to fill.
+        let mut empties = BTreeSet::new();
+        for name in change.written.iter().filter(|name| step.rests() && after[*name].definition.is_none() && !after[*name].foreign) {
+            if postgres::reading(&mut crew.clients[0], &crew.own.reads, None, |t| postgres::is_empty(t, &name.sql())).unwrap_or(false) {
+                empties.insert(name.clone());
+            }
+        }
         {
             let traces = &mut lock(&self.notebook).traces;
             let last = traces.remove(&step.name).unwrap_or_default();
@@ -547,31 +769,24 @@ impl Runner {
             let writes = last.writes.iter().filter(still).chain(&half.writes).filter(|name| after.contains_key(*name));
             let writes: BTreeSet<Name> = writes.chain(&change.written).cloned().collect();
             let reads = last.reads.iter().filter(still).chain(&half.reads).chain(&change.read).cloned().collect();
-            traces.insert(step.name.clone(), Trace { writes, reads, fingerprint: step.fingerprint.clone(), half: None });
+            let trace = Trace { writes, reads, empties, fingerprint: step.fingerprint.clone(), half: None, order: step.order(), files };
+            traces.insert(step.name.clone(), trace);
         }
-        self.redraw(setup, old, later);
+        self.wake(plan, todo, turn);
+        let later = self.coming(plan, &todo[turn + 1..]);
+        self.redraw(old, &later);
         let due = self.doubt(plan, step, &touched, &change.gone, crew);
         crew.due.extend(due);
-        plan.shift.on_stop(vec![postgres::halt(own.server(), &crew.clients)]);
+        plan.shift.on_stop(vec![crew.halt()]);
         self.count(plan, step, &touched, ms, crew);
 
-        Ok(self.check(plan, crew, later, old, false))
+        Ok(self.check(plan, crew, &later, old, false))
     }
 
     /// Takes back the result of every check that looks at something that this step changed, and says which ones.
     /// Otherwise a run that ends before they get their turn would leave an answer about something else.
     fn doubt(&self, plan: &Plan, step: &Step, touched: &BTreeSet<Name>, gone: &BTreeSet<Name>, crew: &mut Crew) -> Vec<(String, String)> {
-        let project = self.project();
-        let mut all = Vec::new();
-        for (node, check) in project.nodes.iter().flat_map(|node| node.checks.iter().map(move |check| (node, check))) {
-            let hit = match crew.uses(node, check) {
-                Some(names) => names.iter().any(|name| touched.contains(name) || gone.contains(name)),
-                None => !gone.is_empty(),
-            };
-            if hit || made_by(node, &step.name) {
-                all.push((node.id.clone(), check.id.clone()));
-            }
-        }
+        let all = crew.hit(&self.project(), Some(step), touched, gone);
         lock(&plan.doubted).extend(all.iter().cloned());
         let states = self.states();
         let known = |(node, check): &&(String, String)| {
@@ -583,39 +798,9 @@ impl Runner {
         all
     }
 
-    /// Runs the command. The answer says what went wrong, if anything did.
-    fn launch(&self, plan: &Plan, step: &Step) -> Option<String> {
-        if let Some(why) = &step.danger {
-            return Some(why.clone());
-        }
-        let Setup { pipeline, settings, secrets, own } = &*plan.setup;
-        let output = Output::default();
-        lock(&self.outputs).insert(step.name.clone(), (output.clone(), secrets.clone()));
-        let around = pipeline.surroundings(step, settings, own.server(), &own.name);
-        let ending = match process::run(&step.run, &self.root, &around, &output, &plan.shift) {
-            Ok(ending) => ending?,
-            Err(error) => format!("{error:#}"),
-        };
-        let last = output.end(LAST_LINES);
-        let hint = if last.contains(NOWHERE) {
-            let closed = pipeline.closed(step, settings);
-            match closed.first() {
-                Some(name) => format!(
-                    "\nIt wanted to go to a Postgres that Gremlin keeps out of reach ({}). If it only gets data there, add \"uses: {name}\" to this step in gremlin.yml.",
-                    closed.join(", ")
-                ),
-                None => "\nIt wanted to go to a target, and Gremlin keeps those out of reach.".into(),
-            }
-        } else {
-            String::new()
-        };
-        Some(if last.is_empty() { ending } else { format!("{last}\n{ending}{hint}") })
-    }
-
     /// Finds out how many rows there are now in everything that the step changed.
     fn count(&self, plan: &Plan, step: &Step, touched: &BTreeSet<Name>, ms: u64, crew: &mut Crew) {
-        let setup = &plan.setup;
-        let own = &setup.own;
+        let (setup, own) = (&plan.setup, crew.own);
         let project = self.project();
         let mine = |node: &Node| made_by(node, &step.name);
         let nodes: Vec<&Node> =
@@ -660,36 +845,20 @@ impl Runner {
     /// Runs every check that has something new to look at, once nothing that's still to come changes that
     /// again. Returns the name to blame when nothing else can go on.
     fn check(&self, plan: &Plan, crew: &mut Crew, later: &[&Step], old: &Old, last: bool) -> Option<String> {
-        let own = &plan.setup.own;
+        let own = crew.own;
         let project = self.project();
-        let comes = |name: &Name| {
+        let ready = {
             let traces = &lock(&self.notebook).traces;
-            later.iter().any(|step| match traces.get(&step.name).filter(|trace| trace.ever()).or(old.traces.get(&step.name)) {
-                Some(trace) if trace.fingerprint == step.fingerprint => trace.writes.contains(name),
-                trace => trace.is_some_and(|trace| trace.writes.contains(name)) || step.may_write(name),
-            })
+            let trace = |step: &str| traces.get(step).filter(|trace| trace.ever()).or(old.traces.get(step));
+            crew.ready(&project, |name| comes(later, trace, name), last)
         };
-        let mut ready: Vec<(&Node, &Check)> = Vec::new();
-        for (id, check) in std::mem::take(&mut crew.due) {
-            // It can be gone, if a step made something else this time.
-            let Some(node) = project.node(&id) else { continue };
-            let Some(found) = node.checks.iter().find(|own| own.id == check) else { continue };
-            let waits = !last && crew.uses(node, found).is_none_or(|names| names.iter().any(comes));
-            if waits {
-                crew.due.insert((id, check));
-            } else {
-                ready.push((node, found));
-            }
-        }
         let bad = spread(&mut crew.clients, &ready, |client, (node, check)| {
             let set = |state: CheckState| {
                 let state = CheckState { fingerprint: check.fingerprint(), ..state };
                 self.update(&node.id, |s| drop(s.checks.insert(check.id.clone(), state)));
             };
             set(CheckState { status: CheckStatus::Running, ..CheckState::default() });
-            let sql = check.sql.as_deref().map_err(|why| anyhow!(why.clone()));
-            let result = sql.and_then(|sql| postgres::reading(client, &own.reads, None, |t| postgres::count(t, &as_query(sql))));
-            let result = result.map_err(|why| plan.setup.secrets.hide(&format!("{why:#}")));
+            let result = ask(client, own, check, &plan.setup.secrets, None);
             if plan.shift.cancelled() && result.is_err() {
                 return false;
             }
@@ -731,7 +900,8 @@ impl Runner {
 }
 
 /// Everything that goes along from one step to the next.
-struct Crew {
+struct Crew<'a> {
+    own: &'a Own,
     clients: Vec<Client>,
     /// The checks that still have to look at something: the machine and the check.
     due: BTreeSet<(String, String)>,
@@ -739,17 +909,63 @@ struct Crew {
     used: HashMap<String, BTreeSet<Name>>,
 }
 
-impl Crew {
+impl<'a> Crew<'a> {
+    fn new(own: &'a Own) -> Result<Self> {
+        let clients = (0..WORKERS).map(|_| own.connect()).collect::<Result<_>>()?;
+        Ok(Self { own, clients, due: BTreeSet::new(), used: HashMap::new() })
+    }
+
+    fn halt(&self) -> Halt {
+        postgres::halt(self.own.server(), &self.clients)
+    }
+
+    /// The checks that look at something that's different or gone now, or that belong to what this step makes.
+    fn hit(&mut self, project: &Project, step: Option<&Step>, touched: &BTreeSet<Name>, gone: &BTreeSet<Name>) -> Vec<(String, String)> {
+        let mut all = Vec::new();
+        for (node, check) in project.nodes.iter().flat_map(|node| node.checks.iter().map(move |check| (node, check))) {
+            let hit = match self.uses(project, node, check) {
+                Some(names) => names.iter().any(|name| touched.contains(name) || gone.contains(name)),
+                None => !gone.is_empty(),
+            };
+            if hit || step.is_some_and(|step| made_by(node, &step.name)) {
+                all.push((node.id.clone(), check.id.clone()));
+            }
+        }
+        all
+    }
+
+    /// Takes out the checks that can have a look, because nothing that's still to come changes that again.
+    fn ready<'p>(&mut self, project: &'p Project, comes: impl Fn(&Name) -> bool, last: bool) -> Vec<(&'p Node, &'p Check)> {
+        let mut ready = Vec::new();
+        for (id, check) in std::mem::take(&mut self.due) {
+            // It can be gone, if a step made something else this time.
+            let Some(node) = project.node(&id) else { continue };
+            let Some(found) = node.checks.iter().find(|own| own.id == check) else { continue };
+            let waits = !last && self.uses(project, node, found).is_none_or(|names| names.iter().any(&comes));
+            if waits {
+                self.due.insert((id, check));
+            } else {
+                ready.push((node, found));
+            }
+        }
+        ready
+    }
+
     /// The tables that a check looks at. None if one of them isn't there.
-    fn uses(&mut self, node: &Node, check: &Check) -> Option<BTreeSet<Name>> {
+    fn uses(&mut self, project: &Project, node: &Node, check: &Check) -> Option<BTreeSet<Name>> {
         let mut names: BTreeSet<Name> = name_of(node).into_iter().collect();
         let Ok(sql) = &check.sql else { return Some(names) };
         if !self.used.contains_key(sql) {
-            match postgres::tables(&mut self.clients[0], &as_query(sql)) {
+            match postgres::tables(&mut self.clients[0], &self.own.reads, &as_query(sql)) {
                 Ok(found) => drop(self.used.insert(sql.clone(), found)),
                 Err(error) if postgres::is_missing(&error) => return None,
-                // Something else is wrong with it. It says so when it runs.
-                Err(_) => {}
+                // Something else is wrong with it, such as a column that's gone. It says so when it runs. Until then, its
+                // own words have to do.
+                Err(_) => {
+                    let said = Said::of(sql);
+                    let named = |name: &Name| said.looks.iter().any(|(mention, _)| mention.is(name));
+                    names.extend(project.nodes.iter().filter_map(name_of).filter(named));
+                }
             }
         }
         names.extend(self.used.get(sql).into_iter().flatten().cloned());
@@ -761,21 +977,21 @@ impl Crew {
 fn recall(folder: &Path, own: &Own) -> Result<(Notebook, Catalog)> {
     let word = own.find()?;
     let saved = fs::read(folder.join("pipeline.json")).ok().and_then(|json| serde_json::from_slice::<Notebook>(&json).ok());
-    match saved.filter(|saved| !saved.word.is_empty() && word.as_ref() == Some(&saved.word)) {
-        Some(mut notebook) => {
-            // A Gremlin that was cut short left these behind.
-            for state in notebook.states.values_mut() {
-                if matches!(state.status, Status::Queued | Status::Running) {
-                    state.status = if state.fingerprint.is_empty() { Status::New } else { Status::Changed };
-                }
-                for check in state.checks.values_mut().filter(|check| check.status == CheckStatus::Running) {
-                    *check = CheckState::default();
-                }
-            }
-            Ok((notebook, own.with(|client| own.catalog(client))?))
-        }
-        None => Ok(Default::default()),
+    let mut notebook = saved.unwrap_or_default();
+    if notebook.word.is_empty() || word.as_ref() != Some(&notebook.word) {
+        notebook.start_over(String::new());
+        return Ok((notebook, Catalog::default()));
     }
+    // A Gremlin that was cut short left these behind.
+    for state in notebook.states.values_mut() {
+        if matches!(state.status, Status::Queued | Status::Running) {
+            state.status = if state.fingerprint.is_empty() { Status::New } else { Status::Changed };
+        }
+        for check in state.checks.values_mut().filter(|check| check.status == CheckStatus::Running) {
+            *check = CheckState::default();
+        }
+    }
+    Ok((notebook, own.with(|client| own.catalog(client))?))
 }
 
 impl Factory for Runner {
@@ -788,8 +1004,9 @@ impl Factory for Runner {
         Ok(Box::new(move || self.execute(plan)))
     }
 
-    fn plan_attack(self: Arc<Self>, _: &RaidRequest) -> Result<Job> {
-        bail!("The gremlin can't attack a pipeline of your own code yet. That's the next thing it learns.")
+    fn plan_attack(self: Arc<Self>, request: &RaidRequest, until: Option<Instant>) -> Result<Job> {
+        let raid = self.plan_raid(request, until)?;
+        Ok(Box::new(move || self.execute_raid(raid)))
     }
 
     fn code(&self, id: &str) -> Result<Vec<Code>> {
@@ -798,7 +1015,7 @@ impl Factory for Runner {
         let setup = self.setup();
         let commands: Vec<String> = node.makers.iter().map(|maker| maker.run.clone()).collect();
         let files = setup.pipeline.files_of(node);
-        let files = files.iter().filter_map(|file| Some((file.path.display().to_string(), file.text.clone()?)));
+        let files = files.iter().filter_map(|file| Some((file.path.display().to_string(), file.text()?.to_string())));
         let view = (!node.compiled.is_empty()).then(|| ("As Postgres reads it".to_string(), node.compiled.clone()));
         let command = (!commands.is_empty()).then(|| ("Command".to_string(), commands.join("\n")));
         let all = files.chain(view).chain(command);
@@ -832,8 +1049,10 @@ impl Factory for Runner {
             .map_err(|error| anyhow!(setup.secrets.hide(&format!("{error:#}"))))
     }
 
-    fn attacks(&self, _: &str) -> Result<Vec<Attack>> {
-        bail!("The gremlin can't attack a pipeline of your own code yet. That's the next thing it learns.")
+    fn attacks(&self, id: &str) -> Result<Vec<Attack>> {
+        let project = self.project();
+        let raw = self.raw(project.node(id).context("That machine isn't in the project")?)?;
+        Ok(attack::attacks(&raw.columns()))
     }
 
     fn sources(&self) -> Vec<PathBuf> {

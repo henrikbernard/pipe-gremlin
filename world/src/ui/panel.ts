@@ -2,7 +2,7 @@
 import { api, type Cargo, type Code, type Factory, type Kind, type NodeState, type ProjectNode, type Report } from "../api";
 import { count, rowsText } from "../flow";
 import { checkText, failureText, healthOf, healthText } from "../health";
-import { attackable, fateText } from "../trial";
+import { attackable, fateText, fromReason } from "../trial";
 import { AttackList, type AttackEvents } from "./attacks";
 import { cargoParts, examplesOf } from "./cargo";
 import { h } from "./dom";
@@ -83,7 +83,7 @@ export class Panel {
       for (const part of [this.head, this.tabs, this.content]) part.replaceChildren();
       this.shown = "";
       const failing = ["bad", "warning"].includes(healthOf(node, states[id])) && !node.error && states[id]?.status === "built";
-      const slipped = trials[id]?.reports.some((r) => r.outcome === "missed" || r.outcome === "too_late");
+      const slipped = trials[id]?.reports.some((r) => r.outcome === "missed" || r.outcome === "too_late") || trials[id]?.unclear.length;
       const raided = run.running && run.raid === id;
       const crashed = states[id]?.status === "error" && this.openTabs().includes("Output");
       this.tab = raided ? "Attacks" : failing ? "Checks" : crashed ? "Output" : slipped && this.openTabs().includes("Attacks") ? "Attacks" : this.openTabs()[0]!;
@@ -182,8 +182,8 @@ export class Panel {
     const children = project.nodes.filter((n) => n.parents.includes(node.id));
     const parents = node.parents.flatMap((p) => project.nodes.find((n) => n.id === p) ?? []);
     const all = node.error ?? state?.message;
-    // The rest of what a step said is in its output, and the reason is at the end of it.
-    const message = node.makers.length && !node.error ? all?.split("\n").slice(-5).join("\n") : all;
+    // The rest of what a step said is in its output.
+    const message = all && node.makers.length && !node.error ? fromReason(all) : all;
     const inTrial = this.watched && fateText(project, node, this.watched);
     const steps = node.makers.map((maker) => maker.step).join(" and ");
     const act = node.kind === "origin" ? (health === "idle" ? "Load this" : "Load again") : node.kind === "step" ? "Run this" : node.kind === "source" ? "Look again" : "Build this";

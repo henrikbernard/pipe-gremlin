@@ -2,165 +2,23 @@
 //! sets to a throwaway one. Without it, these tests say so and do nothing.
 #![cfg(unix)]
 
+mod lab;
+
 use std::{
-    collections::BTreeMap,
-    env, fs,
-    path::Path,
-    sync::Arc,
+    fs,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
 use gremlin::{
-    floor::{CheckStatus, Factory, NodeState, RunRequest, RunState, Status},
+    floor::{CheckStatus, Factory, RunRequest, Status},
     postgres::Address,
-    project::{Kind, Project},
+    project::Kind,
     runner::Runner,
+    server::{App, watch},
 };
-use tempfile::TempDir;
-
-/// A project in a folder of its own, and the databases that belong to it.
-struct Lab {
-    dir: TempDir,
-    server: String,
-    extra: Vec<String>,
-}
-
-fn lab(yml: &str, files: &[(&str, &str)]) -> Option<Lab> {
-    let Ok(server) = env::var("GREMLIN_TEST_DB") else {
-        assert!(env::var_os("CI").is_none(), "There has to be a Postgres in CI");
-        eprintln!("Skipped: GREMLIN_TEST_DB isn't set. \"make check\" does that.");
-        return None;
-    };
-    let lab = Lab { dir: TempDir::new().unwrap(), server, extra: Vec::new() };
-    lab.write(".env", &format!("BUILD_DB={}\nPROD_DB=postgresql://boss:hunter2-prod@prod.invalid/live\n", lab.server));
-    let head = "name: Lab\ndatabase: TARGET_DB\nbuild_on: BUILD_DB\ntargets: {prod: PROD_DB}\n";
-    lab.write("gremlin.yml", &format!("{head}{yml}"));
-    for (path, text) in files {
-        lab.write(path, text);
-    }
-    Some(lab)
-}
-
-impl Lab {
-    fn write(&self, path: &str, text: &str) {
-        let path = self.dir.path().join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-
-    fn change(&self, path: &str, old: &str, new: &str) {
-        let text = fs::read_to_string(self.dir.path().join(path)).unwrap();
-        assert!(text.contains(old), "{old}");
-        self.write(path, &text.replace(old, new));
-    }
-
-    fn open(&self) -> Arc<Runner> {
-        Arc::new(Runner::open(self.dir.path()).unwrap())
-    }
-
-    fn admin(&self) -> postgres::Client {
-        Address::parse(&self.server).unwrap().connect(None).unwrap()
-    }
-
-    /// The database that Gremlin made for this project.
-    fn database(&self) -> Option<String> {
-        let notebook = fs::read_to_string(self.dir.path().join(".gremlin/pipeline.json")).ok()?;
-        let word = serde_json::from_str::<serde_json::Value>(&notebook).unwrap()["word"].as_str()?.to_string();
-        let sql = "SELECT datname::text, shobj_description(oid, 'pg_database') FROM pg_database";
-        let all = self.admin().query(sql, &[]).unwrap();
-        let ours = all.iter().find(|row| row.get::<_, Option<String>>(1).is_some_and(|about| !word.is_empty() && about.ends_with(&word)));
-        ours.map(|row| row.get(0))
-    }
-
-    fn inside(&self) -> postgres::Client {
-        Address::parse(&self.server).unwrap().connect(Some(&self.database().unwrap())).unwrap()
-    }
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        for name in self.database().into_iter().chain(self.extra.clone()) {
-            let _ = self.admin().batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"));
-        }
-    }
-}
-
-fn run(runner: &Arc<Runner>, request: RunRequest) -> RunState {
-    runner.execute(runner.plan(&request).unwrap()).unwrap()
-}
-
-fn all() -> RunRequest {
-    RunRequest::default()
-}
-
-fn only(node: &str) -> RunRequest {
-    RunRequest { node: Some(node.into()), ..all() }
-}
-
-fn state(runner: &Runner, id: &str) -> NodeState {
-    runner.states().remove(id).unwrap_or_else(|| panic!("{id} isn't there"))
-}
-
-/// "name < its parents", for every machine.
-fn web(project: &Project) -> Vec<String> {
-    let name = |id: &String| project.node(id).unwrap().name.clone();
-    let line = |node: &gremlin::project::Node| format!("{} < {}", node.name, node.parents.iter().map(name).collect::<Vec<_>>().join(" "));
-    project.nodes.iter().map(line).collect()
-}
-
-fn statuses(runner: &Runner) -> BTreeMap<String, Status> {
-    runner.states().into_iter().map(|(id, state)| (id, state.status)).collect()
-}
-
-const PSQL: &str = "psql -qX -v ON_ERROR_STOP=1 \"$TARGET_DB\"";
-
-fn shop() -> Option<Lab> {
-    let yml = format!(
-        "steps:
-  - {{name: tables, run: '{PSQL} -f tables.sql', once: true}}
-  - {{name: load, run: '{PSQL} -f load.sql', from: SQL Server}}
-  - {{name: silver, run: '{PSQL} -f silver.sql'}}
-  - {{name: marts, run: '{PSQL} -f marts.sql'}}
-checks:
-  silver.orders:
-    id: [unique, not_null]
-    customer: {{relationships: silver.customers.id}}
-  marts.sales:
-    total: not_null
-"
-    );
-    lab(
-        &yml,
-        &[
-            (
-                "tables.sql",
-                "CREATE SCHEMA bronze; CREATE SCHEMA silver; CREATE SCHEMA marts;
-                 CREATE TABLE bronze.orders (id int, customer int, amount text);
-                 CREATE TABLE bronze.customers (id int, name text);
-                 CREATE TABLE silver.orders (id int, customer int, amount numeric);
-                 CREATE TABLE silver.customers (id int, name text);
-                 COMMENT ON TABLE silver.orders IS 'Clean orders';",
-            ),
-            (
-                "load.sql",
-                "TRUNCATE bronze.orders, bronze.customers;
-                 INSERT INTO bronze.customers SELECT i, 'c' || i FROM generate_series(1, 10) i;
-                 INSERT INTO bronze.orders SELECT i, i % 10 + 1, (i * 2)::text FROM generate_series(1, 100) i;",
-            ),
-            (
-                "silver.sql",
-                "TRUNCATE silver.orders; INSERT INTO silver.orders SELECT id, customer, amount::numeric FROM bronze.orders;
-                 TRUNCATE silver.customers; INSERT INTO silver.customers SELECT * FROM bronze.customers;",
-            ),
-            (
-                "marts.sql",
-                "CREATE OR REPLACE VIEW marts.sales AS SELECT c.name, sum(o.amount) AS total
-                 FROM silver.orders o JOIN silver.customers c ON c.id = o.customer GROUP BY 1;",
-            ),
-        ],
-    )
-}
+use lab::{PSQL, all, lab, only, run, shop, state, statuses, web};
 
 #[test]
 fn finds_out_what_every_step_made_and_from_what() {
@@ -272,6 +130,33 @@ fn a_check_that_fails_stops_the_rest_unless_it_only_warns() {
     let orders = state(&runner, "table.silver.orders");
     assert!(orders.checks.values().any(|check| check.status == CheckStatus::Failed && !check.stops));
     assert_eq!(state(&runner, "table.marts.sales").status, Status::Built);
+}
+
+/// Postgres can't say any more what such a check is about.
+#[test]
+fn a_check_notices_that_a_column_is_gone_somewhere_else() {
+    let yml = format!(
+        "steps:
+  - {{name: orders, run: '{PSQL} -f orders.sql'}}
+  - {{name: customers, run: '{PSQL} -f customers.sql'}}
+checks:
+  orders:
+    customer: {{relationships: customers.id}}
+"
+    );
+    let files = [
+        ("orders.sql", "CREATE TABLE IF NOT EXISTS orders AS SELECT 1 AS id, 1 AS customer;"),
+        ("customers.sql", "DROP TABLE IF EXISTS customers; CREATE TABLE customers AS SELECT 1 AS id, 'x' AS name;"),
+    ];
+    let Some(lab) = lab(&yml, &files) else { return };
+    let runner = lab.open();
+    run(&runner, all());
+    let check = || state(&runner, "table.public.orders").checks.into_values().next().unwrap();
+    assert_eq!(check().status, CheckStatus::Passed);
+    lab.change("customers.sql", "1 AS id, ", "");
+    assert!(runner.reload().unwrap());
+    run(&runner, only("table.public.customers"));
+    assert!(check().status == CheckStatus::Error && check().message.unwrap().contains("column"), "{:?}", check());
 }
 
 #[test]
@@ -706,6 +591,36 @@ fn only_one_gremlin_at_a_time() {
     lab.open();
 }
 
+/// The page shows what's wrong with a file until it hears that it's fine again, also when that changes nothing else.
+#[test]
+fn says_when_the_files_are_fine_again() {
+    let Some(lab) = shop() else { return };
+    let runner = lab.open();
+    let mut events = runner.subscribe();
+    let address = "127.0.0.1:4747".parse().unwrap();
+    watch(Arc::new(App { workshop: runner, pad: None, key: String::new(), ticket: Mutex::default(), address }));
+    let yml = fs::read_to_string(lab.dir.path().join("gremlin.yml")).unwrap();
+    let mut answer = |yml: &str, kind: &str| {
+        for turn in 0..300 {
+            // Whoever watches the files can still be on the way to its post, so it gets another version every second.
+            if turn % 10 == 0 {
+                lab.write("gremlin.yml", &format!("{yml}{}", "\n".repeat(turn)));
+            }
+            thread::sleep(Duration::from_millis(100));
+            while let Ok(event) = events.try_recv() {
+                let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+                if event["type"] == kind {
+                    return event;
+                }
+            }
+        }
+        panic!("Never heard {kind}");
+    };
+    let trouble = answer(&yml.replace("steps:", "stairs:"), "trouble");
+    assert!(trouble["files"] == true && trouble["message"].as_str().unwrap().contains("stairs"), "{trouble}");
+    assert_eq!(answer(&yml, "files")["release"], false);
+}
+
 #[test]
 fn shows_the_code_the_rows_and_the_columns() {
     let Some(lab) = shop() else { return };
@@ -761,23 +676,7 @@ fn understands_partitions_materialized_views_and_new_versions() {
 
 #[test]
 fn the_example_works() {
-    let Ok(server) = env::var("GREMLIN_TEST_DB") else { return };
-    let psycopg = std::process::Command::new("python3").args(["-c", "import psycopg"]).output().is_ok_and(|out| out.status.success());
-    if !psycopg {
-        assert!(env::var_os("CI").is_none(), "CI has to try the example");
-        eprintln!("Skipped: python3 has no psycopg, and the example needs that.");
-        return;
-    }
-    let lab = Lab { dir: TempDir::new().unwrap(), server, extra: Vec::new() };
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/harbour-cafe");
-    let hidden = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with('.');
-    for file in walkdir::WalkDir::new(&from).into_iter().filter_entry(|e| e.depth() == 0 || !hidden(e.file_name())).flatten() {
-        let place = file.path().strip_prefix(&from).unwrap();
-        if file.file_type().is_file() && file.path().extension().is_none_or(|end| end != "pyc") {
-            lab.write(place.to_str().unwrap(), &fs::read_to_string(file.path()).unwrap());
-        }
-    }
-    lab.write(".env", &format!("GREMLIN_DB={}\n", lab.server));
+    let Some(lab) = lab::cafe() else { return };
     let runner = lab.open();
     run(&runner, all());
     assert!(statuses(&runner).values().all(|status| *status == Status::Built), "{:?}", runner.states());

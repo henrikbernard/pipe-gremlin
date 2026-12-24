@@ -646,7 +646,7 @@ impl Pad {
                 let raid = engine.plan_raid_in(shift.clone(), &request, Some(until))?;
                 engine.execute_raid(raid)
             });
-            let (reports, _) = engine.reports(&node.id);
+            let (reports, unclear) = (engine.reports(&node.id).0, engine.unclear(&node.id));
             let through = reports.iter().filter(|r| matches!(r.verdict.outcome, Outcome::Missed | Outcome::TooLate));
             let holes: Vec<Hole> = through
                 .map(|r| Hole { node: node.id.clone(), attack: r.attack.id.clone(), text: format!("{}: {}", node.name, r.attack.text) })
@@ -654,6 +654,14 @@ impl Pad {
             self.tell(|state| {
                 state.attacks += reports.len() as u64;
                 state.holes.extend(holes);
+                if !unclear.is_empty() {
+                    let list: Vec<&str> = unclear.iter().map(|unclear| unclear.attack.text.as_str()).collect();
+                    state.notes.push(format!(
+                        "The gremlin can't tell what these attacks on {} would do: {}. \"gremlin attack\" says why.",
+                        node.name,
+                        some(&list)
+                    ));
+                }
                 if let Err(why) = raid {
                     state.notes.push(format!("The gremlin couldn't attack {}. {why:#}", node.name));
                 }
@@ -1040,6 +1048,12 @@ fn renewed<'a>(project: &'a Project, steps: &[Step]) -> BTreeSet<&'a str> {
     found
 }
 
+/// The first few of these.
+fn some(names: &[&str]) -> String {
+    let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
+    names[..names.len().min(3)].join(", ") + &more
+}
+
 /// Why a refresh would end up in other places than the release that someone confirmed. The files are the
 /// same, but they can ask for the schema of the target or for a variable of the system. And that target can
 /// be another database by now, even a copy that has the same list of releases.
@@ -1048,8 +1062,7 @@ fn goes_elsewhere(project: &Project, confirmed: &Record) -> Option<String> {
     let then: BTreeSet<String> = confirmed.makes.iter().cloned().collect();
     let only = |one: &BTreeSet<String>, other: &BTreeSet<String>| {
         let names: Vec<&str> = one.difference(other).map(String::as_str).collect();
-        let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
-        (!names.is_empty()).then(|| names[..names.len().min(3)].join(", ") + &more)
+        (!names.is_empty()).then(|| some(&names))
     };
     let file = project.profile.place().map(leads_to).unwrap_or_default();
     let moved = (file != confirmed.file).then(|| format!("go to {} instead of {}", file.display(), confirmed.file.display()));

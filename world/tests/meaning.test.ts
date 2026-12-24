@@ -12,7 +12,7 @@ const built = (checks: NodeState["checks"] = {}): NodeState => ({ status: "built
 const failed = (failures: number, stops = true) => ({ status: "failed" as const, failures, message: null, stops });
 const passed = { status: "passed" as const, failures: 0, message: null, stops: false };
 const broke = (stops: boolean) => ({ status: "error" as const, failures: null, message: "x", stops });
-const idle: Run = { running: false, total: 0, done: 0, stopped: false, ms: 0, raid: null, now: null };
+const idle: Run = { running: false, total: 0, done: 0, stopped: false, ms: 0, raid: null, raid_number: 0, now: null };
 
 describe("belts", () => {
   it("shows more rows as faster, fuller belts at every size", () => {
