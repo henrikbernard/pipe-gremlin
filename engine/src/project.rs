@@ -14,6 +14,7 @@ use walkdir::WalkDir;
 
 use crate::{
     jinja::{Jinja, NOT_YET, Relation, Seen, Target, quote_ident, quote_text, render_profile_text},
+    postgres::Address,
     yaml,
 };
 
@@ -45,6 +46,8 @@ pub enum Kind {
     View,
     Table,
     Incremental,
+    /// Keeps what every row was before it changed. Only dbt itself can make those, so never on DuckDB.
+    Snapshot,
     /// Never stored: its SQL is pasted into the models that use it.
     Ephemeral,
     /// Something outside the project that uses the data, such as a dashboard.
@@ -125,6 +128,9 @@ pub struct Check {
     pub needs: Vec<String>,
     #[serde(skip)]
     pub sql: Result<String, String>,
+    /// Only when dbt itself does this check. It changes whenever dbt would look for something else.
+    #[serde(skip)]
+    pub dbt: Option<String>,
 }
 
 impl Check {
@@ -134,7 +140,9 @@ impl Check {
     }
 
     pub fn fingerprint(&self) -> String {
-        hash(&[self.sql.as_deref().unwrap_or_default(), if self.blocking { "error" } else { "warn" }])
+        // What dbt made of it says where the tables are as well, and it's only there after a run.
+        let what = self.dbt.as_deref().or(self.sql.as_deref().ok()).unwrap_or_default();
+        hash(&[what, if self.blocking { "error" } else { "warn" }])
     }
 }
 
@@ -151,6 +159,8 @@ pub struct Profile {
     pub databases: Vec<(String, PathBuf)>,
     /// The database that dbt builds in, and that sources are in when they don't name one.
     pub main: Option<String>,
+    /// Where Postgres looks for a name without a schema.
+    pub search_path: Option<String>,
 }
 
 /// Which version of a project to read, and where its tables go.
@@ -184,10 +194,23 @@ pub struct Output {
     pub problem: Option<String>,
 }
 
+/// Who does the work in a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Way {
+    /// Gremlin itself, on DuckDB.
+    Dbt,
+    /// The dbt that someone has.
+    DbtOnPostgres,
+    /// Someone's own code, on Postgres.
+    Own,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Project {
     pub name: String,
     pub target: String,
+    pub way: Way,
     /// Parents always come before children.
     pub nodes: Vec<Node>,
     /// Parts of the project that Gremlin noticed but can't use yet.
@@ -220,6 +243,43 @@ impl Project {
         let (yml, name) = read_project(&site.files)?;
         let profile = text(&yml["profile"]).unwrap_or(name);
         read_profile(&site.root, &profile, site.target.as_deref(), &mut Notices::default())
+    }
+
+    /// Where the database of a project on Postgres is, and who to be there if that's someone else than who logs in.
+    pub fn postgres(root: &Path) -> Result<(Address, Option<String>)> {
+        let (yml, name) = read_project(root)?;
+        let name = text(&yml["profile"]).unwrap_or(name);
+        let target = read_profile(root, &name, None, &mut Notices::default())?.target;
+        let output = find_profile(root, &name)?.unwrap_or_default()["outputs"][&target].take();
+        let get = |keys: &[&str]| -> Result<Option<String>> {
+            let written = keys.iter().find_map(|key| text(&output[key]));
+            written.map(|t| render_profile_text(&t)).transpose().map_err(|why| anyhow::anyhow!("profiles.yml: {why}"))
+        };
+        let mut parts = Vec::new();
+        for (key, names) in [
+            ("host", &["host"][..]),
+            ("port", &["port"]),
+            ("user", &["user"]),
+            ("password", &["password", "pass"]),
+            ("dbname", &["dbname", "database"]),
+            ("sslmode", &["sslmode"]),
+            ("sslrootcert", &["sslrootcert"]),
+            ("sslcert", &["sslcert"]),
+            ("sslkey", &["sslkey"]),
+        ] {
+            let Some(value) = get(names)?.filter(|value| !value.is_empty()) else { continue };
+            parts.push(format!("{key}='{}'", value.replace('\\', r"\\").replace('\'', r"\'")));
+        }
+        let address = Address::parse(&parts.join(" ")).with_context(|| format!("Can't use the output {target} in profiles.yml"))?;
+        if address.setting("dbname").is_none() {
+            bail!("profiles.yml: the output {target} doesn't say which database it is (dbname)");
+        }
+        Ok((address, get(&["role"])?.filter(|role| !role.is_empty())))
+    }
+
+    /// The variables in dbt_project.yml, as they're written there.
+    pub fn vars(root: &Path) -> Result<String> {
+        Ok(read_project(root)?.0["vars"].to_string())
     }
 
     /// Every output in profiles.yml.
@@ -408,6 +468,7 @@ impl Loader {
         Ok(Project {
             name: self.name,
             target: self.profile.target.clone(),
+            way: Way::Dbt,
             nodes,
             notices: all.into_iter().collect(),
             obstacles: obstacles.into_iter().collect(),
@@ -944,7 +1005,7 @@ impl Loader {
                     self.notices.lack(format!("{} doesn't read any model, so it isn't run.", self.relative(&path)));
                     continue;
                 };
-                nodes[*owner].checks.push(Check { id, name, column: None, blocking, needs, sql });
+                nodes[*owner].checks.push(Check { id, name, column: None, blocking, needs, sql, dbt: None });
             }
         }
         Ok(())
@@ -1064,6 +1125,7 @@ impl Loader {
             blocking: !is_warning(config.get("severity")),
             needs,
             sql,
+            dbt: None,
         })
     }
 }
@@ -1424,7 +1486,7 @@ fn is_set(value: &Json) -> bool {
 }
 
 /// The profiles.yml that dbt would use.
-fn profile_file(root: &Path) -> Option<PathBuf> {
+pub fn profile_file(root: &Path) -> Option<PathBuf> {
     let mut places: Vec<PathBuf> = std::env::var_os("DBT_PROFILES_DIR").map(PathBuf::from).into_iter().collect();
     places.push(root.into());
     places.extend(std::env::home_dir().map(|h| h.join(".dbt")));
@@ -1499,6 +1561,7 @@ fn read_profile(root: &Path, name: &str, wanted: Option<&str>, notices: &mut Not
     if let Some(path) = show(&output["path"])? {
         result.path = path;
     }
+    result.search_path = show(&output["search_path"])?.filter(|path| !path.is_empty());
     if result.engine == "duckdb" {
         let main = show(&output["path"])?.map(|p| (None, p, true));
         let mut found: Vec<(Option<String>, String, bool)> = main.into_iter().collect();

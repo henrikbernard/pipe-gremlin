@@ -8,7 +8,7 @@ Gremlin turns it around. It builds and checks everything next to production firs
 rehearse  →  attack  →  look and confirm  →  swap  →  undo, if you want
 ```
 
-This guide is about dbt projects on DuckDB files. [Your own code on Postgres](custom-code.md#releases) goes the same way, with the same commands and the same launch pad. That guide says what's different there.
+This guide is about dbt projects on DuckDB files. dbt on Postgres [can't be released yet](postgres.md#dbt-on-postgres). [Your own code on Postgres](custom-code.md#releases) goes the same way, with the same commands and the same launch pad. That guide says what's different there.
 
 ## How a deploy goes
 

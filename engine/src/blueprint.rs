@@ -408,6 +408,11 @@ impl Table {
         self.links.iter().filter(move |link| !other.links.iter().any(|o| same(o, link)))
     }
 
+    /// The table by itself, without what ties it to something else or does something by itself.
+    pub fn alone(&self) -> Self {
+        Self { links: Vec::new(), triggers: Vec::new(), statistics: Vec::new(), ..self.clone() }
+    }
+
     /// Whether this is made in the same way. The names of keys and indexes don't count: a step that makes its table again
     /// every day can get another one every time. What it says about itself and where its numbers are is another matter too.
     pub fn is_like(&self, other: &Self) -> bool {

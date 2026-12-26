@@ -4,7 +4,7 @@ This repository holds two versions: [the rebuild](#the-rebuild), where you walk 
 
 ## The rebuild
 
-Your data pipeline becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. It works with dbt projects on DuckDB, and with [your own scripts on Postgres](#without-dbt). You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
+Your data pipeline becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. It works with dbt projects on DuckDB, and with [your own scripts on Postgres](#without-dbt). [dbt projects on Postgres](docs/postgres.md#dbt-on-postgres) can be built and checked, but not attacked or released yet. You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
 
 ![A dbt project as a factory. The gremlin stands next to a table with a red lamp and says that 51 of its rows have a station_id that matches nothing.](docs/world.webp)
 
@@ -62,7 +62,7 @@ After you change a table, run the factory again before you attack it. The result
 | `gremlin refresh --target prod` | Builds production again from today's raw data, with the version that's live. For cron: it asks nothing, and changes nothing when a check fails |
 | `gremlin releases --target prod` | Lists everything that was released |
 
-With dbt, `prod` is an output in your `profiles.yml`, and for now it has to be a DuckDB file. With [your own code](docs/custom-code.md#releases), it's one of the `targets` in `gremlin.yml`, on Postgres. [Deploying to production](docs/deploying.md) says what stops a release, how far you can go back, and what Gremlin can't do yet.
+With dbt, `prod` is an output in your `profiles.yml`, and for now it has to be a DuckDB file. dbt projects on Postgres can't go to production with Gremlin yet. With [your own code](docs/custom-code.md#releases), it's one of the `targets` in `gremlin.yml`, on Postgres. [Deploying to production](docs/deploying.md) says what stops a release, how far you can go back, and what Gremlin can't do yet.
 
 ### Without dbt
 
@@ -74,13 +74,13 @@ Is your pipeline a pile of Python and SQL that fills tables in Postgres (15 or n
 
 This is about dbt projects. For your own code, [it's in the guide](docs/custom-code.md#your-databases-stay-the-way-they-are).
 
-Gremlin runs your project on DuckDB and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in two more databases in that folder, which are deleted afterwards.
+With DuckDB, Gremlin runs your project itself and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. With Postgres, it starts your own dbt in a database that it made on the server in `GREMLIN_DB`, and copies the raw tables that your project uses there, in a transaction that can't write. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in two more databases in that folder, which are deleted afterwards.
 
 Only a release that you confirm, an undo or a refresh changes production. That also gives it a small extra schema, `gremlin`, with the list of releases.
 
 ### What it understands of dbt
 
-Models (view, table, incremental with `append`, `delete+insert` or a plain `merge`, ephemeral), seeds, sources, exposures, your own macros, variables, and generic and singular tests with `where` and `severity`. It says so when a project uses something it can't run yet: dbt packages, snapshots, Python models, hooks, unit tests, some incremental settings, or a warehouse other than DuckDB. Where dbt refuses something, so does Gremlin: a green factory should also be green in production.
+Models (view, table, incremental with `append`, `delete+insert` or a plain `merge`, ephemeral), seeds, sources, exposures, your own macros, variables, and generic and singular tests with `where` and `severity`. It says so when a project uses something it can't run yet: dbt packages, snapshots, Python models, hooks, unit tests, some incremental settings, or a warehouse other than DuckDB or Postgres. On Postgres your own dbt does the work, so there you can use everything that `dbt-postgres` can do. Where dbt refuses something, so does Gremlin: a green factory should also be green in production.
 
 ### What it looks like is code, too
 

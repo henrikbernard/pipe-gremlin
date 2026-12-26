@@ -1,4 +1,4 @@
-export type Kind = "source" | "seed" | "view" | "table" | "incremental" | "ephemeral" | "exposure" | "origin" | "step";
+export type Kind = "source" | "seed" | "view" | "table" | "incremental" | "snapshot" | "ephemeral" | "exposure" | "origin" | "step";
 
 export interface Check {
   id: string;
@@ -21,7 +21,7 @@ export interface ProjectNode {
   revision: string;
   /** Machines with the same one stand together. That's the schema, for a pipeline of someone's own code. */
   group: string | null;
-  /** The steps that make it. Empty for a dbt project. */
+  /** The steps that make it. Empty for dbt on DuckDB, and for a raw table that nothing uses. */
   makers: { step: string; run: string }[];
   /** Whether the gremlin can break a copy of it. */
   breakable: boolean;
@@ -30,6 +30,8 @@ export interface ProjectNode {
 export interface Project {
   name: string;
   target: string;
+  /** Who does the work: Gremlin on DuckDB, the dbt that someone has, or someone's own code. */
+  way: "dbt" | "dbt-on-postgres" | "own";
   nodes: ProjectNode[];
   notices: string[];
 }

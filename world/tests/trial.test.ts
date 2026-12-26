@@ -7,7 +7,7 @@ const node = (id: string, parents: string[] = [], more: Partial<ProjectNode> = {
   group: null, makers: [], breakable: !parents.length, ...more,
 });
 const project: Project = {
-  name: "p", target: "dev", notices: [],
+  name: "p", target: "dev", way: "dbt", notices: [],
   nodes: [
     node("orders"), node("unused"), node("clean", ["orders"], { checks: [{ id: "c1", name: "not_null", column: "amount" }] }),
     node("report", ["clean"]), node("live", ["clean"], { kind: "view" }), node("board", ["clean"], { kind: "exposure" }),
@@ -152,6 +152,7 @@ describe("an attack on someone's own code", () => {
   const by = (...steps: string[]) => ({ makers: steps.map((step) => ({ step, run: step })) });
   const own: Project = {
     ...project,
+    way: "own",
     nodes: [
       node("SQL Server", [], { kind: "origin", breakable: false, ...by("load") }), node("raw", ["SQL Server"], { breakable: true, ...by("load") }),
       node("silver", ["raw"], by("tables", "silver")), node("names", ["raw"], by("tables", "silver")), node("sales", ["silver"], { kind: "view", ...by("marts") }),

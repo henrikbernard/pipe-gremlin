@@ -5,7 +5,7 @@ import "@fontsource/ibm-plex-mono/latin-400.css";
 import "./styles.css";
 import { api, enter, listen, type Factory, type Pad, type Report, type Run, type ServerEvent, type Wish } from "./api";
 import { count } from "./flow";
-import { healthOf, isOwnCode, problems, remark, type Remark } from "./health";
+import { healthOf, isDbtOnPostgres, isLeftOut, isOwnCode, problems, remark, type Remark } from "./health";
 import { EMPTY, LAUNCH_PAD, lastText, padHealth, padRemark, platesOf, rocketOn, STAGE_TEXT, waitingText, working } from "./launch";
 import { attackable, openAttacks, raidOf, raidRemark, rawFor, verdictText } from "./trial";
 import { loadArt } from "./scene/assets";
@@ -234,6 +234,7 @@ function loose(id: string | null): void {
   const own = isOwnCode(here.project);
   // Someone's own code really runs, so they first get to read what that means.
   if (node && attackable(here.project, node)) return known(node.id) || seesRelease() || own ? lookInside(node.id, "Attacks") : void begin(() => api.attack(node.id), true);
+  if (isDbtOnPostgres(here.project)) return world.say({ text: "I can't attack a dbt project on Postgres yet." });
   const raw = rawFor(here.project, id);
   world.say(raw ? { node: raw.id, text: `I only break raw data, like ${raw.name}. Come along!` } : { text: own ? 'I only break raw data: what the steps with "from" in gremlin.yml bring in, and what\'s only made once. After a run, I know which tables that is.' : "There's no raw data here that I could break a copy of." });
 }
@@ -321,10 +322,11 @@ function drawHud(): void {
   projectName.textContent = project.name;
   const broken = problems(project, states).length;
   const machines = project.nodes.length === 1 ? "1 machine" : `${count(project.nodes.length)} machines`;
-  const left = project.nodes.filter((n) => states[n.id]?.status !== "built").length;
+  const used = project.nodes.filter((n) => !isLeftOut(project, n));
+  const left = used.filter((n) => states[n.id]?.status !== "built").length;
   const unchecked = project.nodes.filter((n) => healthOf(n, states[n.id]) === "unchecked").length;
   const mood = broken ? `${broken} need${broken === 1 ? "s" : ""} attention`
-    : left === project.nodes.length ? "nothing built yet"
+    : left === used.length ? "nothing built yet"
     : left ? `${left} to build`
     : unchecked ? `${unchecked} not checked yet` : "all working";
   const raided = run.running && project.nodes.find((n) => n.id === run.raid);

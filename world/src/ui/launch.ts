@@ -1,7 +1,7 @@
 // The launch pad's panel: where a release goes, what it would change, and the word that lets it go.
 import { api, type Entry, type Pad, type Project, type ProjectNode, type Release, type Run, type Target, type Wish } from "../api";
 import { count } from "../flow";
-import { isOwnCode } from "../health";
+import { isDbtOnPostgres, isOwnCode } from "../health";
 import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, STAGE_TEXT, summary, waitingText, working } from "../launch";
 import { cargoParts, examplesOf, type Examples } from "./cargo";
 import { h } from "./dom";
@@ -238,6 +238,7 @@ export class LaunchPanel {
   private departures(): HTMLElement[] {
     const { project, busy } = this.view;
     if (typeof this.targets === "string") return [note(this.targets)];
+    if (project && isDbtOnPostgres(project)) return [note("Gremlin can't deploy a dbt project on Postgres yet.")];
     const others = this.targets.filter((target) => !target.usual);
     const parts: HTMLElement[] = [];
     if (this.targets.length) {

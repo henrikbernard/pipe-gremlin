@@ -17,7 +17,7 @@ use gremlin::{
     production::{Entry, What},
     release::{Change, Pad, Stage, State, Wish},
 };
-use lab::{Lab, PSQL, Shelf, lab, shop};
+use lab::{Lab, PSQL, Shelf, lab, ready, shop};
 
 /// A project, and the production that it's released to.
 struct Dock {
@@ -152,6 +152,22 @@ fn a_pipeline_goes_to_production_and_back() {
     dock.undo().unwrap();
     assert_eq!(dock.all(), empty);
     assert!(dock.undo().unwrap_err().contains("no release"));
+}
+
+/// Gremlin knows from the last run what every step makes, although nothing is there yet.
+#[test]
+fn a_first_release_has_nothing_to_complain_about() {
+    let Some(lab) = shop() else { return };
+    drop(ready(&lab));
+    let Some(dock) = dock(Some(lab), "") else { return };
+    let mut events = dock.pad.subscribe();
+    dock.rehearse(&to_prod());
+    let mut seen = 0;
+    while let Ok(event) = events.try_recv() {
+        assert!(!event.contains("no step makes it"), "{event}");
+        seen += usize::from(event.contains("silver.orders"));
+    }
+    assert!(seen > 0);
 }
 
 #[test]

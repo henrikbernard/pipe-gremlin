@@ -495,6 +495,10 @@ pub fn render_profile_text(text: &str) -> Result<String, String> {
     }
     let mut env = Environment::new();
     env.add_function("env_var", |name: String, rest: Rest<Value>, named: Kwargs| read_env(&name, default_of(&rest, &named)?));
+    // These say what kind of value it is. Here, everything is text.
+    for name in ["as_number", "as_bool", "as_native", "as_text"] {
+        env.add_filter(name, |value: Value| value);
+    }
     env.render_str(text, ()).map_err(|e| explain(&e))
 }
 

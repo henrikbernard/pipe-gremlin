@@ -335,6 +335,9 @@ impl Runner {
         }
         let name = name_of(node).with_context(|| format!("There's no table to break at {}", node.name))?;
         if !node.breakable {
+            if self.setup().pipeline.dbt.is_some() {
+                bail!("The gremlin can't attack a dbt project on Postgres yet.");
+            }
             if lock(&self.catalog).get(&name).is_some_and(|thing| thing.foreign) {
                 bail!("The rows of {} are in another system, so the gremlin stays away from them.", node.name);
             }
@@ -526,7 +529,7 @@ impl Runner {
     /// Fails when someone changed a step since the raid began, also in gremlin.yml.
     fn unless_edited(&self, raid: &Raid) -> Result<()> {
         let settings = raid.setup.settings.again(&self.root);
-        let loaded = Pipeline::load(&self.root, &settings, &mut lock(&self.library));
+        let loaded = Pipeline::read(&self.root, &settings, &mut lock(&self.library), Some(&raid.setup.pipeline));
         let now = match loaded {
             Ok(mut now) => {
                 let notebook = lock(&self.notebook);
@@ -820,7 +823,7 @@ impl Stage<'_> {
             if damage.is_any() {
                 lock(self.dirt).steps.insert(step.name.clone());
             }
-            let turn = Turn { setup, at: raid.steps[i], output: &Output::default(), shift, limit };
+            let turn = Turn { setup, at: raid.steps[i], output: &Output::default(), shift, limit, order: &Order::default(), tell: &|_| {} };
             let act = self.runner.act(&turn, &mut crew, |now, _| raid.unless_edited(&now.settings, &now.pipeline))?;
             if !act.marks.is_empty() {
                 lock(self.dirt).add(&step.name, damage.is_any(), &act.marks, &lock(&self.runner.notebook).files);

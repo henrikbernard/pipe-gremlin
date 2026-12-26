@@ -30,7 +30,7 @@ use crate::{
         postgres::{Goal, Load, Seen, Source, Swap, change, journal, place, record, trusted, undo, undo_in},
         standing,
     },
-    project::{Kind, Node, Output},
+    project::{Kind, Node, Output, Project},
     runner::{Memory, Runner, Stage as Floor, base_name},
     warehouse::{Column, Rows, lock},
 };
@@ -144,10 +144,16 @@ fn pick(pipeline: &Pipeline, settings: &Settings, target: &str) -> Result<Addres
 }
 
 fn read_pipeline(folder: &Path, settings: &Settings) -> Result<Pipeline> {
+    if !folder.join(pipeline::FILE).is_file() {
+        bail!("Gremlin can't deploy a dbt project on Postgres yet. \"gremlin run\" and the world do work.");
+    }
     Pipeline::load(folder, settings, &mut Library::new(folder))
 }
 
 pub(super) fn targets(root: &Path) -> Result<Vec<Output>> {
+    if !root.join(pipeline::FILE).is_file() {
+        return Project::outputs(root);
+    }
     let settings = Settings::read(root);
     let pipeline = read_pipeline(root, &settings)?;
     let outputs = pipeline.targets.iter().map(|(name, slot)| {

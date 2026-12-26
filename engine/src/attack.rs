@@ -1329,6 +1329,7 @@ mod tests {
         let project = Project {
             name: String::new(),
             target: String::new(),
+            way: crate::project::Way::Own,
             nodes: nodes.collect(),
             notices: Vec::new(),
             obstacles: Vec::new(),

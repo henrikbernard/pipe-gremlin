@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NodeState, Project, ProjectNode, Run } from "../src/api";
 import { flowOf } from "../src/flow";
-import { healthOf, healthText, isOwnCode, problems, remark } from "../src/health";
+import { healthOf, healthText, isDbtOnPostgres, isLeftOut, isOwnCode, problems, remark } from "../src/health";
 
 const check = (name: string) => ({ id: name, name, column: "bike_id" });
 const node = (id: string, more: Partial<ProjectNode> = {}): ProjectNode => ({
@@ -46,7 +46,7 @@ describe("health", () => {
 
 describe("the gremlin", () => {
   const project: Project = {
-    name: "p", target: "dev", notices: [],
+    name: "p", target: "dev", way: "dbt", notices: [],
     nodes: [node("a"), node("b", { checks: [check("unique")] }), node("c", { checks: [check("not_null")] })],
   };
   it("asks for a first run", () => expect(remark(project, {}, idle).text).toContain("Press R"));
@@ -70,10 +70,10 @@ describe("the gremlin", () => {
 
 describe("a pipeline of someone's own code", () => {
   const makers = [{ step: "load", run: "python load.py" }];
-  const project = (nodes: ProjectNode[]): Project => ({ name: "p", target: "workshop", notices: [], nodes });
+  const project = (nodes: ProjectNode[]): Project => ({ name: "p", target: "workshop", way: "own", notices: [], nodes });
 
   it("is told apart from a dbt project", () => {
-    expect(isOwnCode(project([node("a")]))).toBe(false);
+    expect(isOwnCode({ ...project([node("a")]), way: "dbt" })).toBe(false);
     expect(isOwnCode(project([node("origin.till", { kind: "origin", makers }), node("a", { makers })]))).toBe(true);
   });
 
@@ -94,5 +94,31 @@ describe("a pipeline of someone's own code", () => {
   it("says which step is running", () => {
     const run: Run = { ...idle, running: true, total: 4, done: 1, now: "silver" };
     expect(remark(project([node("a", { makers })]), {}, run).text).toBe("Running silver. 1 of 4 done.");
+  });
+});
+
+describe("a dbt project on Postgres", () => {
+  const makers = [{ step: "sources", run: "Copy raw.a" }];
+  const raw = node("raw.a", { kind: "source", makers });
+  const unused = node("raw.b", { kind: "source" });
+  const project: Project = { name: "p", target: "workshop", way: "dbt-on-postgres", notices: [], nodes: [raw, unused, node("a", { makers: [{ step: "dbt", run: "dbt build" }] })] };
+
+  it("is told apart from someone's own code, and from dbt on DuckDB", () => {
+    expect([isOwnCode(project), isDbtOnPostgres(project)]).toEqual([false, true]);
+    expect(isDbtOnPostgres({ ...project, way: "dbt" })).toBe(false);
+    expect(isOwnCode({ ...project, way: "own" })).toBe(true);
+    expect(remark({ ...project, nodes: [unused] }, {}, idle).text).not.toContain("hasn't");
+  });
+
+  it("doesn't wait for a raw table that nothing uses", () => {
+    expect([isLeftOut(project, unused), isLeftOut(project, raw)]).toEqual([true, false]);
+    expect(remark(project, { "raw.a": built(), a: built() }, idle).text).toContain("Everything is built.");
+    expect(remark(project, { "raw.a": built() }, idle).text).toContain("1 machine hasn't");
+  });
+
+  it("says that raw data is copied, and what dbt couldn't build", () => {
+    expect([healthText(raw, "idle"), healthText(raw, "good"), healthText(node("a", { kind: "source" }), "good")]).toEqual(["Not copied yet", "Copied", "Built"]);
+    const wrong: NodeState = { ...built(), status: "error", message: "boom" };
+    expect(remark(project, { "raw.a": built(), a: wrong }, idle).text).toBe("a: it can't be built.");
   });
 });

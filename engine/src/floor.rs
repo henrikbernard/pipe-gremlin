@@ -104,9 +104,10 @@ pub struct RunRequest {
     pub node: Option<String>,
     /// Also rebuild what depends on it.
     pub downstream: bool,
-    /// Rebuild incremental models from scratch. For someone's own code: start with an empty database.
+    /// Rebuild incremental models from scratch. For someone's own code: start with an empty database. For dbt on Postgres it's
+    /// `dbt build --full-refresh`, so the raw data and snapshots stay.
     pub full_refresh: bool,
-    /// Also bring in new raw data, for someone's own code.
+    /// Also bring in new raw data, for a pipeline on Postgres.
     pub load: bool,
 }
 

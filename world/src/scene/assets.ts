@@ -46,8 +46,11 @@ export async function loadArt(): Promise<Art> {
   return { models: new Map(models), grass, earth };
 }
 
+/** A snapshot collects rows in the same way as an incremental table. */
+const ALIKE: Record<string, string> = { snapshot: "incremental" };
+
 export function modelOf(models: Models, name: string): Model {
-  const model = models.get(name);
+  const model = models.get(ALIKE[name] ?? name);
   if (!model) throw new Error(`There's no model called "${name}" in world/src/models.`);
   return model;
 }

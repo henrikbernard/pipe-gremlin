@@ -5,21 +5,24 @@ use std::{
     env, fs,
     ops::Range,
     path::Path,
+    sync::Arc,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    dbt::{self, Dbt},
     files::{Ledger, Library, News, Source, inside},
     jinja::{Relation, quote_ident, quote_text},
     lineage::{self, Said, Seen},
     postgres::{Address, Catalog, Name, encode, is_address, scheme},
     process::Surroundings,
     production::hex,
-    project::{Check, Kind, Maker, Node, Profile, Project, blank, hash},
+    project::{Check, Kind, Maker, Node, Profile, Project, Way, blank, hash},
+    runner::database_name,
     yaml,
 };
 
@@ -170,11 +173,26 @@ fn setting(name: &str, place: &str) -> Result<String> {
     Ok(name.into())
 }
 
-/// One command of someone's own.
+/// What a step does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Work {
+    /// A command of someone's own.
+    #[default]
+    Command,
+    /// Gremlin copies the raw data of a dbt project.
+    Sources,
+    /// dbt builds and checks everything.
+    Dbt,
+}
+
+/// One part of a pipeline. Mostly that's a command of someone's own.
 #[derive(Clone, Debug)]
 pub struct Step {
     pub name: String,
     pub run: String,
+    pub work: Work,
+    /// For dbt: changes when something in the project would come out in another way, or when the raw data comes from another place.
+    pub version: String,
     /// The other system that it brings data in from.
     pub from: Option<String>,
     /// Only for a new database, such as a script that makes the tables.
@@ -231,7 +249,13 @@ impl Step {
 
     /// What it's told to do.
     pub fn order(&self) -> String {
-        digest([&self.run].into_iter().chain(&self.uses).map(String::as_str))
+        let version = Some(&self.version).filter(|version| !version.is_empty());
+        digest([&self.run].into_iter().chain(&self.uses).chain(version).map(String::as_str))
+    }
+
+    /// The command to find files with. dbt says itself which ones it has.
+    pub fn command(&self) -> &str {
+        if self.work == Work::Command { &self.run } else { "" }
     }
 
     /// Finds out what's different since the last time that it ran, and so which version of it this is.
@@ -287,6 +311,8 @@ pub struct Pipeline {
     pub steps: Vec<Step>,
     checks: Vec<Wanted>,
     notices: Vec<String>,
+    /// For a dbt project: what dbt knows about it.
+    pub dbt: Option<Arc<Dbt>>,
 }
 
 /// What a step did the last times that it ran.
@@ -321,6 +347,11 @@ impl Trace {
         self.fingerprint == step.fingerprint && self.half.is_none()
     }
 
+    /// The same for a step that still has to do this again, somewhere else. So what it made before can still turn up.
+    pub fn to_come(&self) -> Self {
+        Self { half: Some(Box::default()), ..self.clone() }
+    }
+
     /// It starts now, and may never get to the end.
     pub fn begin(&mut self, step: &Step) {
         let half = self.half.get_or_insert_default();
@@ -337,8 +368,9 @@ impl Trace {
 /// By step.
 pub type Traces = BTreeMap<String, Trace>;
 
+/// Whether Gremlin runs this project step by step on Postgres: someone's own code, or dbt.
 pub fn exists(root: &Path) -> bool {
-    root.join(FILE).is_file()
+    root.join(FILE).is_file() || dbt::is_here(root)
 }
 
 /// Refuses what nobody would ever notice: a setting with a typing error in it.
@@ -358,6 +390,79 @@ fn text(value: &Json, place: &str) -> Result<String> {
 }
 
 impl Pipeline {
+    /// The pipeline in this folder, whichever kind it is. dbt only reads its project again when something is different.
+    pub fn read(root: &Path, settings: &Settings, library: &mut Library, last: Option<&Self>) -> Result<Self> {
+        if root.join(FILE).is_file() {
+            return Self::load(root, settings, library);
+        }
+        Self::of_dbt(root, settings, last.and_then(|last| last.dbt.as_deref()))
+    }
+
+    /// The pipeline of a dbt project: Gremlin brings the raw data in, and dbt does the rest.
+    fn of_dbt(root: &Path, settings: &Settings, last: Option<&Dbt>) -> Result<Self> {
+        let name = Project::name(root)?;
+        let step = |name: &str, work: Work| Step {
+            name: name.into(),
+            run: String::new(),
+            work,
+            version: String::new(),
+            from: None,
+            once: false,
+            only_release: false,
+            uses: Vec::new(),
+            files: Vec::new(),
+            fingerprint: String::new(),
+            news: News::Changed,
+            danger: None,
+        };
+        let database = Slot::Parts {
+            host: dbt::HOST.into(),
+            port: Some(dbt::PORT.into()),
+            name: dbt::DATABASE.into(),
+            user: Some(dbt::USER.into()),
+            password: Some(dbt::PASSWORD.into()),
+        };
+        let mut pipeline = Self {
+            database,
+            build_on: dbt::BUILD_ON.into(),
+            targets: Vec::new(),
+            steps: vec![step(dbt::SOURCES, Work::Sources), step(dbt::BUILD, Work::Dbt)],
+            checks: Vec::new(),
+            notices: Vec::new(),
+            dbt: None,
+            name,
+        };
+        let (server, own) = (pipeline.server(settings)?, database_name(root, &pipeline.name));
+        let around = pipeline.surroundings(&pipeline.steps[1], settings, &server, &own);
+        let read = Dbt::new(root, &own, settings)?.read(root, &around, last);
+        // What a macro prints can be in there.
+        let read = read.map_err(|why| anyhow!(settings.secrets(&pipeline).hide(&format!("{why:#}"))))?;
+        pipeline.adopt(read);
+        pipeline.compare(root, &Traces::new(), &Ledger::default());
+        Ok(pipeline)
+    }
+
+    /// Goes on with what dbt says about the project now.
+    pub fn adopt(&mut self, read: Dbt) {
+        for step in &mut self.steps {
+            match step.work {
+                Work::Command => {}
+                Work::Sources => {
+                    let names: Vec<String> = read.manifest.raw().into_iter().map(|(_, name)| name.to_string()).collect();
+                    step.from = Some(read.origin());
+                    step.run = format!("Copy {} from {}", names.join(", "), read.origin());
+                    step.version = read.origin_print();
+                }
+                Work::Dbt => {
+                    step.run = "dbt build".into();
+                    step.version.clone_from(&read.manifest.version);
+                }
+            }
+        }
+        self.notices.clone_from(&read.manifest.notices);
+        self.dbt = Some(Arc::new(read));
+    }
+
     pub fn load(root: &Path, settings: &Settings, library: &mut Library) -> Result<Self> {
         let written = fs::read_to_string(root.join(FILE)).with_context(|| format!("Can't read {FILE}"))?;
         let yml = yaml::parse(&written).with_context(|| format!("{FILE} isn't valid YAML"))?;
@@ -427,7 +532,7 @@ impl Pipeline {
                 slot.names()[0]
             ));
         }
-        let mut pipeline = Self { name, database, build_on, targets, steps, checks, notices };
+        let mut pipeline = Self { name, database, build_on, targets, steps, checks, notices, dbt: None };
         pipeline.look(library);
         for at in 0..pipeline.steps.len() {
             pipeline.guard(at, settings);
@@ -447,7 +552,7 @@ impl Pipeline {
 
     /// Finds the files behind every step, the way they are now.
     pub fn look(&mut self, library: &mut Library) {
-        let found = library.find(self.steps.iter().map(|step| step.run.as_str()));
+        let found = library.find(self.steps.iter().map(Step::command));
         for (step, files) in self.steps.iter_mut().zip(found) {
             step.files = files;
         }
@@ -455,6 +560,10 @@ impl Pipeline {
 
     /// Finds out whether it's safe to run this step, with what's in its files and with these settings.
     pub fn guard(&mut self, at: usize, settings: &Settings) {
+        // Gremlin decides itself where dbt goes, and tells it not to read .env.
+        if self.steps[at].work != Work::Command {
+            return;
+        }
         let own = self.database.names().into_iter().chain(self.targets.iter().flat_map(|(_, slot)| slot.names()));
         let danger = danger(&self.steps[at], &own.collect::<Vec<_>>(), &self.build_on, settings);
         self.steps[at].danger = danger;
@@ -468,10 +577,15 @@ impl Pipeline {
         }
     }
 
-    /// The same pipeline with another version of this step.
-    pub fn with(&self, step: &Step) -> Self {
+    /// The same pipeline with another version of this step, and what dbt said about the project then.
+    pub fn with(&self, step: &Step, dbt: Option<&Arc<Dbt>>) -> Self {
         let steps = self.steps.iter().map(|old| if old.name == step.name { step } else { old });
-        Self { steps: steps.cloned().collect(), ..self.clone() }
+        let mut pipeline = Self { steps: steps.cloned().collect(), ..self.clone() };
+        if let Some(dbt) = dbt {
+            pipeline.notices.clone_from(&dbt.manifest.notices);
+            pipeline.dbt = Some(dbt.clone());
+        }
+        pipeline
     }
 
     /// The Postgres to build on.
@@ -565,7 +679,34 @@ impl Pipeline {
         let mut back: Vec<(String, String)> = Vec::new();
         // Whether a machine only counts the rows of another one, whoever fills it.
         let mut counts: HashMap<(String, String), bool> = HashMap::new();
+        let machine = |name: &Name| {
+            let thing = &catalog[name];
+            let kind = if thing.definition.is_some() { Kind::View } else { Kind::Table };
+            Node {
+                description: thing.description.clone(),
+                columns: thing.columns.clone(),
+                compiled: thing.definition.clone().unwrap_or_default(),
+                group: Some(name.schema.clone()),
+                relation: Some(relation(name)),
+                ..blank(table_id(name), name.to_string(), kind)
+            }
+        };
         for (at, (step, made)) in steps.iter().zip(&made).enumerate() {
+            if let Some(dbt) = self.dbt.as_ref().filter(|_| step.work != Work::Command) {
+                // dbt says itself what there is, also before anything has run.
+                for node in dbt.manifest.nodes.iter().filter(|node| (node.kind == Kind::Source) == (step.work == Work::Sources)) {
+                    nodes.insert(node.id.clone(), node.clone());
+                    web.add(&node.id);
+                    node.parents.iter().for_each(|parent| web.join(parent, &node.id));
+                }
+                // What it doesn't talk about is there as well, such as the table that a hook writes in.
+                for name in made.iter().filter(|name| step.work == Work::Dbt && !nodes.contains_key(&table_id(name))).collect::<Vec<_>>() {
+                    let node = Node { makers: vec![step.maker(Vec::new())], fingerprint: step.fingerprint.clone(), ..machine(name) };
+                    web.add(&node.id);
+                    nodes.insert(node.id.clone(), node);
+                }
+                continue;
+            }
             let origin = step.from.as_ref().map(|from| {
                 let id = format!("origin.{from}");
                 let node = nodes.entry(id.clone()).or_insert_with(|| blank(id.clone(), from.clone(), Kind::Origin));
@@ -607,16 +748,8 @@ impl Pipeline {
                 catalog[name].has_rows() && shown(parent).iter().filter(first).any(|table| said.takes_old(name, parent, table))
             };
             for name in made {
-                let (id, thing) = (table_id(name), &catalog[name]);
-                let kind = if thing.definition.is_some() { Kind::View } else { Kind::Table };
-                let node = nodes.entry(id.clone()).or_insert_with(|| Node {
-                    description: thing.description.clone(),
-                    columns: thing.columns.clone(),
-                    compiled: thing.definition.clone().unwrap_or_default(),
-                    group: Some(name.schema.clone()),
-                    relation: Some(relation(name)),
-                    ..blank(id.clone(), name.to_string(), kind)
-                });
+                let id = table_id(name);
+                let node = nodes.entry(id.clone()).or_insert_with(|| machine(name));
                 let old = takes(name).filter(|parent| keeps(name, parent)).map(table_id).collect();
                 node.makers.push(Maker { old, ..step.maker(takes(name).map(table_id).collect()) });
                 node.fingerprint = hash(&[&node.fingerprint, &step.fingerprint]);
@@ -647,7 +780,8 @@ impl Pipeline {
 
         // Only what comes from somewhere else, or is made once and never again. Breaking a table that a step makes
         // again every time wouldn't last. And whoever writes in a foreign table writes in the other system.
-        for name in all.iter().filter(|name| catalog[**name].definition.is_none() && !catalog[**name].foreign) {
+        // The gremlin can't attack a dbt project on Postgres yet.
+        for name in all.iter().filter(|name| self.dbt.is_none() && catalog[**name].definition.is_none() && !catalog[**name].foreign) {
             let Some(node) = nodes.get_mut(&table_id(name)) else { continue };
             node.breakable = self.first_load(node).is_some();
         }
@@ -690,14 +824,17 @@ impl Pipeline {
             node.counts = parents.iter().filter(counted).cloned().collect();
             node.parents = parents;
             let files = self.files_of(&node);
-            node.file = files.first().map(|file| file.path.to_string_lossy().into_owned());
+            node.file = files.first().map(|file| file.path.to_string_lossy().into_owned()).or(node.file.take());
             let texts: Vec<&str> = files.iter().filter_map(|file| file.text()).collect();
             node.revision = hash(&[&node.compiled, &node.fingerprint, &texts.concat()]);
             sorted.push(node);
         }
+        // What dbt made with another version of the project can still be right. It says so the next time.
+        let known = |(name, _): &(&String, &Trace)| self.step(name).is_none_or(|step| step.work == Work::Command);
         let left: Vec<String> = traces
-            .values()
-            .flat_map(|trace| &trace.writes)
+            .iter()
+            .filter(known)
+            .flat_map(|(_, trace)| &trace.writes)
             .filter(|name| catalog.contains_key(*name) && !all.contains(name))
             .map(Name::to_string)
             .collect::<BTreeSet<_>>()
@@ -713,6 +850,7 @@ impl Pipeline {
         Project {
             name: self.name.clone(),
             target: "workshop".into(),
+            way: if self.dbt.is_some() { Way::DbtOnPostgres } else { Way::Own },
             nodes: sorted,
             notices,
             obstacles: Vec::new(),
@@ -801,7 +939,20 @@ impl Step {
         };
         let list = format!("{name}.uses");
         let uses = uses.iter().map(|one| setting(one.as_str().unwrap_or_default(), &list)).collect::<Result<_>>()?;
-        Ok(Self { name, run, from, once, only_release, uses, files: vec![], fingerprint: String::new(), news: News::Changed, danger: None })
+        Ok(Self {
+            name,
+            run,
+            work: Work::Command,
+            version: String::new(),
+            from,
+            once,
+            only_release,
+            uses,
+            files: vec![],
+            fingerprint: String::new(),
+            news: News::Changed,
+            danger: None,
+        })
     }
 
     fn maker(&self, takes: Vec<String>) -> Maker {
@@ -871,6 +1022,7 @@ impl Wanted {
             blocking: self.blocking,
             needs: vec![node.into()],
             sql: Ok(self.sql.clone()),
+            dbt: None,
         }
     }
 }
@@ -1015,6 +1167,11 @@ impl Settings {
     fn all(&self) -> impl Iterator<Item = (String, String)> {
         let set = env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
         set.chain(self.file.clone())
+    }
+
+    /// Whether this is only in the file of the project, and not in the terminal.
+    pub fn only_in_file(&self, name: &str) -> bool {
+        env::var_os(name).is_none() && self.file.contains_key(name)
     }
 
     /// Everything that nobody should see on a screen or in a file.

@@ -117,7 +117,7 @@ struct RunArgs {
     /// Rebuild incremental models from scratch. With gremlin.yml: start with an empty database
     #[arg(long)]
     full_refresh: bool,
-    /// Also run the steps that bring in new raw data (only with gremlin.yml)
+    /// Also bring in new raw data: the steps that do that in gremlin.yml, or the sources of a dbt project on Postgres
     #[arg(long, conflicts_with = "select")]
     load: bool,
 }
@@ -278,13 +278,13 @@ fn run(args: RunArgs) -> Result<bool> {
     Ok(summary(&engine, &run, |node| planned.contains(&node.id)))
 }
 
-/// Runs a pipeline of someone's own code.
+/// Runs a pipeline of someone's own code, or dbt on Postgres.
 fn run_steps(args: RunArgs) -> Result<bool> {
     let runner = Arc::new(Runner::open(&args.project)?);
     let node = args.select.as_deref().map(|name| find(&runner.project(), name)).transpose()?;
     let request = RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh, load: args.load };
     let plan = runner.plan(&request)?;
-    let (names, whole) = (plan.names(), args.select.is_none());
+    let (scope, whole) = (plan.scope(), args.select.is_none());
     stop_when_asked(runner.clone())?;
     let run = followed(&runner, || runner.execute(plan))?;
     for notice in &runner.project().notices {
@@ -293,7 +293,7 @@ fn run_steps(args: RunArgs) -> Result<bool> {
     if run.stopped {
         return Err(Stopped.into());
     }
-    let mine = |node: &Node| node.error.is_some() || node.makers.iter().any(|maker| names.contains(&maker.step));
+    let mine = |node: &Node| node.error.is_some() || scope.has(node);
     // What nothing made this time is still part of it, and so is what's wrong with that.
     let (project, states) = (runner.project(), runner.states());
     let bad = |node: &Node| {
@@ -396,6 +396,8 @@ fn next(events: &mut Receiver<Arc<str>>) -> Option<Json> {
 #[derive(Default)]
 struct Lines {
     names: BTreeMap<String, String>,
+    /// The raw tables of a dbt project. dbt only checks those.
+    raw: HashSet<String>,
     width: usize,
     shown: HashSet<String>,
     /// The step that's running, in a pipeline of someone's own code.
@@ -409,6 +411,8 @@ impl Lines {
         // New tables can turn up with every step.
         if let Some(nodes) = event["project"]["nodes"].as_array() {
             self.names = nodes.iter().filter_map(|n| Some((n["id"].as_str()?.into(), n["name"].as_str()?.into()))).collect();
+            let raw = |n: &&Json| n["kind"] == "source" && n["makers"].as_array().is_some_and(|makers| !makers.is_empty());
+            self.raw = nodes.iter().filter(raw).filter_map(|n| Some(n["id"].as_str()?.into())).collect();
             self.width = self.width.max(self.names.values().map(|name| name.chars().count()).max().unwrap_or(0));
         }
         if let Some(step) = event["run"]["now"].as_str().filter(|step| self.step.as_deref() != Some(step)) {
@@ -426,6 +430,11 @@ impl Lines {
             Some("error") => ("✗", state["message"].as_str().unwrap_or_default().to_string()),
             _ => return,
         };
+        // dbt only checks the raw tables, and why something failed comes when it's done.
+        let early = matches!(state["status"].as_str(), Some("error" | "skipped")) && state["message"].is_null();
+        if self.step.as_deref() == Some(gremlin::dbt::BUILD) && (early || self.raw.contains(id)) {
+            return;
+        }
         if self.shown.insert(id.into()) {
             let (edge, name) = (if self.step.is_some() { "  " } else { "" }, self.names.get(id).map_or(id, String::as_str));
             if self.step.is_some() && line.contains('\n') && line == self.said {
@@ -454,6 +463,9 @@ fn is_used(project: &Project, node: &Node) -> bool {
 fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Result<bool> {
     let until = minutes.map(|minutes| Instant::now() + Duration::from_secs(60 * u64::from(minutes)));
     let own = pipeline::exists(&folder);
+    if own && !folder.join(pipeline::FILE).is_file() {
+        bail!("The gremlin can't attack a dbt project on Postgres yet.");
+    }
     let factory: Arc<dyn Factory> = if own { Arc::new(Runner::open(&folder)?) } else { Arc::new(Engine::open(&folder)?) };
     let project = factory.project();
     let (used, unused): (Vec<&Node>, Vec<&Node>) = project.nodes.iter().filter(|n| n.breakable).partition(|n| {
@@ -779,6 +791,7 @@ fn word(kind: Kind) -> &'static str {
         Kind::Seed => "seed",
         Kind::View => "view",
         Kind::Incremental => "incremental",
+        Kind::Snapshot => "snapshot",
         _ => "table",
     }
 }

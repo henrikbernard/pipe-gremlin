@@ -52,7 +52,8 @@ const model = (name: string) => {
 };
 
 // So that a new kind can't be forgotten here.
-const KINDS = Object.keys({ source: 0, seed: 0, view: 0, table: 0, incremental: 0, ephemeral: 0, exposure: 0, origin: 0, step: 0 } satisfies Record<Kind, 0>);
+// A snapshot looks like an incremental table.
+const KINDS = Object.keys({ source: 0, seed: 0, view: 0, table: 0, incremental: 0, ephemeral: 0, exposure: 0, origin: 0, step: 0 } satisfies Record<Exclude<Kind, "snapshot">, 0>);
 const PLACES = ["foundation", "gate", "hood", "dock", "dock-end"];
 const NATURE = ["tree", "pine", "bush", "rock", "tuft", "flower", "ore"];
 const PEOPLE = ["gremlin", "engineer"];

@@ -14,6 +14,9 @@ use crate::{floor::Shift, warehouse::lock};
 /// This much of what a command says is kept: the end of it.
 const KEPT: usize = 64 << 10;
 
+/// Gets every line as soon as it's there. The answer is what people get to see of it.
+pub type Ear = Box<dyn Fn(&str) -> Option<String> + Send>;
+
 /// What a command says, also while it's still running.
 #[derive(Clone, Default)]
 pub struct Output(Arc<Mutex<Tail>>);
@@ -22,17 +25,59 @@ pub struct Output(Arc<Mutex<Tail>>);
 struct Tail {
     bytes: VecDeque<u8>,
     cut: bool,
+    ear: Option<Ear>,
+    /// A line that isn't finished yet, for the ear.
+    part: Vec<u8>,
+}
+
+impl Tail {
+    fn keep(&mut self, bytes: &[u8]) {
+        self.bytes.extend(bytes);
+        let extra = self.bytes.len().saturating_sub(KEPT);
+        if extra > 0 {
+            self.bytes.drain(..extra);
+            self.cut = true;
+        }
+    }
+
+    fn hear(&mut self, line: &[u8]) {
+        let shown = self.ear.as_ref().and_then(|ear| ear(&String::from_utf8_lossy(line)));
+        shown.into_iter().for_each(|text| self.keep(format!("{text}\n").as_bytes()));
+    }
 }
 
 impl Output {
+    /// For a program that writes for other programs.
+    pub fn listen(&self, ear: Ear) {
+        lock(&self.0).ear = Some(ear);
+    }
+
+    /// Nothing else is coming, so nobody has to listen any more.
+    pub fn close(&self) {
+        let mut tail = lock(&self.0);
+        let part = std::mem::take(&mut tail.part);
+        if !part.is_empty() {
+            tail.hear(&part);
+        }
+        tail.ear = None;
+    }
+
+    /// Adds something that Gremlin says itself.
+    pub fn say(&self, line: &str) {
+        lock(&self.0).keep(format!("{line}\n").as_bytes());
+    }
+
     fn add(&self, bytes: &[u8]) {
         let mut tail = lock(&self.0);
-        tail.bytes.extend(bytes);
-        let extra = tail.bytes.len().saturating_sub(KEPT);
-        if extra > 0 {
-            tail.bytes.drain(..extra);
-            tail.cut = true;
+        if tail.ear.is_some() {
+            tail.part.extend(bytes);
+            while let Some(end) = tail.part.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = tail.part.drain(..=end).collect();
+                tail.hear(&line[..end]);
+            }
+            return;
         }
+        tail.keep(bytes);
     }
 
     /// Without colours, and of a line that was written over again and again only the last version.

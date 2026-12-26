@@ -19,15 +19,31 @@ export const HEALTH_TEXT: Record<Health, string> = {
 };
 
 /** The same in a few words, for this machine. Another system isn't built, and neither is a step that makes no table. */
-export function healthText({ kind }: ProjectNode, health: Health): string {
+export function healthText({ kind, makers }: ProjectNode, health: Health): string {
   const words: Partial<Record<Health, string>> = kind === "origin" ? { idle: "Not loaded yet", good: "Loaded", changed: "Changed since it was loaded" }
-    : kind === "step" ? { idle: "Hasn't run yet", good: "Done", changed: "Changed since it ran" } : {};
+    : kind === "step" ? { idle: "Hasn't run yet", good: "Done", changed: "Changed since it ran" }
+    : kind === "source" && makers.length ? { idle: "Not copied yet", good: "Copied", unchecked: "Copied, not checked yet", warning: "Copied, with warnings" } : {};
   return words[health] ?? HEALTH_TEXT[health];
 }
 
 /** Whether the project is someone's own code instead of dbt. */
 export function isOwnCode(project: Project): boolean {
-  return project.nodes.some((node) => node.makers.length > 0);
+  return project.way === "own";
+}
+
+/** On Postgres, the dbt that someone has does the work. */
+export function isDbtOnPostgres(project: Project): boolean {
+  return project.way === "dbt-on-postgres";
+}
+
+/** What dbt does before or after everything else. */
+export function isHook(node: ProjectNode): boolean {
+  return node.id.startsWith("operation.");
+}
+
+/** A raw table that nothing uses stays where it is, so there's nothing to see in it. */
+export function isLeftOut(project: Project, node: ProjectNode): boolean {
+  return node.kind === "source" && !node.makers.length && isDbtOnPostgres(project);
 }
 
 export function failedChecks(node: ProjectNode, state?: NodeState): { check: Check; result: CheckState }[] {
@@ -115,13 +131,13 @@ export function remark(project: Project, states: States, run: Run, index = 0): R
     const halted = node.checks.some((c) => state?.checks[c.id]?.status === "error" && state.checks[c.id]!.stops);
     const worst = failed.find((f) => f.result.stops) ?? (halted ? undefined : failed[0]);
     const more = found.length > 1 ? ` (${(index % found.length) + 1} of ${found.length})` : "";
-    const crashed = node.kind === "step" || node.kind === "origin" ? "it stopped with an error" : node.makers.length ? "the step that makes it stopped with an error" : "it can't be built";
+    const crashed = node.kind === "step" || node.kind === "origin" ? "it stopped with an error" : node.makers.length && isOwnCode(project) ? "the step that makes it stopped with an error" : "it can't be built";
     const why = worst ? failureText(worst.check, worst.result.failures ?? 0) : node.error ? "it can't be built" : state?.status === "error" ? crashed : "a check couldn't run";
     return { node: node.id, text: `${node.name}: ${why}.${more}` };
   }
   const changed = project.nodes.find((n) => states[n.id]?.status === "changed");
   if (changed) return { node: changed.id, text: `${changed.name} has changed since it was built. Press R to rebuild.` };
-  const waiting = project.nodes.filter((n) => states[n.id]?.status !== "built").length;
+  const waiting = project.nodes.filter((n) => states[n.id]?.status !== "built" && !isLeftOut(project, n)).length;
   if (waiting) return { text: `${waiting === 1 ? "1 machine hasn't" : `${count(waiting)} machines haven't`} been built yet. Press R to run the factory.` };
   const checks = project.nodes.flatMap((n) => n.checks.map((c) => states[n.id]?.checks[c.id]?.status));
   const passed = checks.filter((status) => status === "passed").length;

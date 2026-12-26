@@ -462,6 +462,7 @@ pub fn build(conn: &Connection, node: &Node, full_refresh: bool) -> Result<u64> 
     let relation = node.relation.as_ref().context("This node has no table")?;
     let place = &relation.sql;
     match node.kind {
+        Kind::Snapshot => bail!("Only dbt itself can make a snapshot."),
         Kind::Source | Kind::Exposure => count(conn, place),
         Kind::Origin | Kind::Step => bail!("A dbt project doesn't have these"),
         Kind::Ephemeral => count(conn, &format!("({}\n)", node.compiled)),
