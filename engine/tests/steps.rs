@@ -15,6 +15,7 @@ use gremlin::{
     floor::{CheckStatus, Factory, RunRequest, Status},
     postgres::Address,
     project::Kind,
+    release::Pad,
     runner::Runner,
     server::{App, watch},
 };
@@ -598,7 +599,8 @@ fn says_when_the_files_are_fine_again() {
     let runner = lab.open();
     let mut events = runner.subscribe();
     let address = "127.0.0.1:4747".parse().unwrap();
-    watch(Arc::new(App { workshop: runner, pad: None, key: String::new(), ticket: Mutex::default(), address }));
+    let pad = Arc::new(Pad::beside_own(&runner));
+    watch(Arc::new(App { workshop: runner, pad, key: String::new(), ticket: Mutex::default(), address }));
     let yml = fs::read_to_string(lab.dir.path().join("gremlin.yml")).unwrap();
     let mut answer = |yml: &str, kind: &str| {
         for turn in 0..300 {

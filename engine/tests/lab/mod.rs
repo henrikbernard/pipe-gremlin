@@ -21,6 +21,47 @@ use gremlin::{
 };
 use tempfile::TempDir;
 
+/// Databases that a test makes for itself. They're gone when it's done.
+pub struct Shelf {
+    pub server: String,
+    pub made: Vec<String>,
+}
+
+impl Shelf {
+    pub fn new() -> Option<Self> {
+        let server = server()?;
+        Some(Self { server, made: Vec::new() })
+    }
+
+    /// Makes one, with a name that nothing else has.
+    pub fn database(&mut self, name: &str) -> postgres::Client {
+        let name = format!("test_{name}_{}", gremlin::release::new_id().unwrap());
+        let address = Address::parse(&self.server).unwrap();
+        address.connect(None).unwrap().batch_execute(&format!("CREATE DATABASE {name}")).unwrap();
+        self.made.push(name.clone());
+        address.connect(Some(&name)).unwrap()
+    }
+}
+
+impl Drop for Shelf {
+    fn drop(&mut self) {
+        let Ok(mut admin) = Address::parse(&self.server).unwrap().connect(None) else { return };
+        for name in &self.made {
+            let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+        }
+    }
+}
+
+/// The Postgres for the tests, if there is one.
+fn server() -> Option<String> {
+    let server = env::var("GREMLIN_TEST_DB").ok();
+    if server.is_none() {
+        assert!(env::var_os("CI").is_none(), "There has to be a Postgres in CI");
+        eprintln!("Skipped: GREMLIN_TEST_DB isn't set. \"make check\" does that.");
+    }
+    server
+}
+
 /// A project in a folder of its own, and the databases that belong to it.
 pub struct Lab {
     pub dir: TempDir,
@@ -29,11 +70,7 @@ pub struct Lab {
 }
 
 pub fn lab(yml: &str, files: &[(&str, &str)]) -> Option<Lab> {
-    let Ok(server) = env::var("GREMLIN_TEST_DB") else {
-        assert!(env::var_os("CI").is_none(), "There has to be a Postgres in CI");
-        eprintln!("Skipped: GREMLIN_TEST_DB isn't set. \"make check\" does that.");
-        return None;
-    };
+    let server = server()?;
     let lab = Lab { dir: TempDir::new().unwrap(), server, extra: Vec::new() };
     lab.write(".env", &format!("BUILD_DB={}\nPROD_DB=postgresql://boss:hunter2-prod@prod.invalid/live\n", lab.server));
     let head = "name: Lab\ndatabase: TARGET_DB\nbuild_on: BUILD_DB\ntargets: {prod: PROD_DB}\n";
@@ -49,6 +86,10 @@ impl Lab {
         let path = self.dir.path().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    pub fn text(&self, path: &str) -> String {
+        fs::read_to_string(self.dir.path().join(path)).unwrap()
     }
 
     pub fn change(&self, path: &str, old: &str, new: &str) {

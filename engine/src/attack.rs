@@ -230,6 +230,11 @@ impl Digest {
         Difference::between(self, other) == Difference::default()
     }
 
+    /// The columns that have other values in a later version.
+    pub fn other_values(&self, now: &Self) -> BTreeSet<String> {
+        Difference::between(self, now).columns
+    }
+
     fn same_rows(&self, other: &Self) -> bool {
         let near = |(a, b): (&Link, &Link)| close(a.sum, b.sum, a.size.max(b.size) * a.tolerance);
         self.whole == other.whole && self.links.len() == other.links.len() && self.links.iter().zip(&other.links).all(near)

@@ -1,10 +1,14 @@
 //! A release: the project built next to production, so that it's clear what would change before anything
 //! does.
 
+mod files;
+mod own;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{ErrorKind, Write},
+    ops::Deref,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock},
@@ -22,10 +26,12 @@ use tokio::sync::broadcast;
 use crate::{
     attack::{self, Outcome},
     engine::Engine,
-    floor::{CheckStatus, Events, NodeState, RaidRequest, RunRequest, Shift, Shifts, Status, Stopped, guarded},
+    floor::{CheckStatus, Events, Factory, NodeState, RaidRequest, RunRequest, Shift, Shifts, Status, Stopped, guarded},
     jinja::{Relation, quote_ident},
+    pipeline,
     production::{self, BEFORE, Entry, Goal, Outdated, Past, Place, Record, Shape, Step, Swap, UNTOUCHED, What, place, title},
-    project::{JOURNAL, Kind, Node, Profile, Project, RELEASE, Site, leads_to},
+    project::{JOURNAL, Kind, Node, Output, Profile, Project, RELEASE, Site, leads_to},
+    runner::Runner,
     warehouse::{Annex, Column, Lease, Patience, Warehouse, count, lock, own_folder, refuse_link, within_limit},
 };
 
@@ -37,15 +43,19 @@ pub const HOLD: Duration = Duration::from_secs(60 * 60);
 /// rows is shown.
 const DETAILS: Duration = Duration::from_secs(60);
 
+/// What helps when a project with gremlin.yml has nowhere to go.
+pub const NO_TARGETS: &str =
+    "gremlin.yml has no targets yet. Add \"targets: {prod: PROD_DB}\", with the name of the setting that leads to production.";
+
 /// What someone wants to release.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Wish {
-    /// The name of an output in profiles.yml.
+    /// The name of an output in profiles.yml, or of a target in gremlin.yml.
     pub target: String,
     /// The number of an earlier release, to use that version of the project again.
     pub from: Option<u64>,
-    /// Build incremental tables from scratch.
+    /// Build incremental tables from scratch. With someone's own code, that's every table.
     pub full_refresh: bool,
     /// Whether the gremlin stays away from it.
     pub no_attacks: bool,
@@ -78,6 +88,8 @@ pub enum Change {
     /// The same rows in another order.
     Shuffled,
     Same,
+    /// The code throws it away.
+    Gone,
 }
 
 /// What a release does to one table or view.
@@ -117,8 +129,6 @@ pub struct Hole {
 /// Everything there is to know about the release that's on the pad.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct State {
-    /// Why nothing can be released here at all.
-    pub closed: Option<String>,
     pub stage: Stage,
     /// Stands for this one rehearsal. A confirmation is only good for this one.
     pub id: String,
@@ -129,7 +139,7 @@ pub struct State {
     /// What else someone asked for, to do the same again.
     pub full_refresh: bool,
     pub no_attacks: bool,
-    /// The file of the production database, and whether it doesn't exist yet.
+    /// The file of the production database, and whether it doesn't exist yet. For a Postgres, it's the server and the database.
     pub file: String,
     pub fresh: bool,
     /// The release that's in production now.
@@ -139,6 +149,8 @@ pub struct State {
     /// What's good to know before it does.
     pub notes: Vec<String>,
     pub cargo: Vec<Cargo>,
+    /// What changes besides tables and views, in words: functions, for example.
+    pub also: Vec<String>,
     /// What else is in the same schemas. The project doesn't make or read it, and it stays the way it is.
     pub others: Vec<String>,
     /// How many attacks the gremlin tried, and which ones got through.
@@ -146,7 +158,7 @@ pub struct State {
     pub holes: Vec<Hole>,
     /// Until when it can be confirmed, in seconds since 1970. After that, it's thrown away.
     pub until: Option<u64>,
-    /// The program that has the database open, while Gremlin waits for that to end.
+    /// The program that Gremlin is waiting for, and what that's doing with the database.
     pub waiting: Option<String>,
     /// What Gremlin last did to production, until there's something new here.
     pub last: Option<Entry>,
@@ -155,7 +167,7 @@ pub struct State {
 impl State {
     /// Whether production will be any different.
     pub fn changes(&self) -> bool {
-        self.cargo.iter().any(|item| item.change != Change::Same)
+        self.cargo.iter().any(|item| item.change != Change::Same) || !self.also.is_empty()
     }
 
     /// Whether it says something about the project and production that's only true as long as nothing there changes.
@@ -176,23 +188,35 @@ impl State {
 pub struct Release {
     id: String,
     what: What,
-    /// Builds the project in the release database.
-    pub engine: Engine,
-    /// The same project, with the names that everything has in production.
-    real: Project,
+    /// Builds the project next to production.
+    pub engine: Arc<dyn Factory>,
     /// The files it was made of.
     files: PathBuf,
     /// The deploy that these files are from. None for a copy of the files on disk.
     earlier: Option<Entry>,
-    files_hash: String,
     git_commit: Option<String>,
-    /// What has to happen in production, and the format of its file if there isn't one yet.
-    plan: OnceLock<(Vec<Step>, String)>,
     /// When it's too old to go to production.
     until: OnceLock<(Instant, u64)>,
-    // In this order: the database has to be closed before its folder goes.
-    _database: Annex,
+    // In this order: a database has to be closed before its folder goes.
+    cast: Cast,
     room: Room,
+}
+
+/// What's different for every kind of project.
+enum Cast {
+    Dbt(Box<Model>),
+    Own(Box<own::Rehearsal>),
+}
+
+/// A rehearsal of a dbt project.
+struct Model {
+    engine: Arc<Engine>,
+    /// The same project, with the names that everything has in production.
+    real: Project,
+    files_hash: String,
+    /// What has to happen in production, and the format of its file if there isn't one yet.
+    plan: OnceLock<(Vec<Step>, String)>,
+    _database: Annex,
 }
 
 /// A private folder for one rehearsal. It stays locked for as long as it's in use, so another Gremlin can
@@ -279,42 +303,49 @@ fn hash_files(root: &Path) -> Result<String> {
     Ok(production::hex(&all.finalize()))
 }
 
+/// What git says about a project, if it's there and knows it.
+fn git(root: &Path, args: &[&str], input: &str) -> Option<String> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // Only this folder counts, and nothing is fetched. These commands also run no code from its settings.
+    command.env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        command.env_remove(name);
+    }
+    let mut child = command.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let input = input.to_string();
+    // At the same time, because git can start to answer before it has read everything.
+    let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    output.status.success().then(|| String::from_utf8(output.stdout).ok())?
+}
+
 /// The commit that a copy of the project is from. Ends in a plus when some of the files are different.
 fn git_commit(root: &Path, copy: &Path) -> Option<String> {
-    let git = |args: &[&str], input: &str| {
-        let mut command = Command::new("git");
-        command.arg("-C").arg(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        // Only this folder counts, and nothing is fetched. These commands also run no code from its settings.
-        command.env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0");
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-            command.env_remove(name);
-        }
-        let mut child = command.spawn().ok()?;
-        let mut stdin = child.stdin.take()?;
-        let input = input.to_string();
-        // At the same time, because git can start to answer before it has read everything.
-        let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
-        let output = child.wait_with_output().ok()?;
-        let _ = writer.join();
-        output.status.success().then(|| String::from_utf8(output.stdout).ok())?
-    };
-    let commit = git(&["rev-parse", "--short=12", "--verify", "HEAD"], "")?.trim().to_string();
-    let tree = git(&["ls-tree", "-r", "-z", "HEAD"], "")?;
+    let counts = |path: &str| [".sql", ".yml", ".yaml", ".csv", ".py"].iter().any(|end| path.ends_with(end));
+    commit_of(root, copy, &Project::files(copy).ok()?, &counts)
+}
+
+/// The same for these files. `counts` says which other ones would be missed if they're gone.
+fn commit_of(root: &Path, copy: &Path, files: &[PathBuf], counts: &dyn Fn(&str) -> bool) -> Option<String> {
+    let commit = git(root, &["rev-parse", "--short=12", "--verify", "HEAD"], "")?.trim().to_string();
+    let tree = git(root, &["ls-tree", "-r", "-z", "HEAD"], "")?;
     let known: BTreeMap<&str, &str> = tree
         .split('\0')
         .filter_map(|line| line.split_once('\t'))
         .filter_map(|(about, path)| Some((path, about.split(' ').nth(2)?)))
         .collect();
-    let files = Project::files(copy).ok()?;
     let paths: Vec<String> = files.iter().map(|file| copy.join(file).to_string_lossy().into_owned()).collect();
     if paths.iter().any(|path| path.contains('\n')) {
         return Some(commit + "+");
     }
-    let hashes = git(&["hash-object", "--no-filters", "--stdin-paths"], &(paths.join("\n") + "\n"))?;
+    let hashes = git(root, &["hash-object", "--no-filters", "--stdin-paths"], &(paths.join("\n") + "\n"))?;
     let same = |(file, hash): (&PathBuf, &str)| known.get(file.to_string_lossy().as_ref()) == Some(&hash);
     let clean = hashes.lines().count() == files.len() && files.iter().zip(hashes.lines()).all(same);
     // A model that was thrown away isn't in the copy, so nothing above misses it.
-    let gone = |path: &&str| [".sql", ".yml", ".yaml", ".csv", ".py"].iter().any(|end| path.ends_with(end)) && !root.join(path).exists();
+    let gone = |path: &&str| counts(path) && !root.join(path).exists();
     Some(if clean && !known.keys().any(gone) { commit } else { commit + "+" })
 }
 
@@ -324,10 +355,25 @@ pub struct Pad {
     shifts: Shifts,
     events: Events,
     stand: Mutex<Stand>,
-    warehouse: Arc<Warehouse>,
-    /// For whatever doesn't fit in memory, when there is no workshop.
-    spill: Mutex<Option<Room>>,
+    yard: Yard,
     pub hold: Duration,
+}
+
+/// What it takes to make a release of every kind of project.
+enum Yard {
+    Dbt {
+        warehouse: Arc<Warehouse>,
+        /// For whatever doesn't fit in memory, when there is no workshop.
+        spill: Mutex<Option<Room>>,
+    },
+    /// Someone's own code. Everything else is in Postgres.
+    Own,
+}
+
+/// Releases of a dbt project.
+struct Dbt<'a> {
+    pad: &'a Pad,
+    warehouse: &'a Arc<Warehouse>,
 }
 
 #[derive(Default)]
@@ -340,17 +386,36 @@ impl Pad {
     /// Next to a workshop. Only one of the two works at a time.
     pub fn beside(engine: &Engine) -> Self {
         let (warehouse, shifts, events) = engine.shared();
-        Self { root: engine.root.clone(), shifts, events, stand: Mutex::default(), warehouse, spill: Mutex::default(), hold: HOLD }
+        let yard = Yard::Dbt { warehouse, spill: Mutex::default() };
+        Self { root: engine.root.clone(), shifts, events, stand: Mutex::default(), yard, hold: HOLD }
+    }
+
+    /// The same for someone's own code.
+    pub fn beside_own(runner: &Runner) -> Self {
+        let (shifts, events) = (runner.shifts.clone(), runner.events.clone());
+        Self { root: runner.root.clone(), shifts, events, stand: Mutex::default(), yard: Yard::Own, hold: HOLD }
     }
 
     /// Without a workshop, which may be open somewhere else.
     pub fn alone(root: &Path) -> Result<Self> {
         let root = root.canonicalize().with_context(|| format!("There is no folder {}", root.display()))?;
-        let room = Room::new(&root)?;
-        let warehouse = Arc::new(Warehouse::without_workshop(&root, &room.path)?);
-        let events = broadcast::channel(4096).0;
-        let (shifts, spill) = (Shifts::default(), Mutex::new(Some(room)));
-        Ok(Self { root, shifts, events, stand: Mutex::default(), warehouse, spill, hold: HOLD })
+        let yard = if pipeline::exists(&root) {
+            Yard::Own
+        } else {
+            let room = Room::new(&root)?;
+            let warehouse = Arc::new(Warehouse::without_workshop(&root, &room.path)?);
+            Yard::Dbt { warehouse, spill: Mutex::new(Some(room)) }
+        };
+        let (shifts, events) = (Shifts::default(), broadcast::channel(4096).0);
+        Ok(Self { root, shifts, events, stand: Mutex::default(), yard, hold: HOLD })
+    }
+
+    /// Everywhere that a release can go.
+    pub fn targets(&self) -> Result<Vec<Output>> {
+        match self.yard {
+            Yard::Dbt { .. } => Project::outputs(&self.root),
+            Yard::Own => own::targets(&self.root),
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<str>> {
@@ -399,7 +464,12 @@ impl Pad {
 
     /// A few of the rows that a release would change in one table.
     pub fn examples(&self, id: &str, node: &str) -> Result<attack::Change> {
-        self.this_release(id)?.examples(&self.warehouse, node)
+        let release = self.this_release(id)?;
+        match (&release.cast, &self.yard) {
+            (Cast::Own(rehearsal), _) => rehearsal.examples(node),
+            (Cast::Dbt(model), Yard::Dbt { warehouse, .. }) => model.examples(warehouse, node),
+            (Cast::Dbt(_), Yard::Own) => bail!("That release isn't from this project"),
+        }
     }
 
     /// Takes the release off the pad, and waits for whoever is still looking at it.
@@ -419,7 +489,9 @@ impl Pad {
     pub fn close(&self) {
         self.shifts.close();
         self.discard();
-        drop(lock(&self.spill).take());
+        if let Yard::Dbt { spill, .. } = &self.yard {
+            drop(lock(spill).take());
+        }
     }
 
     /// Someone edited the project. A release that was made from the old files can't go out any more,
@@ -427,7 +499,7 @@ impl Pad {
     pub fn project_changed(&self) {
         let stands = |state: &State, release: &Release| state.id == release.id && state.stands();
         let release = self.release().filter(|release| release.earlier.is_none() && stands(&self.state(), release));
-        if let Some(release) = release.filter(|release| !unchanged(&self.root, &release.files).unwrap_or(false)) {
+        if let Some(release) = release.filter(|release| !release.is_current(&self.root)) {
             // Reading all those files takes a moment, and there can be another release by then.
             self.tell(|state| {
                 if stands(state, &release) {
@@ -457,7 +529,10 @@ impl Pad {
         self.clear();
         let Wish { target, full_refresh, no_attacks, .. } = wish.clone();
         self.tell(|state| *state = State { stage: Stage::Building, target, what, full_refresh, no_attacks, ..State::default() });
-        let result = with_room(|| self.prepare(&shift, wish, what));
+        let result = with_room(|| match &self.yard {
+            Yard::Dbt { warehouse, .. } => Dbt { pad: self, warehouse }.prepare(&shift, wish, what),
+            Yard::Own => own::prepare(self, &shift, wish, what),
+        });
         // Whatever went wrong after that, went wrong because of it.
         let result = if shift.cancelled() && result.is_err() { Err(Stopped.into()) } else { result };
         let until = now() + self.hold.as_secs();
@@ -477,6 +552,167 @@ impl Pad {
         result.map(|_| state)
     }
 
+    /// Tells everyone which program is in the way. Says whether someone got tired of waiting for it.
+    fn waits(&self, shift: &Shift, program: Option<&str>) -> bool {
+        let doing = match self.yard {
+            Yard::Dbt { .. } => "has the database open",
+            Yard::Own => "is using the same tables",
+        };
+        let waiting = program.map(|program| format!("{program}, which {doing}"));
+        if self.state().waiting != waiting {
+            self.tell(|state| state.waiting = waiting);
+        }
+        shift.cancelled()
+    }
+
+    fn releases(&self) -> PathBuf {
+        self.root.join(".gremlin/releases")
+    }
+
+    /// Puts the release in production, once someone typed the name of the target.
+    pub fn launch(&self, shift: Arc<Shift>, id: &str, name: &str) -> Result<Entry> {
+        let release = self.release().filter(|release| release.id == id && self.state().stage == Stage::Ready);
+        let release = release.context("That release isn't there any more. Rehearse it again.")?;
+        typed(name, &self.state().target)?;
+        if release.expired() {
+            drop(release);
+            self.discard();
+            bail!("This rehearsal is more than an hour old, and production may have moved on. Rehearse it again.");
+        }
+        self.send(shift, release)
+    }
+
+    /// Does the same work every day: the version that's live, with today's raw data. Nothing to confirm,
+    /// because that already happened when this version was deployed. Returns nothing when production
+    /// already has all of it.
+    pub fn refresh(&self, shift: Arc<Shift>, target: &str) -> Result<(State, Option<Entry>)> {
+        let wish = Wish { target: target.into(), ..Wish::default() };
+        // It's one thing from start to finish, so whoever stops it always stops all of it.
+        let state = self.rehearse(shift.clone(), &wish, What::Refresh)?;
+        // Nobody confirmed any other release.
+        let release = self.release().filter(|release| release.id == state.id && state.stage == Stage::Ready);
+        let entry = release.map(|release| self.send(shift, release)).transpose()?;
+        Ok((state, entry))
+    }
+
+    fn send(&self, shift: Arc<Shift>, release: Arc<Release>) -> Result<Entry> {
+        self.tell(|state| state.stage = Stage::Leaving);
+        let state = self.state();
+        let result = with_room(|| match (&release.cast, &self.yard) {
+            (Cast::Own(rehearsal), _) => rehearsal.send(&release, self, &shift, &state),
+            (Cast::Dbt(model), Yard::Dbt { warehouse, .. }) => {
+                model.send(&release, &Dbt { pad: self, warehouse }, &shift, &state).map(|entry| (entry, After::default()))
+            }
+            (Cast::Dbt(_), Yard::Own) => bail!("That release isn't from this project"),
+        });
+        drop(release);
+        if result.is_ok() {
+            self.clear();
+        }
+        self.tell(|state| {
+            match &result {
+                Ok((entry, after)) => {
+                    let After { problems, notes } = after.clone();
+                    *state = State { last: Some(entry.clone()), problems, notes, ..State::default() };
+                }
+                Err(error) => {
+                    // Nothing happened, so it can still go.
+                    (state.stage, state.waiting) = (Stage::Ready, None);
+                    if let Some(why) = error.downcast_ref::<Outdated>() {
+                        state.block(why);
+                    }
+                }
+            }
+            drop(shift);
+        });
+        result.map(|(entry, _)| entry)
+    }
+
+    /// Every release of this project to a target, the newest first.
+    pub fn history(&self, target: &str) -> Result<Vec<Line>> {
+        match &self.yard {
+            Yard::Dbt { warehouse, .. } => Dbt { pad: self, warehouse }.history(target),
+            Yard::Own => own::history(&self.root, target),
+        }
+    }
+
+    /// The release that an undo would take back, or why nothing can be.
+    pub fn undoable(&self, shift: &Shift, target: &str) -> Result<Line> {
+        match &self.yard {
+            Yard::Dbt { warehouse, .. } => Dbt { pad: self, warehouse }.undoable(shift, target),
+            Yard::Own => own::undoable(&self.root, target),
+        }
+    }
+
+    /// Puts back what was in production before the last release. `id` is the release that whoever confirmed
+    /// this was looking at.
+    pub fn undo(&self, shift: Arc<Shift>, target: &str, id: &str, name: &str) -> Result<Entry> {
+        typed(name, target)?;
+        let entry = with_room(|| match &self.yard {
+            Yard::Dbt { warehouse, .. } => Dbt { pad: self, warehouse }.undo(&shift, target, id),
+            Yard::Own => own::take_back(self, &shift, target, id),
+        })?;
+        self.tell(|state| {
+            state.last = Some(entry.clone());
+            if state.stage == Stage::default() {
+                // Those were about the release that's gone now.
+                (state.problems, state.notes) = Default::default();
+            }
+            if state.target == target && state.stands() {
+                state.block(&Outdated(entry.tables.clone()));
+            }
+            drop(shift);
+        });
+        Ok(entry)
+    }
+
+    /// Lets the gremlin loose on every raw table of a release. `raid` attacks one of them, until some moment.
+    fn attack(&self, shift: &Shift, engine: &dyn Factory, raw: Vec<&Node>, raid: &dyn Fn(&str, Instant) -> Result<()>) {
+        let until = Instant::now() + RAID_TIME;
+        let mut left = Vec::new();
+        for node in raw {
+            if shift.cancelled() || Instant::now() > until {
+                left.push(node.name.as_str());
+                continue;
+            }
+            let raid = raid(&node.id, until);
+            let (reports, unclear) = (engine.reports(&node.id).0, engine.unclear(&node.id));
+            let through = reports.iter().filter(|r| matches!(r.verdict.outcome, Outcome::Missed | Outcome::TooLate));
+            let holes: Vec<Hole> = through
+                .map(|r| Hole { node: node.id.clone(), attack: r.attack.id.clone(), text: format!("{}: {}", node.name, r.attack.text) })
+                .collect();
+            self.tell(|state| {
+                state.attacks += reports.len() as u64;
+                state.holes.extend(holes);
+                if !unclear.is_empty() {
+                    let list: Vec<&str> = unclear.iter().map(|unclear| unclear.attack.text.as_str()).collect();
+                    state.notes.push(format!(
+                        "The gremlin can't tell what these attacks on {} would do: {}. \"gremlin attack\" says why.",
+                        node.name,
+                        some(&list)
+                    ));
+                }
+                if let Err(why) = raid {
+                    state.notes.push(format!("The gremlin couldn't attack {}. {why:#}", node.name));
+                }
+            });
+        }
+        if !left.is_empty() {
+            let why = if shift.cancelled() { "The gremlin was stopped" } else { "The gremlin ran out of time" };
+            self.tell(|state| state.notes.push(format!("{why}, so it didn't attack {}.", left.join(", "))));
+        }
+    }
+}
+
+impl Deref for Dbt<'_> {
+    type Target = Pad;
+
+    fn deref(&self) -> &Pad {
+        self.pad
+    }
+}
+
+impl Dbt<'_> {
     fn prepare(&self, shift: &Arc<Shift>, wish: &Wish, what: What) -> Result<Stage> {
         let room = Room::new(&self.root)?;
         let site = |files: PathBuf| Site { root: self.root.clone(), files, target: Some(wish.target.clone()), home: Some(RELEASE) };
@@ -502,25 +738,28 @@ impl Pad {
             None => git_commit(&self.root, &files),
         };
         let database = self.warehouse.annex(RELEASE, &room.path.join("release.duckdb"), "")?;
-        let engine =
-            Engine::for_release(site(files.clone()), self.warehouse.clone(), &room.path, self.shifts.clone(), self.events.clone())?;
+        let engine = Arc::new(Engine::for_release(
+            site(files.clone()),
+            self.warehouse.clone(),
+            &room.path,
+            self.shifts.clone(),
+            self.events.clone(),
+        )?);
         let real = Project::load(&Site { home: None, ..site(files.clone()) })?;
         let release = Arc::new(Release {
             id: room.id.clone(),
             what,
-            engine,
-            real,
+            engine: engine.clone(),
             files,
             earlier: earlier.as_ref().map(|(deploy, _)| deploy.clone()),
-            files_hash,
             git_commit,
-            plan: OnceLock::new(),
             until: OnceLock::new(),
-            _database: database,
+            cast: Cast::Dbt(Box::new(Model { engine: engine.clone(), real, files_hash, plan: OnceLock::new(), _database: database })),
             room,
         });
+        let Cast::Dbt(model) = &release.cast else { unreachable!("It was made right here") };
         let live = earlier.and_then(|(_, live)| live);
-        let project = release.engine.project();
+        let project = engine.project();
         let production = project.profile.place()?;
         let file = production.strip_prefix(&self.root).unwrap_or(production).to_string_lossy().into_owned();
         lock(&self.stand).release = Some(release.clone());
@@ -530,11 +769,11 @@ impl Pad {
             state.file = file;
             state.fresh = !production.exists();
         });
-        release.engine.publish(release.engine.snapshot());
+        engine.publish(engine.snapshot());
 
-        let conn = release.engine.connect()?;
+        let conn = engine.connect()?;
         let mut problems = project.obstacles.clone();
-        problems.extend(name_matters(&conn, &project, &release.real));
+        problems.extend(name_matters(&conn, &project, &model.real));
         problems.extend(live.as_ref().and_then(|live| goes_elsewhere(&project, &live.record)));
         if !production.parent().is_none_or(Path::is_dir) {
             problems.push(format!("The folder of {} doesn't exist.", production.display()));
@@ -569,8 +808,8 @@ impl Pad {
             return Ok(Stage::Blocked);
         }
         let request = RunRequest { full_refresh: wish.full_refresh, ..RunRequest::default() };
-        shift.unless_stopped(release.engine.execute(release.engine.plan_in(shift.clone(), &request)?))?;
-        let (problems, notes) = findings(&project, &release.engine.states());
+        shift.unless_stopped(engine.execute(engine.plan_in(shift.clone(), &request)?))?;
+        let (problems, notes) = findings(project.nodes.iter(), &engine.states());
         let blocked = !problems.is_empty();
         self.tell(|state| (state.problems, state.notes) = (problems, notes));
         if blocked {
@@ -598,11 +837,11 @@ impl Pad {
             return Ok(Stage::Blocked);
         }
         let views: Vec<(&Relation, &str)> = views().map(|(node, relation)| (relation, node.compiled.as_str())).collect();
-        let draft = match production::draft(&self.warehouse, &conn, &there.database, &views, &release.room.path.join("draft.duckdb")) {
+        let draft = match production::draft(self.warehouse, &conn, &there.database, &views, &release.room.path.join("draft.duckdb")) {
             Ok(draft) => draft,
             Err(why) => return refuse(why),
         };
-        let (steps, cargo) = shift.unless_stopped(there.compare(&conn, &release, draft.queries))?;
+        let (steps, cargo) = shift.unless_stopped(there.compare(&conn, model, draft.queries))?;
         let others = there.others(&project);
         self.tell(|state| (state.cargo, state.others) = (cargo, others));
         let new = renewed(&project, &steps);
@@ -612,10 +851,10 @@ impl Pad {
             return Ok(Stage::Blocked);
         }
         let possible = production::check_space(&conn, &project.profile, &steps, &release.room.path.join(BEFORE));
-        if let Err(why) = possible.and_then(|()| production::can_undo(&self.warehouse, &there.database, &steps, shift)) {
+        if let Err(why) = possible.and_then(|()| production::can_undo(self.warehouse, &there.database, &steps, shift)) {
             return refuse(why);
         }
-        let _ = release.plan.set((steps, draft.format));
+        let _ = model.plan.set((steps, draft.format));
         drop((conn, lease));
         // From here on, stopping only means that there are no more attacks.
         shift.unless_stopped(Ok(()))?;
@@ -625,71 +864,20 @@ impl Pad {
 
         if !wish.no_attacks && what == What::Deploy {
             self.tell(|state| state.stage = Stage::Attacking);
-            self.attack(shift, &release)?;
+            let raw = project.nodes.iter().filter(|n| matches!(n.kind, Kind::Source | Kind::Seed) && !project.after(&n.id).is_empty());
+            self.attack(shift, &*engine, raw.collect(), &|node, until| {
+                let _lease = self.read(shift, &project.profile)?;
+                let raid = engine.plan_raid_in(shift.clone(), &RaidRequest { node: node.into(), attacks: Vec::new() }, Some(until))?;
+                engine.execute_raid(raid).map(drop)
+            });
         }
         Ok(Stage::Ready)
-    }
-
-    /// Lets the gremlin loose on every raw table of a release.
-    fn attack(&self, shift: &Arc<Shift>, release: &Release) -> Result<()> {
-        let (engine, until) = (&release.engine, Instant::now() + RAID_TIME);
-        let project = engine.project();
-        let raw = project.nodes.iter().filter(|n| matches!(n.kind, Kind::Source | Kind::Seed) && !project.after(&n.id).is_empty());
-        let mut left = Vec::new();
-        for node in raw {
-            if shift.cancelled() || Instant::now() > until {
-                left.push(node.name.as_str());
-                continue;
-            }
-            let request = RaidRequest { node: node.id.clone(), attacks: Vec::new() };
-            let raid = self.read(shift, &project.profile).and_then(|_lease| {
-                let raid = engine.plan_raid_in(shift.clone(), &request, Some(until))?;
-                engine.execute_raid(raid)
-            });
-            let (reports, unclear) = (engine.reports(&node.id).0, engine.unclear(&node.id));
-            let through = reports.iter().filter(|r| matches!(r.verdict.outcome, Outcome::Missed | Outcome::TooLate));
-            let holes: Vec<Hole> = through
-                .map(|r| Hole { node: node.id.clone(), attack: r.attack.id.clone(), text: format!("{}: {}", node.name, r.attack.text) })
-                .collect();
-            self.tell(|state| {
-                state.attacks += reports.len() as u64;
-                state.holes.extend(holes);
-                if !unclear.is_empty() {
-                    let list: Vec<&str> = unclear.iter().map(|unclear| unclear.attack.text.as_str()).collect();
-                    state.notes.push(format!(
-                        "The gremlin can't tell what these attacks on {} would do: {}. \"gremlin attack\" says why.",
-                        node.name,
-                        some(&list)
-                    ));
-                }
-                if let Err(why) = raid {
-                    state.notes.push(format!("The gremlin couldn't attack {}. {why:#}", node.name));
-                }
-            });
-        }
-        if !left.is_empty() {
-            let why = if shift.cancelled() { "The gremlin was stopped" } else { "The gremlin ran out of time" };
-            self.tell(|state| state.notes.push(format!("{why}, so it didn't attack {}.", left.join(", "))));
-        }
-        Ok(())
     }
 
     /// Opens production to read it, and waits a while for another program that's writing in it.
     fn read(&self, shift: &Shift, profile: &Profile) -> Result<Lease<'_>> {
         let enough = |program: Option<&str>| self.waits(shift, program);
         production::opened(self.warehouse.lease_patiently(&profile.databases, &enough)?, profile)
-    }
-
-    /// Tells everyone which program is in the way. Says whether someone got tired of waiting for it.
-    fn waits(&self, shift: &Shift, program: Option<&str>) -> bool {
-        if self.state().waiting.as_deref() != program {
-            self.tell(|state| state.waiting = program.map(String::from));
-        }
-        shift.cancelled()
-    }
-
-    fn releases(&self) -> PathBuf {
-        self.root.join(".gremlin/releases")
     }
 
     /// Whether production already has this version of the project. `version` is the deploy that brought the
@@ -773,59 +961,7 @@ impl Pad {
         production::journal(&self.warehouse.connect()?, profile.main.as_deref().unwrap_or_default())
     }
 
-    /// Puts the release in production, once someone typed the name of the target.
-    pub fn launch(&self, shift: Arc<Shift>, id: &str, name: &str) -> Result<Entry> {
-        let release = self.release().filter(|release| release.id == id && self.state().stage == Stage::Ready);
-        let release = release.context("That release isn't there any more. Rehearse it again.")?;
-        let target = release.engine.project().target.clone();
-        typed(name, &target)?;
-        if release.expired() {
-            drop(release);
-            self.discard();
-            bail!("This rehearsal is more than an hour old, and production may have moved on. Rehearse it again.");
-        }
-        self.send(shift, release)
-    }
-
-    /// Does the same work every day: the version that's live, with today's raw data. Nothing to confirm,
-    /// because that already happened when this version was deployed. Returns nothing when production
-    /// already has all of it.
-    pub fn refresh(&self, shift: Arc<Shift>, target: &str) -> Result<(State, Option<Entry>)> {
-        let wish = Wish { target: target.into(), ..Wish::default() };
-        // It's one thing from start to finish, so whoever stops it always stops all of it.
-        let state = self.rehearse(shift.clone(), &wish, What::Refresh)?;
-        // Nobody confirmed any other release.
-        let release = self.release().filter(|release| release.id == state.id && state.stage == Stage::Ready);
-        let entry = release.map(|release| self.send(shift, release)).transpose()?;
-        Ok((state, entry))
-    }
-
-    fn send(&self, shift: Arc<Shift>, release: Arc<Release>) -> Result<Entry> {
-        self.tell(|state| state.stage = Stage::Leaving);
-        let state = self.state();
-        let result = with_room(|| release.send(self, &shift, &state));
-        drop(release);
-        if result.is_ok() {
-            self.clear();
-        }
-        self.tell(|state| {
-            match &result {
-                Ok(entry) => *state = State { last: Some(entry.clone()), ..State::default() },
-                Err(error) => {
-                    // Nothing happened, so it can still go.
-                    (state.stage, state.waiting) = (Stage::Ready, None);
-                    if let Some(why) = error.downcast_ref::<Outdated>() {
-                        state.block(why);
-                    }
-                }
-            }
-            drop(shift);
-        });
-        result
-    }
-
-    /// Every release of this project to a target, the newest first.
-    pub fn history(&self, target: &str) -> Result<Vec<Line>> {
+    fn history(&self, target: &str) -> Result<Vec<Line>> {
         let open = |profile: &Profile| production::opened(self.warehouse.glance(&profile.databases)?, profile);
         let Known { project, profile, entries } = self.journal(target, open)?;
         let standing: Vec<u64> = production::standing(&entries, &project, target).iter().map(|entry| entry.number).collect();
@@ -849,8 +985,7 @@ impl Pad {
         Ok(past.record.duckdb != production::version(&self.warehouse.connect()?)?)
     }
 
-    /// The release that an undo would take back, or why nothing can be.
-    pub fn undoable(&self, shift: &Shift, target: &str) -> Result<Line> {
+    fn undoable(&self, shift: &Shift, target: &str) -> Result<Line> {
         let Known { project, profile, entries } = self.journal(target, |profile| self.read(shift, profile))?;
         let past = production::last(&self.releases(), &entries, &project, &profile)?;
         Ok(Line { blind: self.blind(&past)?, entry: past.entry, live: true, undone: false, undo: true })
@@ -867,28 +1002,16 @@ impl Pad {
         Ok(Known { project: Project::name(&self.root)?, entries: self.entries(open(&profile)?, &profile)?, profile })
     }
 
-    /// Puts back what was in production before the last release. `id` is the release that whoever confirmed
-    /// this was looking at.
-    pub fn undo(&self, shift: Arc<Shift>, target: &str, id: &str, name: &str) -> Result<Entry> {
-        typed(name, target)?;
-        let Known { project, profile, entries } = self.journal(target, |profile| self.read(&shift, profile))?;
+    fn undo(&self, shift: &Shift, target: &str, id: &str) -> Result<Entry> {
+        let Known { project, profile, entries } = self.journal(target, |profile| self.read(shift, profile))?;
         let past = production::last(&self.releases(), &entries, &project, &profile)?;
         if past.entry.id != id {
             bail!("That release isn't the last one any more. Release {} of {} is.", past.entry.number, past.entry.moment);
         }
-        let enough = |program: Option<&str>| self.waits(&shift, program);
-        let id = new_id()?;
-        let entries = with_room(|| production::undo(&self.warehouse, &profile, &past, id, &shift, &enough))?;
+        let enough = |program: Option<&str>| self.waits(shift, program);
+        let entries = production::undo(self.warehouse, &profile, &past, new_id()?, shift, &enough)?;
         production::forget(&self.releases(), &entries, &project, &profile);
-        let entry = entries.last().cloned().context("The list of releases is empty")?;
-        self.tell(|state| {
-            state.last = Some(entry.clone());
-            if state.target == target && state.stands() {
-                state.block(&Outdated(entry.tables.clone()));
-            }
-            drop(shift);
-        });
-        Ok(entry)
+        entries.last().cloned().context("The list of releases is empty")
     }
 }
 
@@ -897,6 +1020,14 @@ struct Known {
     project: String,
     profile: Profile,
     entries: Vec<Entry>,
+}
+
+/// How it went after a release was in production.
+#[derive(Clone, Debug, Default)]
+struct After {
+    /// The steps that only run then, and that didn't get to the end.
+    problems: Vec<String>,
+    notes: Vec<String>,
 }
 
 /// A release, and what can be done with it.
@@ -1084,9 +1215,9 @@ fn goes_elsewhere(project: &Project, confirmed: &Record) -> Option<String> {
 }
 
 /// What keeps a release from going out, and what's only good to know.
-fn findings(project: &Project, states: &BTreeMap<String, NodeState>) -> (Vec<String>, Vec<String>) {
+fn findings<'a>(nodes: impl Iterator<Item = &'a Node>, states: &BTreeMap<String, NodeState>) -> (Vec<String>, Vec<String>) {
     let (mut problems, mut notes, mut waiting) = (Vec::new(), Vec::new(), 0);
-    for node in &project.nodes {
+    for node in nodes {
         let Some(state) = states.get(&node.id) else { continue };
         match state.status {
             Status::Built => {}
@@ -1148,8 +1279,8 @@ impl There {
 
     /// What has to happen in production, and what that means for whoever reads it. `queries` has what every view
     /// will ask for there.
-    fn compare(&mut self, conn: &Connection, release: &Release, mut queries: BTreeMap<Place, String>) -> Result<(Vec<Step>, Vec<Cargo>)> {
-        let (project, states, start) = (release.engine.project(), release.engine.states(), Instant::now());
+    fn compare(&mut self, conn: &Connection, model: &Model, mut queries: BTreeMap<Place, String>) -> Result<(Vec<Step>, Vec<Cargo>)> {
+        let (project, states, start) = (model.engine.project(), model.engine.states(), Instant::now());
         let in_time = || start.elapsed() < DETAILS;
         let rows = |relation: &Relation| in_time().then(|| within_limit(conn, || count(conn, &relation.sql)).ok()).flatten();
         let mut built = production::catalog(conn, RELEASE)?;
@@ -1182,7 +1313,7 @@ impl There {
                     item.change = Change::Same;
                     Goal::Same
                 } else {
-                    let query = &release.real.node(&node.id).context("That machine isn't in the project")?.compiled;
+                    let query = &model.real.node(&node.id).context("That machine isn't in the project")?.compiled;
                     let statements = vec![format!("CREATE VIEW {} AS ({query}\n)", there.sql)];
                     Goal::View { statements, shape: Some(Box::new(shape.clone())) }
                 }
@@ -1230,15 +1361,20 @@ impl There {
 }
 
 impl Cargo {
-    fn compare(&mut self, before: &Shape, after: &Shape) {
-        let find = |list: &[Column], name: &str| list.iter().find(|c| c.name.eq_ignore_ascii_case(name)).cloned();
-        self.added = after.columns.iter().filter(|c| find(&before.columns, &c.name).is_none()).cloned().collect();
-        self.gone = before.columns.iter().filter(|c| find(&after.columns, &c.name).is_none()).cloned().collect();
-        let retyped = before.columns.iter().filter_map(|c| {
-            let now = find(&after.columns, &c.name)?;
+    /// Which columns come and go. `same` says when two names are the same one.
+    fn compare_columns(&mut self, before: &[Column], after: &[Column], same: fn(&str, &str) -> bool) {
+        let find = |list: &[Column], name: &str| list.iter().find(|c| same(&c.name, name)).cloned();
+        self.added = after.iter().filter(|c| find(before, &c.name).is_none()).cloned().collect();
+        self.gone = before.iter().filter(|c| find(after, &c.name).is_none()).cloned().collect();
+        let retyped = before.iter().filter_map(|c| {
+            let now = find(after, &c.name)?;
             (now.kind != c.kind).then(|| [c.name.clone(), c.kind.clone(), now.kind])
         });
         self.retyped = retyped.collect();
+    }
+
+    fn compare(&mut self, before: &Shape, after: &Shape) {
+        self.compare_columns(&before.columns, &after.columns, str::eq_ignore_ascii_case);
         self.lost = before.extras.iter().filter(|extra| !after.extras.contains(extra)).filter_map(|extra| nickname(extra)).collect();
         if !before.view && !after.view && before.columns == after.columns && before.sql != after.sql {
             self.lost.push("the rules in its definition, such as keys and defaults".into());
@@ -1280,6 +1416,16 @@ impl Release {
         self.until.get().is_none_or(|(instant, time)| Instant::now() >= *instant || now() > *time)
     }
 
+    /// Whether the files of the project are still the ones that this was made from.
+    fn is_current(&self, root: &Path) -> bool {
+        match &self.cast {
+            Cast::Dbt(_) => unchanged(root, &self.files).unwrap_or(false),
+            Cast::Own(rehearsal) => rehearsal.unchanged(root).unwrap_or(false),
+        }
+    }
+}
+
+impl Model {
     fn examples(&self, warehouse: &Warehouse, node: &str) -> Result<attack::Change> {
         let project = self.engine.project();
         // Raw data can have the same name as something in production that it has nothing to do with.
@@ -1292,39 +1438,39 @@ impl Release {
 
     /// Saves everything that's needed to undo this release in a folder of its own. Also returns what stands
     /// for the tables in there.
-    fn pack(&self, pad: &Pad, shift: &Shift, enough: &Patience) -> Result<(PathBuf, Option<String>)> {
+    fn pack(&self, release: &Release, pad: &Dbt, shift: &Shift, enough: &Patience) -> Result<(PathBuf, Option<String>)> {
         let project = self.engine.project();
-        let site = Site { root: pad.root.clone(), files: self.files.clone(), target: Some(project.target.clone()), home: None };
-        let same_files = self.earlier.is_some() || unchanged(&pad.root, &self.files).unwrap_or(false);
+        let site = Site { root: pad.root.clone(), files: release.files.clone(), target: Some(project.target.clone()), home: None };
+        let same_files = release.earlier.is_some() || unchanged(&pad.root, &release.files).unwrap_or(false);
         if !same_files || Project::profile(&site)? != project.profile {
             return Err(Outdated(vec!["The project".into()]).into());
         }
         let (steps, _) = self.plan.get().context("This release isn't ready")?;
         // Everything that's needed later comes together in one folder, which moves at the last moment.
-        let kept = self.room.path.join("kept");
+        let kept = release.room.path.join("kept");
         match fs::remove_dir_all(&kept) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
             _ => fs::create_dir(&kept)?,
         }
-        if self.earlier.is_none() {
-            freeze(&self.files, &kept.join("project"))?;
+        if release.earlier.is_none() {
+            freeze(&release.files, &kept.join("project"))?;
         }
-        let saved = production::save(&pad.warehouse, &project.profile, steps, &kept.join(BEFORE), shift, enough)?;
+        let saved = production::save(pad.warehouse, &project.profile, steps, &kept.join(BEFORE), shift, enough)?;
         Ok((kept, saved))
     }
 
-    fn send(&self, pad: &Pad, shift: &Shift, state: &State) -> Result<Entry> {
+    fn send(&self, release: &Release, pad: &Dbt, shift: &Shift, state: &State) -> Result<Entry> {
         let enough = |program: Option<&str>| pad.waits(shift, program);
-        let (kept, saved) = shift.unless_stopped(self.pack(pad, shift, &enough).context(UNTOUCHED))?;
-        let (warehouse, releases) = (&pad.warehouse, pad.releases());
+        let (kept, saved) = shift.unless_stopped(self.pack(release, pad, shift, &enough).context(UNTOUCHED))?;
+        let (warehouse, releases) = (pad.warehouse, pad.releases());
         let project = self.engine.project();
         let entry = Entry {
-            id: self.id.clone(),
+            id: release.id.clone(),
             project: project.name.clone(),
             target: project.target.clone(),
-            what: self.what,
-            git_commit: self.git_commit.clone(),
-            version: self.earlier.as_ref().map_or(0, |entry| entry.number),
+            what: release.what,
+            git_commit: release.git_commit.clone(),
+            version: release.earlier.as_ref().map_or(0, |entry| entry.number),
             files_hash: Some(self.files_hash.clone()),
             attacks: state.attacks,
             got_through: state.holes.iter().map(|hole| hole.text.clone()).collect(),
@@ -1337,12 +1483,12 @@ impl Release {
         let entries = production::change(&swap, entry, |record| {
             record.write(&kept)?;
             fs::create_dir_all(&releases)?;
-            let place = releases.join(&self.id);
+            let place = releases.join(&release.id);
             // From an earlier try that didn't work.
             let _ = fs::remove_dir_all(&place);
             Ok(fs::rename(&kept, &place)?)
         })?;
         production::forget(&releases, &entries, &project.name, &project.profile);
-        entries.into_iter().find(|entry| entry.id == self.id).context("The new release isn't in the list")
+        entries.into_iter().find(|entry| entry.id == release.id).context("The new release isn't in the list")
     }
 }

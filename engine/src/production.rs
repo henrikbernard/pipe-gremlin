@@ -4,6 +4,8 @@
 //! release was made. Nothing but the warehouse may open the file of a production database: closing it
 //! would also take away the lock that DuckDB has on it.
 
+pub mod postgres;
+
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},

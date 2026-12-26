@@ -34,7 +34,7 @@ describe("what a release changes", () => {
     ]);
   });
   it("always has something to say", () => {
-    for (const change of ["new", "changed", "shuffled", "same"] as const) {
+    for (const change of ["new", "changed", "shuffled", "same", "gone"] as const) {
       expect(differences(cargo("a", change)).join("")).not.toBe("");
       expect(differences(cargo("a", change, { before: null, after: null })).join("")).not.toMatch(/null|undefined|NaN/);
     }
@@ -52,6 +52,7 @@ describe("what a release changes", () => {
   });
   it("sums it up", () => {
     const items = [cargo("a", "new"), cargo("b", "changed"), cargo("c", "shuffled"), cargo("d", "same")];
+    expect(summary(pad("ready", { cargo: [...items, cargo("e", "gone", { after: null })] }))).toBe("Of 5 tables and views, 1 is new, 2 change, 1 goes away and 1 stays the same.");
     expect(summary(pad("ready", { cargo: items }))).toBe("Of 4 tables and views, 1 is new, 2 change and 1 stays the same.");
     expect(summary(pad("ready", { cargo: [cargo("a", "changed")] }))).toBe("Of 1 table or view, 1 changes.");
     expect(summary(pad("ready", { cargo: [cargo("d", "same")] }))).toBe("No table or view changes.");
@@ -99,7 +100,7 @@ describe("the launch pad", () => {
   });
   it("names the program that's in the way", () => {
     expect(waitingText(pad("building"))).toBeNull();
-    expect(waitingText(pad("leaving", { waiting: "python3 (process 7)" }))).toContain("Waiting for python3 (process 7),");
+    expect(waitingText(pad("leaving", { waiting: "python3 (process 7), which has the database open" }))).toContain("Waiting for python3 (process 7), which has the database open.");
   });
   it("knows when nothing else can start", () => {
     const stages: Stage[] = ["empty", "building", "comparing", "attacking", "ready", "settled", "blocked", "leaving"];

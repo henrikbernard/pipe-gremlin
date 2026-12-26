@@ -28,7 +28,7 @@ fn app() -> (tempfile::TempDir, Router) {
     let engine = Arc::new(Engine::open(dir.path()).unwrap());
     let pad = Arc::new(Pad::beside(&engine));
     let ticket = Mutex::new(Some("ticket".into()));
-    (dir, router(Arc::new(App { workshop: engine, pad: Some(pad), key: "secret".into(), ticket, address: HOST.parse().unwrap() })))
+    (dir, router(Arc::new(App { workshop: engine, pad, key: "secret".into(), ticket, address: HOST.parse().unwrap() })))
 }
 
 async fn send(app: &Router, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (StatusCode, axum::http::HeaderMap, String) {
@@ -188,7 +188,7 @@ async fn production_only_opens_for_the_key_and_the_right_name() {
     let pad = Arc::new(Pad::beside(&engine));
     let app = router(Arc::new(App {
         workshop: engine,
-        pad: Some(pad.clone()),
+        pad: pad.clone(),
         key: "secret".into(),
         ticket: Mutex::new(None),
         address: HOST.parse().unwrap(),

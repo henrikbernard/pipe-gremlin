@@ -355,6 +355,11 @@ impl Runner {
         let shift = self.shifts.start(false)?;
         // A file can have changed a moment ago.
         self.refresh()?;
+        self.plan_raid_in(shift, request, until)
+    }
+
+    /// The same as a part of something larger.
+    pub fn plan_raid_in(&self, shift: Arc<Shift>, request: &RaidRequest, until: Option<Instant>) -> Result<Raid> {
         let (setup, project) = (self.setup(), self.project());
         let target = project.nodes.iter().position(|node| node.id == request.node).context("That machine isn't in the project")?;
         let node = &project.nodes[target];

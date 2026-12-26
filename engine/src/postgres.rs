@@ -42,7 +42,7 @@ use crate::{
 };
 
 /// The oldest version that Gremlin was tried with.
-const OLDEST: i32 = 150_000;
+pub const OLDEST: i32 = 150_000;
 /// Looking at data must never tie up a database for long.
 const LOOK_LIMIT: Duration = Duration::from_secs(15);
 /// Cells are cut to this many characters before they leave the database.
@@ -959,6 +959,40 @@ pub fn halt(address: &Address, clients: &[Client]) -> Halt {
     })
 }
 
+/// What a database does with text and with moments, unless someone asks for something else.
+pub struct Habits {
+    /// What it takes to make another one like this.
+    source: String,
+    settings: Vec<(String, String)>,
+}
+
+impl Habits {
+    pub fn of(client: &mut impl GenericClient) -> Result<Self> {
+        // The name of a column depends on the version.
+        let sql = "SELECT pg_encoding_to_char(p.encoding)::text, p.datcollate::text, p.datctype::text, p.datlocprovider::text,
+                          coalesce(to_jsonb(p)->>'datlocale', to_jsonb(p)->>'daticulocale', '')
+                   FROM pg_database p WHERE datname = current_database()";
+        let row = client.query_one(sql, &[]).map_err(refused)?;
+        // Another server only gets to say words here. What's done with them is written on this side.
+        let word = |i: usize| quote_text(row.get(i));
+        let provider = match row.get(3) {
+            "i" => format!("icu ICU_LOCALE {}", word(4)),
+            "b" => format!("builtin BUILTIN_LOCALE {}", word(4)),
+            _ => "libc".into(),
+        };
+        let source =
+            format!("TEMPLATE template0 ENCODING {} LC_COLLATE {} LC_CTYPE {} LOCALE_PROVIDER {provider}", word(0), word(1), word(2));
+        // Not the ones that are about that server, or about how long something may take there.
+        let sql = "SELECT name, setting FROM pg_settings WHERE context IN ('user', 'superuser')
+                   AND name NOT IN ('role', 'session_authorization', 'default_transaction_read_only', 'default_tablespace', 'temp_tablespaces',
+                                    'session_preload_libraries', 'local_preload_libraries')
+                   AND name NOT LIKE '%\\_timeout' AND name NOT LIKE 'log\\_%' AND (source IN ('database', 'user', 'database user')
+                        OR name IN ('TimeZone', 'DateStyle', 'IntervalStyle', 'search_path', 'default_text_search_config', 'bytea_output'))";
+        let settings = client.query(sql, &[]).map_err(refused)?.iter().map(|row| (row.get(0), row.get(1))).collect();
+        Ok(Self { source, settings })
+    }
+}
+
 /// A database that Gremlin made, and that it can throw away.
 pub struct Own {
     server: Address,
@@ -1020,7 +1054,70 @@ impl Own {
         client.batch_execute(&self.finished()).map_err(refused)
     }
 
+    /// The same, but it sorts and compares text like another database does. This server may not know how to do that, and then
+    /// it does it in its own way. Returns whether it knew.
+    pub fn make_like(&self, word: &str, other: &Habits) -> Result<bool> {
+        let mut client = self.outside()?;
+        let knows = match self.create_as(&mut client, word, word, &other.source, None) {
+            Ok(()) => true,
+            Err(error)
+                if is_objection(&error) || is(&error, &SqlState::WRONG_OBJECT_TYPE) || is(&error, &SqlState::INVALID_PARAMETER_VALUE) =>
+            {
+                self.create_as(&mut client, word, word, "TEMPLATE template0", None)?;
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        client.batch_execute(&self.finished()).map_err(refused)?;
+        let mut inside = self.connect()?;
+        for (key, value) in &other.settings {
+            // One that this version doesn't know makes no difference here.
+            let mut t = inside.transaction().map_err(refused)?;
+            let named: Vec<String> = key.split('.').map(quote_ident).collect();
+            let sql = format!("ALTER DATABASE {} SET {} FROM CURRENT", quote_ident(&self.name), named.join("."));
+            if t.execute("SELECT set_config($1, $2, true)", &[key, value]).and_then(|_| t.batch_execute(&sql)).is_ok() {
+                t.commit().map_err(refused)?;
+            }
+        }
+        Ok(knows)
+    }
+
+    /// Throws it away, as long as it still has this word in it.
+    pub fn discard(&self, word: &str) -> Result<()> {
+        lock(&self.idle).clear();
+        let mut client = self.outside()?;
+        match self.find_with(&mut client)? {
+            Some(found) if found == word || found.is_empty() => discard(&mut client, &self.name),
+            _ => Ok(()),
+        }
+    }
+
+    /// Throws away every database whose name starts like this, if Gremlin made it and nobody says that it's still in use.
+    pub fn tidy(server: &Address, start: &str, in_use: impl Fn(&str) -> bool) -> Result<()> {
+        let mut client = Self::new(server.clone(), start).outside()?;
+        let sql = "SELECT datname::text FROM pg_database CROSS JOIN LATERAL shobj_description(oid, 'pg_database') AS about
+                   WHERE starts_with(datname, $1) AND (starts_with(about, $2) OR about IS NULL AND datconnlimit = $3 AND NOT datallowconn)";
+        for row in client.query(sql, &[&start, &MARK, &UNFINISHED]).map_err(refused)? {
+            let name: String = row.get(0);
+            if !in_use(&name[start.len()..]) {
+                discard(&mut client, &name)?;
+            }
+        }
+        Ok(())
+    }
+
     fn create(&self, client: &mut Client, word: &str, last: &str, from: Option<&Self>) -> Result<()> {
+        let source = match from {
+            Some(from) => {
+                let sql = "SELECT format('TEMPLATE %I OWNER %I', datname, pg_get_userbyid(datdba)) FROM pg_database WHERE datname = $1";
+                client.query_one(sql, &[&from.name]).map_err(refused)?.get(0)
+            }
+            None => String::new(),
+        };
+        self.create_as(client, word, last, &source, from)
+    }
+
+    fn create_as(&self, client: &mut Client, word: &str, last: &str, source: &str, from: Option<&Self>) -> Result<()> {
         lock(&self.idle).clear();
         lock(&self.reads.0).clear();
         // Only what Gremlin made itself is ever dropped.
@@ -1036,13 +1133,6 @@ impl Own {
             discard(client, &self.name)?;
         }
         let name = quote_ident(&self.name);
-        let source = match from {
-            Some(from) => {
-                let sql = "SELECT format('TEMPLATE %I OWNER %I', datname, pg_get_userbyid(datdba)) FROM pg_database WHERE datname = $1";
-                client.query_one(sql, &[&from.name]).map_err(refused)?.get(0)
-            }
-            None => String::new(),
-        };
         // Nobody gets in before it's finished.
         let create = format!("CREATE DATABASE {name} {source} ALLOW_CONNECTIONS false CONNECTION LIMIT {UNFINISHED}");
         if let Err(error) = client.batch_execute(&create).map_err(refused) {

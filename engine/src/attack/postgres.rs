@@ -196,7 +196,11 @@ impl Raw {
                     hit = format!("({hit} AND {old} = {})", quote_text(&one));
                 }
                 // Neither is it strange when it's in use already.
-                let sql = format!("SELECT EXISTS (SELECT FROM {rows} WHERE {old} IN (SELECT ({value})::text FROM {rows} WHERE {hit}))");
+                // With IN, Postgres may go through the whole table again for every row.
+                let sql = format!(
+                    "SELECT EXISTS (SELECT {old} FROM {rows} WHERE {old} IS NOT NULL
+                     INTERSECT SELECT ({value})::text FROM {rows} WHERE {hit})"
+                );
                 if t.query_one(&sql, &[]).map_err(refused)?.get(0) {
                     hit = "false".into();
                 }

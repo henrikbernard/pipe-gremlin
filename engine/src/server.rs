@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, Request, State},
@@ -30,8 +30,7 @@ use walkdir::WalkDir;
 use crate::{
     floor::{Factory, RaidRequest, RunRequest, Stopped},
     production::{What, hex},
-    project::Project,
-    release::{Pad, State as PadState, Wish},
+    release::{Pad, Wish},
     warehouse::lock,
 };
 
@@ -45,20 +44,12 @@ struct World;
 pub struct App {
     pub workshop: Arc<dyn Factory>,
     /// Nothing for a project that Gremlin can't release yet.
-    pub pad: Option<Arc<Pad>>,
+    pub pad: Arc<Pad>,
     pub key: String,
     /// Can be swapped for the key once, by the browser that Gremlin starts itself. Other users of
     /// this computer can see the arguments of a program, so the real key must not be among them.
     pub ticket: Mutex<Option<String>>,
     pub address: SocketAddr,
-}
-
-const NO_RELEASES: &str = "Gremlin can't release a project with gremlin.yml yet. That's the next thing it learns.";
-
-impl App {
-    fn pad(&self) -> Result<&Arc<Pad>> {
-        self.pad.as_ref().context(NO_RELEASES)
-    }
 }
 
 pub fn new_key() -> Result<String> {
@@ -187,10 +178,8 @@ fn content_type(path: &str) -> &'static str {
 
 /// The workshop, the launch pad, and the release that's on it.
 fn everything(app: &App) -> String {
-    let release = app.pad.as_ref().and_then(|pad| pad.release()).map(|release| release.engine.snapshot());
-    let closed = || PadState { closed: Some(NO_RELEASES.into()), ..PadState::default() };
-    let pad = app.pad.as_ref().map_or_else(closed, |pad| pad.state());
-    json!({"type": "all", "workshop": app.workshop.snapshot(), "pad": pad, "release": release}).to_string()
+    let release = app.pad.release().map(|release| release.engine.snapshot());
+    json!({"type": "all", "workshop": app.workshop.snapshot(), "pad": app.pad.state(), "release": release}).to_string()
 }
 
 async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -235,7 +224,7 @@ struct TargetQuery {
 fn ask<T>(app: &App, release: &Option<String>, question: impl FnOnce(&dyn Factory) -> Result<T>) -> Result<T> {
     match release {
         None => question(&*app.workshop),
-        Some(id) => question(&app.pad()?.this_release(id)?.engine),
+        Some(id) => question(&*app.pad.this_release(id)?.engine),
     }
 }
 
@@ -277,16 +266,16 @@ async fn evidence(State(app): State<Arc<App>>, Query(q): Query<AttackQuery>) -> 
 }
 
 async fn targets(State(app): State<Arc<App>>) -> Response {
-    answer(app, |app| app.pad().and_then(|_| Project::outputs(&app.workshop.root))).await
+    answer(app, |app| app.pad.targets()).await
 }
 
 async fn releases(State(app): State<Arc<App>>, Query(q): Query<TargetQuery>) -> Response {
-    answer(app, move |app| app.pad()?.history(&q.target)).await
+    answer(app, move |app| app.pad.history(&q.target)).await
 }
 
 /// Some of the rows that the release on the launch pad would change.
 async fn changes(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) -> Response {
-    answer(app, move |app| app.pad()?.examples(&q.release.unwrap_or_default(), &q.node)).await
+    answer(app, move |app| app.pad.examples(&q.release.unwrap_or_default(), &q.node)).await
 }
 
 async fn run(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
@@ -308,8 +297,8 @@ async fn attack(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -
 
 /// Builds a release and shows what it would change. This never writes in production.
 async fn rehearse(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
-    let plan = |app: &App, wish: Wish| Ok((app.pad()?.start()?, wish));
-    start(app, &headers, &body, plan, |app, (shift, wish)| app.pad()?.rehearse(shift, &wish, What::Deploy)).await
+    let plan = |app: &App, wish: Wish| Ok((app.pad.start()?, wish));
+    start(app, &headers, &body, plan, |app, (shift, wish)| app.pad.rehearse(shift, &wish, What::Deploy)).await
 }
 
 #[derive(Deserialize)]
@@ -323,7 +312,7 @@ struct LaunchRequest {
 /// Puts the release in production, and answers when it's there.
 async fn launch(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
     match asked::<LaunchRequest>(&headers, &body) {
-        Ok(ask) => answer(app, move |app| app.pad()?.launch(app.pad()?.start()?, &ask.id, &ask.name)).await,
+        Ok(ask) => answer(app, move |app| app.pad.launch(app.pad.start()?, &ask.id, &ask.name)).await,
         Err(refused) => *refused,
     }
 }
@@ -341,7 +330,7 @@ struct UndoRequest {
 /// Takes back the last release, and answers when that's done.
 async fn undo(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
     match asked::<UndoRequest>(&headers, &body) {
-        Ok(ask) => answer(app, move |app| app.pad()?.undo(app.pad()?.start()?, &ask.target, &ask.id, &ask.name)).await,
+        Ok(ask) => answer(app, move |app| app.pad.undo(app.pad.start()?, &ask.target, &ask.id, &ask.name)).await,
         Err(refused) => *refused,
     }
 }
@@ -349,9 +338,8 @@ async fn undo(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> 
 /// Throws away the release that's on the launch pad.
 async fn clear(State(app): State<Arc<App>>) -> Response {
     answer(app, |app| {
-        let pad = app.pad()?;
-        let _shift = pad.start()?;
-        pad.discard();
+        let _shift = app.pad.start()?;
+        app.pad.discard();
         Ok(json!({"cleared": true}))
     })
     .await
@@ -429,16 +417,12 @@ pub fn watch(app: Arc<App>) {
         let mut known = signature(&workshop.root, &workshop.sources());
         loop {
             thread::sleep(Duration::from_millis(700));
-            if let Some(pad) = &app.pad {
-                pad.tidy();
-            }
+            app.pad.tidy();
             let current = signature(&workshop.root, &workshop.sources());
             if current == known {
                 continue;
             }
-            if let Some(pad) = &app.pad {
-                pad.project_changed();
-            }
+            app.pad.project_changed();
             match workshop.reload() {
                 Ok(true) => {
                     known = current;

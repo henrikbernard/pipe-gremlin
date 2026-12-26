@@ -1,7 +1,7 @@
 //! The files behind a step: which ones it uses, and which of them the steps write themselves.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
@@ -160,7 +160,7 @@ fn comment(kind: &str) -> Option<&'static str> {
     CODE.iter().find(|(extension, _)| *extension == kind).map(|(_, comment)| *comment)
 }
 
-fn is_code(path: &Path) -> bool {
+pub fn is_code(path: &Path) -> bool {
     comment(&kind(path)).is_some()
 }
 
@@ -579,6 +579,11 @@ impl Ledger {
             Some(_) if file.page.size == 0 => Whose::Own,
             _ => Whose::Someone,
         }
+    }
+
+    /// The files that the steps write themselves, as far as Gremlin can be sure of that.
+    pub fn written(&self) -> BTreeSet<String> {
+        self.0.iter().filter(|(_, known)| !known.unsure).map(|(name, _)| name.clone()).collect()
     }
 
     /// The files that say something about which version of a step this is.

@@ -8,8 +8,8 @@ import { progressIn, type Health, type Remark } from "./health";
 export const LAUNCH_PAD = "launch pad";
 
 export const EMPTY: Pad = {
-  closed: null, stage: "empty", id: "", target: "", from: null, full_refresh: false, no_attacks: false, file: "", fresh: false, live: null, problems: [], notes: [],
-  cargo: [], others: [], attacks: 0, holes: [], until: null, waiting: null, last: null,
+  stage: "empty", id: "", target: "", from: null, full_refresh: false, no_attacks: false, file: "", fresh: false, live: null, problems: [], notes: [],
+  cargo: [], also: [], others: [], attacks: 0, holes: [], until: null, waiting: null, last: null,
 };
 
 export const STAGE_TEXT: Record<Stage, string> = {
@@ -23,14 +23,10 @@ export const STAGE_TEXT: Record<Stage, string> = {
   leaving: "On its way to production",
 };
 
-/** What the launch pad says about itself. */
-export const stageText = (pad: Pad) => (pad.closed ? "Not for this project yet" : STAGE_TEXT[pad.stage]);
-
 /** While one of these goes on, nothing else can start. */
 export const working = (pad: Pad) => ["building", "comparing", "attacking", "leaving"].includes(pad.stage);
 
 export function padHealth(pad: Pad): Health {
-  if (pad.closed) return "idle";
   if (working(pad)) return "working";
   if (pad.stage === "blocked") return "bad";
   return pad.stage === "ready" || pad.stage === "settled" ? "good" : "idle";
@@ -42,10 +38,11 @@ export const shortName = (name: string) => name.replace(/^main\./, "");
 /** Everything that isn't the same as in production. */
 export const changed = (pad: Pad) => pad.cargo.filter((item) => item.change !== "same");
 
-export const CHANGE_TEXT: Record<Cargo["change"], string> = { new: "New", changed: "Changes", shuffled: "Other order", same: "Stays the same" };
+export const CHANGE_TEXT: Record<Cargo["change"], string> = { new: "New", changed: "Changes", shuffled: "Other order", same: "Stays the same", gone: "Goes away" };
 
 /** How many rows there are, and how many there were when that's different. */
-export function rowsOf({ before, after }: Cargo): string {
+export function rowsOf({ change, before, after }: Cargo): string {
+  if (change === "gone" && before !== null) return rowsText(before);
   if (after === null) return "";
   return before === null || before === after ? rowsText(after) : `${count(before)} → ${rowsText(after)}`;
 }
@@ -73,6 +70,7 @@ export function differences(item: Cargo): string[] {
   }
   if (item.change === "new") return [after === null ? "Production doesn't have this yet." : `Production doesn't have this yet. It gets ${rowsText(after)}.`];
   if (item.change === "shuffled") return ["The same rows, in another order."];
+  if (item.change === "gone") return [`The new version throws this away${before === null ? "" : `, with ${rowsText(before)}`}. An undo brings it back.`];
   const lines: (string | false)[] = [
     before !== null && after !== null && before !== after && `It goes from ${count(before)} to ${rowsText(after)}.`,
     arriving !== null && leaving !== null && arriving + leaving > 0
@@ -91,18 +89,19 @@ export function differences(item: Cargo): string[] {
 /** What production gets, in one sentence. */
 export function summary(pad: Pad): string {
   const many = (change: Cargo["change"][]) => pad.cargo.filter((item) => change.includes(item.change)).length;
-  const [fresh, other, same] = [many(["new"]), many(["changed", "shuffled"]), many(["same"])];
-  if (!fresh && !other) return "No table or view changes.";
+  const [fresh, other, same, gone] = [many(["new"]), many(["changed", "shuffled"]), many(["same"]), many(["gone"])];
+  if (!fresh && !other && !gone) return "No table or view changes.";
   const parts = [
     fresh ? `${count(fresh)} ${fresh === 1 ? "is" : "are"} new` : "",
     other ? `${count(other)} ${other === 1 ? "changes" : "change"}` : "",
+    gone ? `${count(gone)} ${gone === 1 ? "goes" : "go"} away` : "",
     same ? `${count(same)} ${same === 1 ? "stays" : "stay"} the same` : "",
   ].filter(Boolean);
   return `Of ${count(pad.cargo.length)} ${pad.cargo.length === 1 ? "table or view" : "tables and views"}, ${inWords(parts)}.`;
 }
 
 /** Which program is in the way, if there is one. */
-export const waitingText = (pad: Pad) => pad.waiting && `Waiting for ${pad.waiting}, which has the database open. Close that, or this stops after half a minute.`;
+export const waitingText = (pad: Pad) => pad.waiting && `Waiting for ${pad.waiting}. If that takes too long, this stops and nothing changes.`;
 
 /** How far a rehearsal is, in words. */
 export function progressText(pad: Pad, run: Run | null): string {

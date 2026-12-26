@@ -1,7 +1,8 @@
 // The launch pad's panel: where a release goes, what it would change, and the word that lets it go.
 import { api, type Entry, type Pad, type Project, type ProjectNode, type Release, type Run, type Target, type Wish } from "../api";
 import { count } from "../flow";
-import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, stageText, summary, waitingText, working } from "../launch";
+import { isOwnCode } from "../health";
+import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, STAGE_TEXT, summary, waitingText, working } from "../launch";
 import { cargoParts, examplesOf, type Examples } from "./cargo";
 import { h } from "./dom";
 import { note, recipe, swap } from "./parts";
@@ -87,8 +88,13 @@ export class LaunchPanel {
     this.undoing = this.question = this.refused = null;
   }
 
+  private get ownCode(): boolean {
+    return this.view.project !== null && isOwnCode(this.view.project);
+  }
+
+  /** Whether a release can start from scratch, and that makes a difference. Nobody can tell what someone's own code adds up. */
   private get hasHistory(): boolean {
-    return this.view.project?.nodes.some((node) => node.kind === "incremental") ?? false;
+    return this.ownCode || (this.view.project?.nodes.some((node) => node.kind === "incremental") ?? false);
   }
 
   /** What's ticked. That doesn't count for something that you can't see. */
@@ -116,9 +122,8 @@ export class LaunchPanel {
     if (this.open) this.draw();
   }
 
-  /** profiles.yml can change at any moment, so this looks every time you come here. */
+  /** The file with the targets can change at any moment, so this looks every time you come here. */
   private async look(): Promise<void> {
-    if (this.view.pad.closed) return;
     try {
       this.targets = await api.targets();
     } catch (error) {
@@ -160,7 +165,7 @@ export class LaunchPanel {
   private draw(): void {
     const { pad } = this.view;
     this.drawHead();
-    const body = pad.closed ? [note(pad.closed)] : working(pad) ? this.steps() : pad.stage === "ready" ? this.manifest() : pad.stage === "empty" ? [...this.outcome(), ...this.departures()] : this.outcome();
+    const body = working(pad) ? this.steps() : pad.stage === "ready" ? this.manifest() : pad.stage === "empty" ? [...this.outcome(), ...this.departures()] : this.outcome();
     const waiting = waitingText(pad);
     swap(this.body, ...(waiting ? [h("p", { class: "result", "data-status": "running" }, waiting)] : []), ...body);
     const foot = this.footer();
@@ -175,14 +180,14 @@ export class LaunchPanel {
       going && pad.file ? `${pad.file}${pad.fresh ? ", a new database" : ""}` : null,
       pad.live ? `release ${pad.live.number} is there now` : null,
       pad.from !== null ? `with the project files of release ${pad.from}` : null,
-      pad.full_refresh ? "with incremental tables from scratch" : null,
+      pad.full_refresh ? (this.ownCode ? "with every table from scratch" : "with incremental tables from scratch") : null,
     ].filter((fact) => fact !== null);
     swap(this.head,
       h("div", { class: "panel-title" },
         h("div", {}, h("p", { class: "kind" }, "Launch pad"), h("h2", {}, going ? `Release for ${pad.target}` : "Take it to production")),
         h("button", { class: "plain close", "aria-label": "Close", title: "Close (Esc)", onclick: () => this.close() }, "✕"),
       ),
-      h("p", { class: "state", "data-health": padHealth(pad) }, h("span", { class: "dot" }), h("strong", {}, stageText(pad))),
+      h("p", { class: "state", "data-health": padHealth(pad) }, h("span", { class: "dot" }), h("strong", {}, STAGE_TEXT[pad.stage])),
       ...(facts.length ? [h("p", { class: "hint" }, facts.join(" · "))] : []),
       ...(pad.id ? [h("div", { class: "actions" }, h("button", { onclick: () => this.events.onFloor(!shown) }, shown ? "Back to the workshop" : "Show this release on the map"))] : []),
     );
@@ -216,7 +221,12 @@ export class LaunchPanel {
       ].filter((part) => part !== null);
     }
     if (!pad.last) return [];
-    return [h("p", { class: "result", "data-status": "passed" }, h("strong", {}, lastText(pad.last)), ` ${tablesText(pad.last)}`)];
+    // The release is out, whatever a step did after that.
+    return [
+      h("p", { class: "result", "data-status": "passed" }, h("strong", {}, lastText(pad.last)), ` ${tablesText(pad.last)}`),
+      ...pad.problems.map((why) => h("p", { class: "result", "data-status": "failed" }, why)),
+      ...this.notes(),
+    ];
   }
 
   private notes(): HTMLElement[] {
@@ -239,7 +249,8 @@ export class LaunchPanel {
       const name = (project?.name ?? "my_project").replace(/[^A-Za-z0-9_]/g, "_");
       parts.push(
         note(`${this.targets.length ? "This project only has the target you build in now." : "This project has no target yet."} Production needs one of its own, so you can try things without anybody noticing.`),
-        recipe(`    prod:\n      type: duckdb\n      path: ${name}_prod.duckdb`, "Add this under \"outputs\" in profiles.yml, and come back"),
+        this.ownCode ? recipe("targets:\n  prod: PROD_DB", "Add this to gremlin.yml, with the name of the setting that leads to production")
+          : recipe(`    prod:\n      type: duckdb\n      path: ${name}_prod.duckdb`, "Add this under \"outputs\" in profiles.yml, and come back"),
       );
     }
     const target = this.targets.find((other) => other.name === this.chosen && !other.problem);
@@ -252,7 +263,7 @@ export class LaunchPanel {
     parts.push(
       h("div", { class: "options" },
         option("no_attacks", !this.wish.no_attacks, "Let the gremlin attack it, to see what the checks miss"),
-        this.hasHistory ? option("full_refresh", this.wish.full_refresh, "Build incremental tables from scratch") : null),
+        this.hasHistory ? option("full_refresh", this.wish.full_refresh, this.ownCode ? "Make every table from scratch, without what production has collected" : "Build incremental tables from scratch") : null),
       h("div", { class: "actions" }, h("button", { class: "primary", disabled: busy, onclick: () => this.events.onRehearse({ target: target.name, ...this.options }) }, `Rehearse a release for ${target.name}`)),
       note(`Gremlin first builds everything next to ${target.name} and shows you what would change. ${target.name} stays the way it is until you say so.`),
     );
@@ -305,8 +316,11 @@ export class LaunchPanel {
           h("button", { class: "fold-head", "aria-expanded": String(open), onclick: () => this.unfold(open ? null : item.node) },
             h("span", { class: "dot" }), h("span", {}, shortName(item.name)), h("strong", {}, [item.change === "changed" ? "" : CHANGE_TEXT[item.change], rowsOf(item)].filter(Boolean).join(" · "))),
           open ? h("div", { class: "fold-body" }, ...cargoParts(item, this.examples.get(item.node) ?? "Looking at the rows…"),
-            h("div", { class: "actions" }, h("button", { onclick: () => this.events.onMachine(item.node) }, "Go to this machine"))) : null);
+            // What goes away isn't on the map any more.
+            item.change === "gone" ? null : h("div", { class: "actions" }, h("button", { onclick: () => this.events.onMachine(item.node) }, "Go to this machine"))) : null);
       })) : note(`From now on, a refresh uses this version of the project.`),
+      pad.also.length ? h("h3", {}, "Besides tables and views") : null,
+      pad.also.length ? h("ul", { class: "lines" }, ...pad.also.map((text) => h("li", {}, text))) : null,
       pad.attacks ? h("h3", {}, "What the checks would miss", h("span", { class: pad.holes.length ? "badge badge-trial" : "badge" }, String(pad.holes.length))) : null,
       pad.attacks ? h("p", { class: "note" }, `The gremlin broke copies of the raw data in ${count(pad.attacks)} ${pad.attacks === 1 ? "way" : "ways"}. ${pad.holes.length ? `${count(pad.holes.length)} would get through. That doesn't stop this release, but more checks would help.` : "None would get through."}`) : null,
       holes.length ? h("ul", { class: "holes" }, ...holes.map((hole) => h("li", {}, h("button", { class: "link", title: "Show on the map", onclick: () => this.events.onHole(hole.node, hole.attack) }, hole.text)))) : null,

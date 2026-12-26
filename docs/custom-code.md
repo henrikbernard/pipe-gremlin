@@ -4,7 +4,7 @@ Your pipeline doesn't have to use dbt. If it's scripts that fill tables and view
 
 ![A pipeline as a factory. A pump called SQL Server feeds three bronze tables. Belts go on from there to the silver tables and the views in marts, and every schema has its name on the ground.](cafe.webp)
 
-This works today: building, checking, letting the gremlin break copies of your raw data, and walking around in it. Releases and the daily refresh come next. [The plan](postgres.md) says how.
+You can build it, check it, let the gremlin break copies of your raw data, and [release it to production](#releases) all at once, with a way back.
 
 You need Postgres 15 or newer, and Linux or macOS. [Harbour Café](../examples/harbour-cafe/README.md) is an example to try it with.
 
@@ -55,6 +55,10 @@ gremlin run <path>          # the same without the world: exits with 1 when some
 gremlin run <path> --load   # also loads new raw data
 gremlin run <path> --full-refresh   # starts over with a new, empty database
 gremlin attack <path>       # breaks copies of your raw data, to see what notices
+gremlin deploy <path> --target prod    # shows what would change in production, and does it if you agree
+gremlin undo <path> --target prod      # puts back what was there before the last release
+gremlin refresh <path> --target prod   # for every day: the version that's live, with today's data
+gremlin releases <path> --target prod  # everything that was released
 ```
 
 ### Steps
@@ -65,7 +69,7 @@ gremlin attack <path>       # breaks copies of your raw data, to see what notice
 | `from` | The system that it gets raw data from. Loading can be slow, so this step only runs when you ask for it, when its code changed, when an earlier step wrote another file for it, or in a new database |
 | `once: true` | Only runs in a new database, such as a script that makes the tables. When it changes, Gremlin starts over with a new database |
 | `uses` | The settings with another Postgres that this step needs, such as `uses: CRM_DB`. Every other step can't reach it |
-| `only: release` | It does something that can't be tried out, such as sending mail. Gremlin leaves it out |
+| `only: release` | It does something that can't be tried out, such as sending mail. It only runs in production, right after a deploy or a refresh |
 
 The other steps run every time, one after another. When one fails, or a check on what it made does, everything after it waits. That goes for raw data too: if a check finds something wrong in it, the steps after it wait until you load it again or change the check.
 
@@ -117,6 +121,52 @@ Good to know:
 - **It takes a while.** An attack takes about as long as all the steps after the load. With a million raw rows that came to 7 seconds, 4.5 of them for the steps. `--minutes 10` starts no new attacks after ten minutes.
 - **Close other programs that are connected** to that database first, such as `psql`. Postgres can't copy a database that's in use. Gremlin says which program it is.
 
+## Releases
+
+`gremlin deploy --target prod`, or the launch pad in the world (`L`), goes the same way as [with dbt](deploying.md): rehearse, attack, look, confirm, swap. This is what's different with your own code.
+
+1. **Rehearse.** On the Postgres in `build_on`, Gremlin makes a copy of production as it is at that moment, and runs all your steps on it, the ones with `from` too. So you see what tonight's run would make, also when your code adds rows instead of replacing them. Steps with `once` only run when production doesn't have their tables yet.
+2. **Look and confirm.** You see which tables and views would change, how many rows come and go, and whatever else changes: schemas, types, functions, and who gets to read what. You type the name of the target.
+3. **Swap.** Everything changes in one transaction. Whoever reads production sees all of the old version or all of the new one. A table that keeps its columns and rules stays where it is, and only the rows that differ go in and out, so nobody has to wait. The exception is a table with a foreign key, or one that a foreign key points at: whoever reads that, or anything else that has to make way, waits until its rows are in. A table with another shape is made next to the old one, and the two change places at the very end, which takes a moment.
+4. **Run what's left.** Steps with `only: release` run now, with production's own connection. If one fails, the release stays out. Gremlin says so and exits with 1.
+
+`--no-attacks` skips the attacks. They take five minutes at most, plus the one that it's working on then. `--full-refresh` starts with an empty database instead of a copy, so tables that collect rows start over.
+
+**Only the difference between production and the rehearsal goes in.** Tables, views, functions and rows that your steps don't touch stay out of it.
+
+**Let your scheduler start `gremlin refresh --target prod`** instead of your own scripts. It runs the version that you confirmed last, not the files that you're editing, and only changes production when every step and every check is fine. Otherwise production keeps yesterday's tables, and the command exits with 1. If your scripts still run by themselves as well, they overwrite the release with whatever version they are.
+
+### What it needs
+
+- A login for the target that owns the tables that change, and that may make schemas in that database. Gremlin says what's missing before you confirm, with the command that gives it.
+- Postgres 15 or newer on both sides. The best rehearsal is on the same version as production.
+- Time and room. The copy has the rows of every table that your code mentions. Other tables are in it without rows. When it turns out that a step reads one of those, Gremlin starts over with it.
+
+### What stops a release
+
+- A step or a check that fails. Every check runs, also on tables that no step changed that day.
+- **A view of someone else that would break.** Views that other people made on your tables keep working and keep their rights, also when a step drops the table with `CASCADE`. If one uses a column that goes away, the release stops and says which view that is. The same goes for anything else that hangs on a table that has to make way, such as a function that returns its rows.
+- Something that Gremlin can't move exactly, when it changes: a table in partitions or with parents, one with rules for who sees which rows, or a type that gets other values. If your steps leave it alone, it's no problem.
+- A release that couldn't be undone. Gremlin tries the swap and the undo first, on a copy of production without rows.
+- Production changed between the rehearsal and the confirmation, or your files did. When another program has a table open that has to make way, Gremlin says which one and waits, for ten minutes at most.
+
+### Undo
+
+`gremlin undo --target prod` puts back exactly what the last release changed, also in one transaction. You can go back three releases. If something else changed those tables or functions since, it stops and names them. To go back further, use `--from <number>`, which runs an older version of your code again.
+
+It doesn't take back what a step with `only: release` did, a schema, type or function that someone else uses by now, or an extension. A sequence that something else took numbers from since then goes on where it is. And Postgres can't put back the rows of a materialized view, so that's made again from its query.
+
+### Good to know
+
+- **Rights that your steps give or take away go along,** such as `GRANT SELECT`. Only when the Postgres in `build_on` doesn't know who someone is, Gremlin can't see that they lost something. `ALTER DEFAULT PRIVILEGES` doesn't go along. Tables that are made again keep the rights that people have in production. When a new table can't be read by someone who can read everything around it, Gremlin says so.
+- **Files that your steps write,** such as a list of what was loaded, are written in a copy of the project. They get to the project itself when the release goes out. Hidden files and `.env` aren't copied: there, your steps work with the real ones. The same goes for files over 50 MB, and for what comes after the first gigabyte or 20,000 files, unless the disk can copy those in an instant, as Btrfs and XFS do. If a step writes in the real one, Gremlin says so. If it throws one away, that only happens when the release goes out. A folder with more than 200,000 files is always the real one, and Gremlin says that too. A file that your steps write is no part of a version, also when there's code in it.
+- **What belongs to a version** is every file that git knows and code that it doesn't know yet, or without git all the code. Gremlin keeps that for every deploy, without `.env`.
+- **A table that gets a new time in every row,** such as `_loaded_at`, changes as a whole every day. That takes longer, and the last three versions of all its rows stay in production for an undo.
+- **A materialized view of someone else** on a table that gets another shape is made again, with the rows that its query gives then. Gremlin says so before you confirm.
+- **Keys and indexes can keep their old name.** When only the name is different, the table stays as it is.
+- **What's gone after the rehearsal isn't always gone in production.** When a step makes a table or a schema again with `CASCADE`, whatever needs it or is in it goes along. Tables, views and functions that this pipeline didn't make stay in production, and Gremlin says which ones.
+- **A step with `once` that you change** doesn't run again in production. When it makes a table with more columns now, Gremlin says how to add them.
+
 ## How Gremlin knows what a step does
 
 You don't have to list the tables. Before and after every step, Gremlin asks Postgres which tables were written and which were read. When a step reads several tables and writes several, the SQL in your code says which one went where. If that doesn't say it either, Gremlin draws a belt from everything that the step read, instead of hiding one.
@@ -149,7 +199,9 @@ For one step, it looks at no more than 2,000 files with code and 400 others. In 
 
 While a step runs, the setting in `database` leads to Gremlin's own database. The settings in `targets` and `build_on` lead nowhere. So does every other setting that looks like the way to a Postgres, unless the step `uses` it. The settings that Postgres' own programs use (`PGHOST` and so on) also lead to Gremlin's database.
 
-Gremlin itself never connects to a target, and never to the system behind `from`. Only your own load step does that, with the login that you give it. One that can only read is best.
+Gremlin itself never connects to the system behind `from`. Only your own load step does that, with the login that you give it. One that can only read is best.
+
+It only connects to a target for a release. The rehearsal reads production in a transaction that can't write. Only a release that you confirmed, an undo or a refresh changes it, and the steps with `only: release`, which do whatever is in them.
 
 **What it can't stop:**
 
@@ -160,19 +212,21 @@ Gremlin itself never connects to a target, and never to the system behind `from`
 - **Other databases on the server in `build_on`.** Your steps get the same login as Gremlin. One that names a database by itself, such as `psql -d shop`, ends up in that one. So use a server without anything else that matters, or a login that can only make databases. Gremlin needs no other rights. It says so when a target is on the same server with the same login.
 - **What you save while a step is already running.** Gremlin looks at the code and at `.env` right before every step, not after that.
 
-And a step really does what it does. If it calls another system or sends mail, that happens in every run and in every attack. Mark those with `only: release`.
+And a step really does what it does. If it calls another system or sends mail, that happens in every run, every attack and every rehearsal. Mark those with `only: release`.
 
 ## What it leaves behind
 
 - On the Postgres in `build_on`: one database for each copy of a project, called `gremlin_`, the name of the project and eight letters and numbers. It stays there, so the next run can go on from the raw data. After you move or rename the folder of the project, it gets a new one. Gremlin only removes a database that has its own mark in it, and only to make a new one. To get rid of it, drop it yourself.
 - While the gremlin attacks: three copies of that database, with `_good`, `_control` and `_trial` at the end of the name. They're gone when it's done or when you stop it. If there's no time for that, because the computer goes down or you press Ctrl+C twice, Gremlin removes them the next time it starts.
-- In the project: `.gremlin/pipeline.json` with what every step read and wrote, and how it went. The passwords in your settings are taken out of the errors, output and code that Gremlin shows or saves.
+- During a rehearsal: up to three databases that start with `gremlin_` and have `_r` and eight letters and numbers in their name. One has a copy of production's rows. The attacks make three more. They're gone when the release is out, when you throw it away, when Gremlin ends, or after an hour. What a crash leaves behind goes with the next rehearsal.
+- In production: the schema `gremlin` with the list of releases, and a schema such as `gremlin_7` for each of the last three, with what an undo needs.
+- In the project: `.gremlin/releases` with the code of every deploy, and `.gremlin/pipeline.json` with what every step read and wrote, and how it went. The passwords in your settings are taken out of the errors, output and code that Gremlin shows or saves.
 
-Your raw data ends up in that Postgres. Pick one where it's allowed to be. If it's on another computer, put `sslmode=verify-full` in the connection. [The security notes](../SECURITY.md) say why.
+Your raw data ends up in the Postgres in `build_on`, and for a release so does production's. Pick one where that's allowed to be. If it's on another computer, put `sslmode=verify-full` in the connection. [The security notes](../SECURITY.md) say why.
 
 ## What it can't do yet
 
-- The launch pad, `deploy`, `undo` and `refresh`. For now they're only for dbt projects.
-- Run two steps at the same time, or start a run by itself every day.
+- Run two steps at the same time, or start a refresh by itself every day. Let cron or a systemd timer do that.
+- Release to another kind of database than Postgres.
 
-It was tested on Linux with Postgres 17, and with made-up data in place of a SQL Server. Nobody has tried it yet with a real SQL Server, on a Mac or with very large tables.
+It was tested on Linux with Postgres 17, with production on Postgres 16 as well, and with made-up data in place of a SQL Server. With two tables of five million rows, a refresh in which one of them changed as a whole took about two minutes on a laptop, 15 seconds of that for the steps. Someone who kept reading from two of the tables that changed as a whole never waited longer than 50 milliseconds, including the time to connect. Nobody has tried it yet with a real SQL Server, on a Mac or with larger tables than that.

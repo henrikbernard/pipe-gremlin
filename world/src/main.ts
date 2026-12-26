@@ -171,7 +171,7 @@ function ask(): void {
   else {
     // When the factory works, it also talks about what the checks would miss, and about production.
     const works = !run.running && project.nodes.length > 0 && project.nodes.every((n) => ["good", "warning"].includes(healthOf(n, states[n.id])));
-    const idea = works ? [null, openAttacks(project, trials), pad.closed ? null : padRemark(pad, release?.run ?? null)][turn % 3] : null;
+    const idea = works ? [null, openAttacks(project, trials), padRemark(pad, release?.run ?? null)][turn % 3] : null;
     world.say(idea ?? remark(project, states, run, works ? Math.floor(turn / 3) : turn));
   }
   turn++;

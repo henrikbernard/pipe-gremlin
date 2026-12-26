@@ -25,7 +25,7 @@ use gremlin::{
     pipeline,
     production::{Entry, What},
     project::{Kind, Node, Project},
-    release::{Cargo, Change, Line, Pad, Stage, State, Wish, shell_word},
+    release::{Cargo, Change, Line, NO_TARGETS, Pad, Stage, State, Wish, shell_word},
     runner::Runner,
     server::{self, App},
 };
@@ -77,10 +77,10 @@ enum Action {
 
 #[derive(Args)]
 struct TargetArgs {
-    /// The folder with dbt_project.yml
+    /// The folder with dbt_project.yml or gremlin.yml
     #[arg(default_value = ".")]
     project: PathBuf,
-    /// The name of an output in profiles.yml
+    /// The name of an output in profiles.yml, or of a target in gremlin.yml
     #[arg(long, value_name = "NAME")]
     target: Option<String>,
 }
@@ -95,7 +95,7 @@ struct DeployArgs {
     /// Go back to the version of this release instead of using the files on disk
     #[arg(long, value_name = "NUMBER")]
     from: Option<u64>,
-    /// Build incremental models from scratch
+    /// Build incremental models from scratch. With gremlin.yml: start with an empty database instead of production's tables
     #[arg(long)]
     full_refresh: bool,
     /// Don't let the gremlin attack it first
@@ -120,16 +120,6 @@ struct RunArgs {
     /// Also run the steps that bring in new raw data (only with gremlin.yml)
     #[arg(long, conflicts_with = "select")]
     load: bool,
-}
-
-/// These commands only know dbt so far.
-fn only_dbt(folder: &Path, what: &str) -> Result<()> {
-    if pipeline::exists(folder) {
-        bail!(
-            "Gremlin can't {what} a pipeline of your own code yet. For now, it can run it (\"gremlin run\"), attack it (\"gremlin attack\") and show it (\"gremlin open\")."
-        );
-    }
-    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -158,11 +148,13 @@ fn main() -> ExitCode {
 
 fn open(project: PathBuf, port: u16, no_browser: bool) -> Result<bool> {
     let (workshop, pad): (Arc<dyn Factory>, _) = if pipeline::exists(&project) {
-        (Arc::new(Runner::open(&project)?), None)
+        let runner = Arc::new(Runner::open(&project)?);
+        let pad = Arc::new(Pad::beside_own(&runner));
+        (runner, pad)
     } else {
         let engine = Arc::new(Engine::open(&project)?);
         let pad = Arc::new(Pad::beside(&engine));
-        (engine, Some(pad))
+        (engine, pad)
     };
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let home = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -194,11 +186,8 @@ fn open(project: PathBuf, port: u16, no_browser: bool) -> Result<bool> {
         if !no_browser {
             let _ = fs::remove_file(door);
         }
-        tokio::task::spawn_blocking(move || match pad {
-            Some(pad) => pad.close(),
-            None => workshop.close(),
-        })
-        .await?;
+        // The workshop shares its shifts with the launch pad, so this stops both.
+        tokio::task::spawn_blocking(move || pad.close()).await?;
         Ok(true)
     })
 }
@@ -598,15 +587,13 @@ fn watched(floor: &Floor, raid: Job) -> Result<RunState> {
 }
 
 /// The name of the target, or an overview of what there is to choose from.
-fn target(args: &TargetArgs) -> Result<String> {
-    only_dbt(&args.project, "release")?;
+fn target(args: &TargetArgs, pad: &Pad) -> Result<String> {
     if let Some(name) = &args.target {
         return Ok(name.clone());
     }
-    let root = args.project.canonicalize().with_context(|| format!("There is no folder {}", args.project.display()))?;
-    let targets = Project::outputs(&root)?;
+    let targets = pad.targets()?;
     if targets.is_empty() {
-        bail!("There is no profiles.yml with a target for this project.");
+        bail!("{}", if pipeline::exists(&args.project) { NO_TARGETS } else { "There is no profiles.yml with a target for this project." });
     }
     let width = targets.iter().map(|t| t.name.len()).max().unwrap_or(0);
     let lines = targets.iter().map(|t| {
@@ -626,8 +613,8 @@ impl Drop for Closing {
 }
 
 fn deploy(args: DeployArgs) -> Result<bool> {
-    let target = target(&args.place)?;
     let pad = Arc::new(Pad::alone(&args.place.project)?);
+    let target = target(&args.place, &pad)?;
     let _closing = Closing(pad.clone());
     let wish = Wish { target: target.clone(), from: args.from, full_refresh: args.full_refresh, no_attacks: args.no_attacks };
     let shift = pad.start()?;
@@ -654,7 +641,7 @@ fn deploy(args: DeployArgs) -> Result<bool> {
     let shift = pad.start()?;
     let entry = patiently(&pad, || pad.launch(shift, &state.id, &target))?;
     released(&entry);
-    Ok(true)
+    Ok(afterwards(&pad))
 }
 
 /// Tells whoever listens that it's over. Otherwise nobody would hear about something that ended before it began.
@@ -722,7 +709,7 @@ fn patiently<T>(pad: &Pad, work: impl FnOnce() -> T) -> T {
                 let waiting = pad.state().waiting;
                 if waiting != last {
                     if let Some(program) = &waiting {
-                        println!("Waiting for {program}, which has the database open…");
+                        println!("Waiting for {program}…");
                     }
                     last = waiting;
                 }
@@ -752,6 +739,7 @@ fn show(state: &State) {
             let (mark, words) = match item.change {
                 Change::New => ("+", "new"),
                 Change::Shuffled => ("~", "other order"),
+                Change::Gone => ("-", "goes away"),
                 _ => ("~", "changed"),
             };
             println!("{mark} {:<names$}  {:<kinds$}  {words:<11}  {}", item.name, word(item.kind), what_changes(item));
@@ -762,6 +750,13 @@ fn show(state: &State) {
             (0, _) => println!("No tables or views change. From now on, a refresh uses this version of the project."),
             (_, 0) => {}
             _ => println!("  {same} more stay the same."),
+        }
+        if !state.also.is_empty() {
+            println!();
+            state.also.iter().take(20).for_each(|also| println!("  {also}"));
+            if state.also.len() > 20 {
+                println!("  … and {} more.", state.also.len() - 20);
+            }
         }
         if !state.others.is_empty() {
             println!("\nNot in this project, so these stay the way they are: {}", some(&state.others, 12));
@@ -776,12 +771,7 @@ fn show(state: &State) {
             }
         }
     }
-    for problem in &state.problems {
-        println!("✗ {problem}");
-    }
-    for note in &state.notes {
-        println!("! {note}");
-    }
+    remarks(state);
 }
 
 fn word(kind: Kind) -> &'static str {
@@ -803,6 +793,7 @@ fn what_changes(item: &Cargo) -> String {
     let rows = match (item.before, item.after) {
         (Some(before), Some(after)) if before != after => format!("{} → {} rows", group(before), group(after)),
         (_, Some(after)) => format!("{} rows", group(after)),
+        (Some(before), None) if item.change == Change::Gone => format!("had {} rows", group(before)),
         _ => String::new(),
     };
     let turnover = match (item.arriving, item.leaving) {
@@ -851,9 +842,25 @@ fn released(entry: &Entry) {
     }
 }
 
+/// What there is to say once a release is in production. Returns false when a step that only runs then didn't work out.
+fn afterwards(pad: &Pad) -> bool {
+    let state = pad.state();
+    remarks(&state);
+    state.problems.is_empty()
+}
+
+fn remarks(state: &State) {
+    for problem in &state.problems {
+        println!("✗ {problem}");
+    }
+    for note in &state.notes {
+        println!("! {note}");
+    }
+}
+
 fn undo(args: TargetArgs) -> Result<bool> {
-    let target = target(&args)?;
     let pad = Pad::alone(&args.project)?;
+    let target = target(&args, &pad)?;
     let Line { entry, blind, .. } = {
         let shift = pad.start()?;
         patiently(&pad, || pad.undoable(&shift, &target))?
@@ -883,15 +890,18 @@ fn undo(args: TargetArgs) -> Result<bool> {
 }
 
 fn refresh(args: TargetArgs) -> Result<bool> {
-    let target = target(&args)?;
     let pad = Arc::new(Pad::alone(&args.project)?);
+    let target = target(&args, &pad)?;
     let _closing = Closing(pad.clone());
     let shift = pad.start()?;
     let (state, entry) = rehearsal(&pad, || pad.refresh(shift, &target))?;
     show(&state);
     println!();
     match entry {
-        Some(entry) => released(&entry),
+        Some(entry) => {
+            released(&entry);
+            return Ok(afterwards(&pad));
+        }
         None if state.stage == Stage::Settled => println!("{target} already has everything."),
         None => println!("{target} stays the way it is."),
     }
@@ -899,8 +909,9 @@ fn refresh(args: TargetArgs) -> Result<bool> {
 }
 
 fn releases(args: TargetArgs) -> Result<bool> {
-    let target = target(&args)?;
-    let lines = Pad::alone(&args.project)?.history(&target)?;
+    let pad = Pad::alone(&args.project)?;
+    let target = target(&args, &pad)?;
+    let lines = pad.history(&target)?;
     if lines.is_empty() {
         println!("Nothing was released to {target} yet.");
     }

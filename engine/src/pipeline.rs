@@ -90,6 +90,32 @@ impl Slot {
         all
     }
 
+    /// Where these settings lead now.
+    pub fn address(&self, settings: &Settings) -> Result<Address> {
+        let get = |name: &str| {
+            let value = settings.get(name).filter(|value| !value.trim().is_empty());
+            value.with_context(|| {
+                format!("There's no setting called {name}. It says where production is. It can also be in a file called .env.")
+            })
+        };
+        let (address, name) = match self {
+            Self::Whole(name) => (Address::parse(&get(name)?).with_context(|| format!("Can't use what's in {name}"))?, name),
+            Self::Parts { host, port, name, user, password } => {
+                let mut all = vec![("host", get(host)?), ("dbname", get(name)?)];
+                let more = [("port", port), ("user", user), ("password", password)];
+                for (key, name) in more.into_iter().filter_map(|(key, name)| Some((key, name.as_ref()?))) {
+                    all.push((key, get(name)?));
+                }
+                let words = all.iter().map(|(key, value)| format!("{key}='{}'", value.replace('\\', r"\\").replace('\'', r"\'")));
+                (Address::parse(&words.collect::<Vec<_>>().join(" ")).context("Can't use these settings")?, host)
+            }
+        };
+        if address.host().contains(',') {
+            bail!("There are several servers in {name}. Gremlin has to know which one production is, so name one.");
+        }
+        Ok(address)
+    }
+
     /// Which server this leads to, and as whom.
     fn login(&self, settings: &Settings) -> Option<(String, String, String)> {
         let (host, port, user) = match self {
@@ -408,6 +434,11 @@ impl Pipeline {
         }
         pipeline.compare(root, &Traces::new(), &Ledger::default());
         Ok(pipeline)
+    }
+
+    /// What the checks look at.
+    pub fn queries(&self) -> Vec<String> {
+        self.checks.iter().map(|check| format!("{} {}", check.table, check.sql)).collect()
     }
 
     pub fn step(&self, name: &str) -> Option<&Step> {

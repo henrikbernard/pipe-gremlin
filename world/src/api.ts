@@ -187,7 +187,7 @@ export interface Release extends Entry {
   blind: boolean;
 }
 
-/** Somewhere a release can go: an output in profiles.yml. */
+/** Somewhere a release can go: an output in profiles.yml, or a target in gremlin.yml. */
 export interface Target {
   name: string;
   /** The one that the workshop uses. */
@@ -206,7 +206,7 @@ export interface Cargo {
   node: string;
   name: string;
   kind: Kind;
-  change: "new" | "changed" | "shuffled" | "same";
+  change: "new" | "changed" | "shuffled" | "same" | "gone";
   /** How many rows there are in production now, and how many there will be. */
   before: number | null;
   after: number | null;
@@ -227,8 +227,6 @@ export type Stage = "empty" | "building" | "comparing" | "attacking" | "ready" |
 
 /** Everything there is to know about the release that's on the launch pad. */
 export interface Pad {
-  /** Why nothing can be released here at all. */
-  closed: string | null;
   stage: Stage;
   id: string;
   target: string;
@@ -244,13 +242,15 @@ export interface Pad {
   problems: string[];
   notes: string[];
   cargo: Cargo[];
+  /** What changes besides tables and views, in words. */
+  also: string[];
   others: string[];
   attacks: number;
   /** The attacks that nothing stopped. */
   holes: { node: string; attack: string; text: string }[];
   /** Until when it can be confirmed, in seconds since 1970. */
   until: number | null;
-  /** The program that has the database open, while Gremlin waits for that to end. */
+  /** The program that Gremlin is waiting for, and what that's doing with the database. */
   waiting: string | null;
   /** What Gremlin last did to production, until there's something new on the launch pad. */
   last: Entry | null;

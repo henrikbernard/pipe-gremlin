@@ -248,6 +248,7 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
 .summary-line { font-size: 17px; }
 [data-change="new"] .dot { background: var(--good); }
 [data-change="changed"] .dot { background: var(--work); }
+[data-change="gone"] .dot { background: var(--bad); }
 [data-change="shuffled"] .dot { background: none; border: 2px solid var(--work); }
 .holes { display: grid; justify-items: start; gap: 6px; padding: 0; list-style: none; }
 .holes .link { background: #2f2338; font: 400 15px/1.35 var(--body); text-align: left; }

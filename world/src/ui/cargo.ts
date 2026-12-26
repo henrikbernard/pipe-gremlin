@@ -11,7 +11,7 @@ export interface Examples {
 
 export async function examplesOf(item: Cargo, release: string): Promise<Examples> {
   if (item.change === "new") return { before: null, now: await api.rows(item.node, release) };
-  return item.change === "changed" ? api.changes(item.node, release) : { before: null, now: null };
+  return ["changed", "gone"].includes(item.change) ? api.changes(item.node, release) : { before: null, now: null };
 }
 
 /** While the examples aren't there yet, `found` says why not. */
@@ -21,7 +21,7 @@ export function cargoParts(item: Cargo, found: Examples | string): HTMLElement[]
   if (item.change === "same" || item.change === "shuffled") return [words];
   if (typeof found === "string") return [words, note(found)];
   const table = (rows: Rows | null, caption: string) => (rows?.rows.length ? rowTable(rows, caption) : null);
-  const tables = item.change === "new" ? [table(found.now, "The first rows")]
+  const tables = item.change === "new" ? [table(found.now, "The first rows")] : item.change === "gone" ? [table(found.before, "The first rows")]
     : [table(found.before, "Only in production now"), table(found.now, "Only in this release")];
   const shown = tables.filter((part) => part !== null);
   if (!shown.length && item.change === "changed") shown.push(note(item.tiny ? "Up to a millionth, the rows are the same." : "In the columns that both have, the rows are the same."));

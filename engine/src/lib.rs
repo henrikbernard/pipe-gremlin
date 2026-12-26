@@ -1,4 +1,5 @@
 pub mod attack;
+pub mod blueprint;
 pub mod engine;
 pub mod files;
 pub mod floor;

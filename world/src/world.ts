@@ -125,6 +125,7 @@ export class World {
     this.project = project;
     if (shape !== this.shape) {
       this.shape = shape;
+      const [beside, was] = [this.near, this.near && this.standBy(this.near)];
       this.floor?.dispose();
       this.land?.dispose();
       this.layout = arrange(project.nodes);
@@ -134,9 +135,17 @@ export class World {
       this.scene.add(this.floor.group, this.land.group);
       this.makeLabels(project);
       this.setRocket(this.rocket, this.leaving);
+      // Whatever you stand next to can be in another place now, and then you go along.
+      const is = beside && this.standBy(beside);
+      if (was && is) {
+        const step = new THREE.Vector3(is.x - was.x, 0, is.z - was.z);
+        for (const place of [this.engineer.position, this.gremlin.position, this.focus]) place.add(step);
+      }
       this.near = null;
       this.frame.visible = false;
       this.events.onNear(null);
+      // Right away, because the next change can come before the next frame.
+      this.lookAround();
       if (this.goal && !this.standBy(this.goal)) this.goal = null;
     }
     this.floor!.refresh(project);

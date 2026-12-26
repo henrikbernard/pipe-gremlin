@@ -25,12 +25,12 @@ use crate::{
     engine::stops,
     files::{Ledger, Library, Mark, Moments, News},
     floor::{
-        CheckState, CheckStatus, Code, Factory, Floor, Halt, Job, NodeState, RaidRequest, RunRequest, RunState, Shift, Shifts, Status,
-        guarded, now,
+        CheckState, CheckStatus, Code, Events, Factory, Floor, Halt, Job, NodeState, RaidRequest, RunRequest, RunState, Shift, Shifts,
+        Status, guarded, now,
     },
     lineage::Said,
     pipeline::{NOWHERE, Pipeline, Secrets, Settings, Step, Trace, Traces},
-    postgres::{self, Catalog, Name, Own},
+    postgres::{self, Address, Catalog, Name, Own},
     process::{self, Output},
     project::{Check, Kind, Node, Project, hash},
     release::new_id,
@@ -126,8 +126,10 @@ pub struct Runner {
     outputs: Mutex<BTreeMap<String, (Output, Secrets)>>,
     /// How often the gremlin was let loose.
     raids: AtomicU64,
-    /// Keeps a second Gremlin out for as long as this exists.
-    _door: File,
+    /// What an earlier run did, for as long as this one hasn't done it yet.
+    earlier: Mutex<Traces>,
+    /// Keeps a second Gremlin out for as long as this exists. A release has a folder of its own.
+    _door: Option<File>,
 }
 
 impl Deref for Runner {
@@ -149,6 +151,28 @@ impl Setup {
         let own = same.cloned().unwrap_or_else(|| Arc::new(Own::new(server, &name)));
         Ok(Self { secrets: settings.secrets(&pipeline), pipeline, settings, own })
     }
+}
+
+/// What the steps did before, for a runner that wasn't there.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Memory {
+    pub traces: Traces,
+    pub files: Ledger,
+    /// The steps that don't have to run any more, with what they made.
+    #[serde(default)]
+    pub done: BTreeMap<String, BTreeSet<Name>>,
+}
+
+/// Where a release is built.
+pub struct Stage {
+    /// A copy of the project.
+    pub root: PathBuf,
+    /// For what Gremlin writes itself.
+    pub folder: PathBuf,
+    pub own: Arc<Own>,
+    /// The word in that database.
+    pub word: String,
+    pub memory: Memory,
 }
 
 /// A step that's about to run.
@@ -205,7 +229,7 @@ impl Runner {
         let step = &now.pipeline.steps[turn.at];
         ready(&now, step)?;
         let started = Instant::now();
-        let failed = now.launch(&self.root, step, own, turn);
+        let failed = now.launch(&self.root, step, (own.server(), &own.name), turn);
         let time = started.elapsed();
         let (ms, late) = (time.as_millis() as u64, failed.is_some() && turn.limit.is_some_and(|limit| time >= limit));
         let (marks, files) = self.learn(&now.pipeline, turn.at, failed.is_none() && !shift.cancelled());
@@ -247,12 +271,12 @@ impl Runner {
 
 impl Setup {
     /// Runs the command. The answer says what went wrong, if anything did.
-    fn launch(&self, root: &Path, step: &Step, own: &Own, turn: &Turn) -> Option<String> {
+    fn launch(&self, root: &Path, step: &Step, (server, database): (&Address, &str), turn: &Turn) -> Option<String> {
         if let Some(why) = &step.danger {
             return Some(why.clone());
         }
         let Self { pipeline, settings, .. } = self;
-        let around = pipeline.surroundings(step, settings, own.server(), &own.name);
+        let around = pipeline.surroundings(step, settings, server, database);
         let ending = match process::run(&step.run, root, &around, turn.output, turn.shift, turn.limit) {
             Ok(ending) => ending?,
             Err(error) => format!("{error:#}"),
@@ -276,12 +300,21 @@ impl Setup {
 
 /// Every copy of a project on every computer gets a database of its own, also on a server that people share.
 fn database_name(root: &Path, project: &str) -> String {
+    named(root, project, 30)
+}
+
+/// How the names of the databases of a rehearsal start. There's less room for the project, because more comes after it.
+pub fn base_name(root: &Path, project: &str) -> String {
+    named(root, project, 16)
+}
+
+fn named(root: &Path, project: &str, room: usize) -> String {
     #[cfg(unix)]
     let host = rustix::system::uname().nodename().to_string_lossy().into_owned();
     #[cfg(not(unix))]
     let host = std::env::var("COMPUTERNAME").unwrap_or_default();
     let plain = |c: char| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' };
-    let short: String = project.chars().map(plain).take(30).collect();
+    let short: String = project.chars().map(plain).take(room).collect();
     format!("gremlin_{short}_{}", &hash(&[&host, &root.to_string_lossy()])[..8])
 }
 
@@ -436,10 +469,85 @@ impl Runner {
             catalog: Mutex::new(Arc::new(catalog)),
             outputs: Mutex::default(),
             raids: AtomicU64::default(),
-            _door: door,
+            earlier: Mutex::default(),
+            _door: Some(door),
         };
         runner.flag_errors();
         Ok(runner)
+    }
+
+    /// Builds a pipeline next to production. The project is a copy, and so is what's in the database already.
+    pub fn for_release(stage: Stage, shifts: Shifts, events: Events) -> Result<Self> {
+        let Stage { root, folder, own, word, memory } = stage;
+        let mut library = Library::new(&root);
+        let settings = Settings::read(&root);
+        let mut pipeline = Pipeline::load(&root, &settings, &mut library)?;
+        pipeline.compare(&root, &memory.traces, &memory.files);
+        let mut notebook = Notebook { word, files: memory.files, ..Notebook::default() };
+        // What's done already doesn't run again. What the others did the last time says what they usually make.
+        let mut earlier = memory.traces;
+        for (step, writes) in memory.done {
+            let Some(step) = pipeline.step(&step) else { continue };
+            let files = step.files.iter().map(|file| (file.name(), file.print().to_string())).collect();
+            let trace = Trace { writes, fingerprint: step.fingerprint.clone(), order: step.order(), files, ..Trace::default() };
+            earlier.remove(&step.name);
+            notebook.traces.insert(step.name.clone(), trace);
+        }
+        pipeline.compare(&root, &notebook.traces, &notebook.files);
+        let catalog = own.with(|client| own.catalog(client))?;
+        let shown = notebook.traces.clone().into_iter().chain(earlier.clone()).collect();
+        let project = pipeline.draw(&catalog, &shown);
+        let setup = Setup { secrets: settings.secrets(&pipeline), pipeline, settings, own };
+        Ok(Self {
+            floor: Floor::new(root, true, project, BTreeMap::new(), shifts, events),
+            folder,
+            setup: Mutex::new(Arc::new(setup)),
+            notebook: Mutex::new(notebook),
+            library: Mutex::new(library),
+            catalog: Mutex::new(Arc::new(catalog)),
+            outputs: Mutex::default(),
+            raids: AtomicU64::default(),
+            earlier: Mutex::new(earlier),
+            _door: None,
+        })
+    }
+
+    /// What this knows about the steps by now.
+    pub fn memory(&self) -> Memory {
+        let notebook = lock(&self.notebook);
+        Memory { traces: notebook.traces.clone(), files: notebook.files.clone(), done: BTreeMap::new() }
+    }
+
+    /// The same for a project, also when it's open somewhere else. Nothing if nobody ever ran it.
+    pub fn remembered(root: &Path) -> Memory {
+        let saved = fs::read(root.join(".gremlin/pipeline.json")).ok();
+        let notebook = saved.and_then(|json| serde_json::from_slice::<Notebook>(&json).ok()).unwrap_or_default();
+        Memory { traces: notebook.traces, files: notebook.files, done: BTreeMap::new() }
+    }
+
+    /// Every step of a release: also what brings data in, because that's what the next run does. With `only_once`, just the
+    /// ones that a new database starts with.
+    pub fn plan_in(&self, shift: Arc<Shift>, only_once: bool) -> Result<Plan> {
+        let setup = self.setup();
+        let (steps, _) = {
+            let notebook = lock(&self.notebook);
+            select(&setup.pipeline, &self.project(), &notebook.traces, &RunRequest { load: true, ..RunRequest::default() }, true)?
+        };
+        let steps = steps.into_iter().filter(|i| !only_once || setup.pipeline.steps[*i].once).collect();
+        Ok(Plan { setup, steps, fresh: false, whole: !only_once, before: self.states(), doubted: Mutex::default(), shift })
+    }
+
+    /// Runs a step that only runs in a release, with the login of production. There, it's the real thing.
+    pub fn for_real(&self, name: &str, target: &Address, database: &str, shift: &Shift) -> Result<Option<String>> {
+        let setup = self.setup();
+        let mut now = self.now(&setup);
+        let at = now.pipeline.steps.iter().position(|step| step.name == name).context("That step isn't in the project")?;
+        now.pipeline.guard(at, &now.settings);
+        let output = Output::default();
+        let turn = Turn { setup: &setup, at, output: &output, shift, limit: None };
+        lock(&self.outputs).insert(name.into(), (output.clone(), now.secrets.clone()));
+        let failed = now.launch(&self.root, &now.pipeline.steps[at], (target, database), &turn);
+        Ok(failed.map(|why| now.secrets.hide(&why)))
     }
 
     fn setup(&self) -> Arc<Setup> {
@@ -509,7 +617,7 @@ impl Runner {
     /// Runs the plan and returns when it's finished.
     pub fn execute(&self, plan: Plan) -> Result<RunState> {
         let started = Instant::now();
-        let mut old = Old::default();
+        let mut old = Old { traces: std::mem::take(&mut *lock(&self.earlier)), catalog: lock(&self.catalog).clone() };
         let result = guarded(|| self.work(&plan, &mut old));
         // What's left from before a fresh start isn't there any more.
         self.redraw(&Old::default(), &[]);
@@ -628,10 +736,30 @@ impl Runner {
             turn += 1;
         }
         if blocked.is_none() && !plan.shift.cancelled() {
+            if self.release && plan.whole {
+                self.settle(plan, &mut crew);
+            }
             // Nothing else is coming. Whatever these were waiting for isn't there.
             self.check(plan, &mut crew, &[], old, true);
         }
         Ok(())
+    }
+
+    /// What no step touched is there as well, and it goes out with the rest. So it's checked like everything else.
+    fn settle(&self, plan: &Plan, crew: &mut Crew) {
+        let (project, states, catalog) = (self.project(), self.states(), lock(&self.catalog).clone());
+        for node in project.nodes.iter().filter(|node| node.error.is_none()) {
+            let Some(state) = states.get(&node.id) else { continue };
+            let waiting = |check: &&Check| state.checks.get(&check.id).is_none_or(|state| state.status == CheckStatus::Waiting);
+            crew.due.extend(node.checks.iter().filter(waiting).map(|check| (node.id.clone(), check.id.clone())));
+            if let (Status::New, Some(name)) = (state.status, name_of(node).filter(|name| catalog.contains_key(name))) {
+                let rows = match postgres::quick_count(&mut crew.clients[0], &crew.own.reads, &name.sql()) {
+                    Err(_) if plan.shift.cancelled() => return,
+                    rows => rows.ok(),
+                };
+                self.update(&node.id, |s| (s.status, s.rows, s.fingerprint) = (Status::Built, rows, node.fingerprint.clone()));
+            }
+        }
     }
 
     /// Shows that everything that a step makes is waiting for its turn.
@@ -762,7 +890,11 @@ impl Runner {
         }
         {
             let traces = &mut lock(&self.notebook).traces;
-            let last = traces.remove(&step.name).unwrap_or_default();
+            // A release starts with what's in production, so it goes on where the last one was.
+            let mut last = traces.remove(&step.name).unwrap_or_default();
+            if let Some(earlier) = old.traces.get(&step.name).filter(|_| self.release && !last.ever()) {
+                last = Trace { half: last.half, ..earlier.clone() };
+            }
             // It doesn't do everything every time. What it did before still counts, unless its code is different now.
             let still = |name: &&Name| last.fingerprint == step.fingerprint || step.mentions(name);
             let half = last.half.as_deref().cloned().unwrap_or_default();
@@ -996,6 +1128,9 @@ fn recall(folder: &Path, own: &Own) -> Result<(Notebook, Catalog)> {
 
 impl Factory for Runner {
     fn reload(&self) -> Result<bool> {
+        if self.release {
+            return Ok(false);
+        }
         self.shifts.between(|| self.refresh()).transpose().map(|done| done.is_some())
     }
 

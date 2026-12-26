@@ -62,13 +62,13 @@ After you change a table, run the factory again before you attack it. The result
 | `gremlin refresh --target prod` | Builds production again from today's raw data, with the version that's live. For cron: it asks nothing, and changes nothing when a check fails |
 | `gremlin releases --target prod` | Lists everything that was released |
 
-`prod` is an output in your `profiles.yml`. For now it has to be a DuckDB file. [Deploying to production](docs/deploying.md) says what stops a release, how far you can go back, and what Gremlin can't do yet.
+With dbt, `prod` is an output in your `profiles.yml`, and for now it has to be a DuckDB file. With [your own code](docs/custom-code.md#releases), it's one of the `targets` in `gremlin.yml`, on Postgres. [Deploying to production](docs/deploying.md) says what stops a release, how far you can go back, and what Gremlin can't do yet.
 
 ### Without dbt
 
 Is your pipeline a pile of Python and SQL that fills tables in Postgres (15 or newer)? Describe its steps in a small file called `gremlin.yml`. Gremlin then runs your own commands in a database that it can throw away, and asks Postgres what every step read and wrote. That's how it knows which machines there are and which belts go where. You don't have to change your code, as long as it gets its connection from a setting.
 
-[A pipeline of your own code](docs/custom-code.md) says how. [Harbour Café](examples/harbour-cafe/README.md) is an example, from SQL Server by way of bronze and silver to views in `marts`. The gremlin attacks these pipelines as well: [this is how](docs/custom-code.md#attacks). The launch pad only works for dbt projects so far. It's [next](docs/postgres.md).
+[A pipeline of your own code](docs/custom-code.md) says how. [Harbour Café](examples/harbour-cafe/README.md) is an example, from SQL Server by way of bronze and silver to views in `marts`. The gremlin attacks these pipelines as well: [this is how](docs/custom-code.md#attacks). And it goes to production from the same launch pad: [releases of your own code](docs/custom-code.md#releases).
 
 ### What happens to your data
 

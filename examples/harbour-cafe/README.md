@@ -45,6 +45,19 @@ a warning, so the marts are still made. Go there and press `E` to see which ones
 - Take `WHERE s.voided = 0` out of `sql/silver/3_sales.sql`. Everything stays green, and the café suddenly
   sells more. Which check would have noticed?
 
+## Take it to production
+
+Make an empty database to play production, and tell Gremlin about it in `.env`:
+
+```bash
+docker exec gremlin-postgres createdb -U postgres cafe
+echo 'PROD_DB=postgresql://postgres:gremlin@localhost:5432/cafe' >> .env
+```
+
+Press `L` for the launch pad and rehearse a release for prod. Look at what would change, type `prod` and launch it.
+Then change a query, release that as well, and undo it. `gremlin refresh --target prod` is what a scheduler would run
+every night.
+
 Done? `docker rm -f gremlin-postgres` throws that Postgres away, with everything in it.
 
 [A pipeline of your own code](../../docs/custom-code.md) says how to do this with your own.
