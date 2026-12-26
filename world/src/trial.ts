@@ -88,7 +88,7 @@ export function fateText(project: Project, node: ProjectNode, report: Report): s
     return `the step ${alarm.step} stopped with an error${then}.`;
   }
   if (alarm && refused(node, alarm)) return "Postgres wouldn't take it, so nothing after it ran.";
-  if (alarm && !alarm.check) return "it can't be built any more, so nothing after it was rebuilt.";
+  if (alarm && !alarm.check) return node.kind === "step" ? "it stopped with an error." : "it can't be built any more, so nothing after it was rebuilt.";
   if (alarm) return `${alarmText(project, alarm)} went off${alarm.stops ? ", so nothing after it was rebuilt." : ", but only as a warning."}`;
   const fate = report.nodes[node.id];
   if (!fate && unseenIn(project.nodes, report).has(node.id)) return `the gremlin can't tell what happened here. The notes below the attacks on ${nameOf(project, report.node)} say why.`;
@@ -123,8 +123,8 @@ const UNSEEN: Record<Fate["state"], string> = {
   held: "it didn't run.",
 };
 
-/** Whether Postgres itself said no to the raw data. In a dbt project, the gremlin never delivers any. */
-const refused = (node: ProjectNode, alarm: Alarm) => !alarm.check && !alarm.step && node.makers.length > 0;
+/** Whether Postgres itself said no to the raw data. On DuckDB, the gremlin never delivers any. */
+const refused = (node: ProjectNode, alarm: Alarm) => !alarm.check && !alarm.step && node.breakable && node.makers.length > 0;
 
 const nameOf = (project: Project, id: string) => project.nodes.find((n) => n.id === id)?.name ?? id;
 
@@ -137,7 +137,7 @@ export function alarmText(project: Project, alarm: Alarm): string {
   const name = nameOf(project, alarm.node);
   if (alarm.step) return `the step ${alarm.step} stopped with an error`;
   if (node && refused(node, alarm)) return "Postgres wouldn't take it";
-  if (!alarm.check) return `${name} can't be built`;
+  if (!alarm.check) return `${name} ${node?.kind === "step" ? "stopped with an error" : "can't be built"}`;
   return `"${check ? checkText(check) : alarm.check}" on ${name}`;
 }
 
@@ -165,17 +165,22 @@ export function verdictText(project: Project, report: Report): string {
 function outcomeText(project: Project, report: Report): string {
   const [first] = report.alarms;
   const more = report.alarms.length - 1;
-  const who = first ? `${alarmText(project, first)}${more > 0 ? ` and ${more} more` : ""}` : "";
-  const where = listNames(project, report.reached);
+  const others = first?.check ? ` and ${more} more` : `, and ${more} more ${more === 1 ? "thing" : "things"} went wrong`;
+  const who = first ? `${alarmText(project, first)}${more > 0 ? others : ""}` : "";
+  // Where people get to see it, and where they don't get to see anything any more.
+  const failing = report.reached.filter((id) => report.nodes[id]?.readable === false);
+  const where = listNames(project, report.reached.filter((id) => !failing.includes(id)));
+  const errors = failing.length ? `${listNames(project, failing)} only ${failing.length === 1 ? "gives" : "give"} errors now` : "";
+  const and = where && errors ? ", and " : "";
   // People may look at something before the end of the line as well.
   const far = listNames(project, report.far);
   switch (report.outcome) {
     case "caught":
       return `${first?.check ? "Noticed by" : "Noticed, because"} ${who}${far && `, but it did get to ${far}`}.`;
     case "too_late":
-      return `${first?.check ? "Noticed by" : "Noticed, because"} ${who}. By then it was already in ${where}.`;
+      return `${first?.check ? "Noticed by" : "Noticed, because"} ${who}. ${where ? `By then it was already in ${where}` : "But "}${and}${errors}.`;
     case "missed":
-      return `No check noticed, and it's in ${where}.`;
+      return `No check noticed, and ${where && `it's in ${where}`}${and}${errors}.`;
     case "harmless":
       if (!happened(report)) return "There was nothing to break.";
       return far ? `It got no further than ${far}.` : "Nothing that's made from it changed.";

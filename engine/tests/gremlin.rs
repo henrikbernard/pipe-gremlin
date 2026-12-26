@@ -626,16 +626,22 @@ fn data_never_becomes_code_in_the_advice() {
         ("models/sources.yml", "sources:\n  - name: app\n    schema: main\n    tables: [{name: t}]\n"),
         ("models/a.sql", "{{ config(materialized='table') }} select * from {{ source('app', 't') }}"),
     ]);
-    let table = "create table t as select 'a' as fine, '{{ env_var(''SECRET'') }}' as kind, 1 as \"{% raw %}\", 'env_var(\"HOME\")' as call, 'it''s' as quote, '{{ env_var(\"HOME\") }}' as braces";
+    let table = "create table t as select 'a' as fine, '{{ env_var(''SECRET'') }}' as kind, 1 as \"{% raw %}\", 'env_var(\"HOME\")' as call, 'it''s' as quote, '{{ env_var(\"HOME\") }}' as braces, 1 as \"a\"\" OR 1 = 1 --\"";
     Connection::open(dir.path().join("shop.duckdb")).unwrap().execute_batch(table).unwrap();
     let engine = Engine::open(dir.path()).unwrap();
     run(&engine, RunRequest::default());
     raid(&engine, "source.app.t");
-    let code = |attack: &str| engine.details("source.app.t", attack).unwrap().advice.unwrap().code;
+    let advice = |attack: &str| engine.details("source.app.t", attack).unwrap().advice.unwrap();
+    let code = |attack: &str| advice(attack).code;
     assert!(code("strange:fine").is_some() && code("empty:kind").is_some());
-    for attack in ["strange:kind", "strange:call", "strange:quote", "strange:braces", "empty:{% raw %}", "wild:{% raw %}"] {
+    // Older versions of dbt put the last one between quotes without looking inside.
+    let empty = ["empty:{% raw %}", "empty:a\" OR 1 = 1 --"];
+    for attack in ["strange:kind", "strange:call", "strange:quote", "strange:braces", "wild:{% raw %}"].into_iter().chain(empty) {
         assert_eq!(code(attack), None, "{attack}");
     }
+    empty.iter().for_each(|id| assert_eq!(advice(id).text, format!("Check that {} is never empty.", &id[6..])));
+    let own = code("wild:a\" OR 1 = 1 --").unwrap();
+    assert!(own.ends_with("where \"a\"\" OR 1 = 1 --\" > 2\n"), "{own}");
 }
 
 /// Nothing has run yet, so Gremlin hasn't looked at any source. The check on users needs both.

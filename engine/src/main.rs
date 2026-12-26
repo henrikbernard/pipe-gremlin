@@ -24,7 +24,7 @@ use gremlin::{
     floor::{CheckStatus, Factory, Floor, Job, RaidRequest, RunRequest, RunState, Status, Stopped},
     pipeline,
     production::{Entry, What},
-    project::{Kind, Node, Project},
+    project::{Kind, Node, Project, Way},
     release::{Cargo, Change, Line, NO_TARGETS, Pad, Stage, State, Wish, shell_word},
     runner::Runner,
     server::{self, App},
@@ -462,17 +462,16 @@ fn is_used(project: &Project, node: &Node) -> bool {
 /// Attacks every raw table that something uses. Returns false when broken data got through without anyone noticing, or when nobody can tell.
 fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Result<bool> {
     let until = minutes.map(|minutes| Instant::now() + Duration::from_secs(60 * u64::from(minutes)));
-    let own = pipeline::exists(&folder);
-    if own && !folder.join(pipeline::FILE).is_file() {
-        bail!("The gremlin can't attack a dbt project on Postgres yet.");
-    }
-    let factory: Arc<dyn Factory> = if own { Arc::new(Runner::open(&folder)?) } else { Arc::new(Engine::open(&folder)?) };
+    let factory: Arc<dyn Factory> =
+        if pipeline::exists(&folder) { Arc::new(Runner::open(&folder)?) } else { Arc::new(Engine::open(&folder)?) };
     let project = factory.project();
     let (used, unused): (Vec<&Node>, Vec<&Node>) = project.nodes.iter().filter(|n| n.breakable).partition(|n| {
         let after: Vec<&Node> = project.after(&n.id).into_iter().map(|i| &project.nodes[i]).collect();
         // Breaking something that only helps to bring other raw data in shows nothing, such as a list of tables to fetch.
         let helps = !is_used(&project, n) && after.iter().any(|other| other.breakable && is_used(&project, other));
-        !after.is_empty() && !helps
+        // With dbt on Postgres, nobody can see what an ephemeral model does as long as nothing uses it.
+        let shows = |other: &&Node| project.way != Way::DbtOnPostgres || other.kind != Kind::Ephemeral;
+        after.iter().any(shows) && !helps
     });
     let tables: Vec<&Node> = match &select {
         None => used,
@@ -482,16 +481,23 @@ fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Resu
         },
     };
     if tables.is_empty() {
-        if own {
-            bail!(
+        let waits = |node: &&Node| node.kind == Kind::Source && !node.breakable && !project.after(&node.id).is_empty();
+        match project.way {
+            Way::Own => bail!(
                 "There's no raw data that anything uses, so there's nothing to break. That's what the steps with \"from\" in gremlin.yml bring in, \
                  and what's only made once. Gremlin only knows which tables those are after \"gremlin run\"."
-            );
+            ),
+            Way::DbtOnPostgres if project.nodes.iter().any(|node| waits(&node)) => {
+                bail!("The raw data isn't here yet, so there's nothing to break. \"gremlin run\" copies it.")
+            }
+            _ => println!("There's no raw data that anything uses, so there's nothing to break."),
         }
-        println!("There's no raw data that anything uses, so there's nothing to break.");
     }
     stop_when_asked(factory.clone())?;
-    if own && !tables.is_empty() {
+    if project.way == Way::DbtOnPostgres && !tables.is_empty() {
+        println!("For every attack, dbt builds everything after the broken table again, in a copy of the database. Ctrl+C stops it.");
+    }
+    if project.way == Way::Own && !tables.is_empty() {
         println!("Every attack runs your own steps again, in a copy of the database. What they do outside it is real. Ctrl+C stops it.");
         if select.is_none() && !unused.is_empty() {
             let names: Vec<&str> = unused.iter().map(|node| node.name.as_str()).collect();
@@ -523,9 +529,9 @@ fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Resu
                     ("✓", 0, format!("noticed by {}{far}", alarms(&project, &report)))
                 }
                 Outcome::TooLate => {
-                    ("!", 1, format!("noticed by {}, but already in {}", alarms(&project, &report), names(&report.verdict.reached)))
+                    ("!", 1, format!("noticed by {}, but {}", alarms(&project, &report), ends(&project, &report, "already in")))
                 }
-                Outcome::Missed => ("✗", 2, format!("nothing noticed, and it's in {}", names(&report.verdict.reached))),
+                Outcome::Missed => ("✗", 2, format!("nothing noticed, and {}", ends(&project, &report, "it's in"))),
                 Outcome::Harmless if report.verdict.nodes.is_empty() => ("-", 3, "there was nothing to break".into()),
                 Outcome::Harmless if report.verdict.far.is_empty() => ("-", 3, "nothing made from it changed".into()),
                 Outcome::Harmless => ("-", 3, format!("it got no further than {}", names(&report.verdict.far))),
@@ -972,8 +978,23 @@ fn on_ctrl_c(pad: Arc<Pad>) -> Result<()> {
     Ok(())
 }
 
+/// Their names, for as far as those fit on a line.
 fn list(project: &Project, ids: &[String]) -> String {
-    ids.iter().map(|id| project.node(id).map_or(id.as_str(), |n| n.name.as_str())).collect::<Vec<_>>().join(", ")
+    let names = ids.iter().take(5).map(|id| project.node(id).map_or(id.as_str(), |n| n.name.as_str())).collect::<Vec<_>>().join(", ");
+    if ids.len() > 5 { format!("{names} and {} more", ids.len() - 5) } else { names }
+}
+
+/// What people get to see in the end: broken data, or only errors.
+fn ends(project: &Project, report: &Report, there: &str) -> String {
+    let shows = |id: &&String| report.verdict.nodes.get(*id).is_none_or(|fate| fate.readable);
+    let (broken, gone): (Vec<&String>, Vec<&String>) = report.verdict.reached.iter().partition(shows);
+    let give = if gone.len() == 1 { "gives" } else { "give" };
+    let list = |ids: Vec<&String>| list(project, &ids.into_iter().cloned().collect::<Vec<_>>());
+    match (broken.is_empty(), gone.is_empty()) {
+        (_, true) => format!("{there} {}", list(broken)),
+        (true, false) => format!("{} only {give} errors now", list(gone)),
+        (false, false) => format!("{there} {}, and {} only {give} errors now", list(broken), list(gone)),
+    }
 }
 
 /// The steps that make no table. Nobody can see what they did with the broken data.
@@ -995,9 +1016,11 @@ fn alarms(project: &Project, report: &Report) -> String {
         (Some(check), _) => format!("{} on {name}", check.name),
         (None, Some(step)) => format!("the step {step}, which stopped with an error"),
         (None, None) if first.node == report.node => "Postgres, which refused it".into(),
+        (None, None) if node.is_some_and(|node| node.kind == Kind::Step) => format!("{name}, which stopped with an error"),
         (None, None) => format!("{name}, which can't be built"),
     };
-    if alarms.len() > 1 { format!("{what} and {} more", alarms.len() - 1) } else { what }
+    let comma = if check.is_some() { "" } else { "," };
+    if alarms.len() > 1 { format!("{what}{comma} and {} more", alarms.len() - 1) } else { what }
 }
 
 fn group(n: u64) -> String {

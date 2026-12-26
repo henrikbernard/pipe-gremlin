@@ -832,6 +832,15 @@ pub fn quick_count(client: &mut Client, own: &Reads, from: &str) -> Result<u64> 
     reading(client, own, Some(LOOK_LIMIT), |t| count(t, from))
 }
 
+/// Does all of it, or nothing.
+pub(crate) fn try_all(t: &mut Transaction, sql: &[String]) -> Result<Result<()>> {
+    let mut part = t.transaction().map_err(refused)?;
+    match sql.iter().try_for_each(|sql| part.batch_execute(sql)).map_err(refused) {
+        Ok(()) => part.commit().map_err(refused).map(Ok),
+        Err(why) => part.rollback().map_err(refused).map(|()| Err(why)),
+    }
+}
+
 /// The columns of a table or query, and the number of the type of each.
 pub(crate) fn describe(t: &mut Transaction, from: &str) -> Result<Vec<(Column, u32)>> {
     let statement = t.prepare(&format!("SELECT * FROM {from}")).map_err(refused)?;

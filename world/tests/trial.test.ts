@@ -210,3 +210,44 @@ describe("an attack on someone's own code", () => {
     expect(troubleIn(report)).toBeNull();
   });
 });
+
+describe("an attack on a dbt project on Postgres", () => {
+  const by = (step: string, breakable = false) => ({ breakable, makers: [{ step, run: step }] });
+  const shop: Project = {
+    ...project,
+    way: "dbt-on-postgres",
+    nodes: [
+      node("raw", [], { kind: "source", ...by("sources", true) }), node("staging", ["raw"], { kind: "view", ...by("dbt") }),
+      node("sales", ["staging"], by("dbt")), node("recent", ["staging"], { kind: "view", ...by("dbt") }), node("on-run-end", [], { kind: "step", ...by("dbt") }),
+    ],
+  };
+  const [raw, staging, sales, recent, hook] = shop.nodes as [ProjectNode, ProjectNode, ProjectNode, ProjectNode, ProjectNode];
+  const gone = fate("broken", { readable: false, rows: null });
+  const stopped: Alarm = { ...alarm, node: "staging", check: null, message: "column does not exist" };
+
+  it("says that dbt couldn't build a model, and that a view is gone", () => {
+    const report = made("x", { node: "raw", outcome: "too_late", alarms: [stopped], reached: ["recent"], nodes: { raw: fate("broken"), staging: gone, sales: fate("held"), recent: gone } });
+    expect(verdictText(shop, report)).toBe("Noticed, because staging can't be built. But recent only gives errors now.");
+    expect(fateText(shop, staging, report)).toBe("it can't be built any more, so nothing after it was rebuilt.");
+    expect(fateText(shop, recent, report)).toBe("it only gives errors now.");
+    expect(shop.nodes.map((n) => healthIn(n, report))).toEqual(["tainted", "bad", "blocked", "tainted", null]);
+    const both = { ...report, reached: ["sales", "recent"] };
+    expect(verdictText(shop, both)).toBe("Noticed, because staging can't be built. By then it was already in sales, and recent only gives errors now.");
+    expect(verdictText(shop, { ...both, outcome: "missed", alarms: [] })).toBe("No check noticed, and it's in sales, and recent only gives errors now.");
+    expect(verdictText(shop, { ...report, outcome: "missed", alarms: [], reached: ["staging", "recent"] })).toBe("No check noticed, and staging and recent only give errors now.");
+    expect(rawFor(shop, sales.id)).toBe(raw);
+  });
+  it("knows what stopped", () => {
+    const refused = made("x", { node: "raw", outcome: "caught", alarms: [{ ...stopped, node: "raw" }], reached: [], nodes: { raw: fate("held") } });
+    expect(verdictText(shop, refused)).toBe("Noticed, because Postgres wouldn't take it.");
+    const late = made("x", { node: "raw", outcome: "caught", alarms: [{ ...stopped, node: "on-run-end" }], reached: [], nodes: { raw: fate("broken") } });
+    expect(verdictText(shop, late)).toBe("Noticed, because on-run-end stopped with an error.");
+    const two = { ...late, alarms: [{ ...stopped, node: "sales" }, ...late.alarms] };
+    expect(verdictText(shop, two)).toBe("Noticed, because sales can't be built, and 1 more thing went wrong.");
+    expect(fateText(shop, hook, late)).toBe("it stopped with an error.");
+    // Without anything from dbt about a model, all there is to say is that dbt itself stopped.
+    const crashed = made("x", { node: "raw", outcome: "caught", alarms: [{ ...stopped, step: "dbt" }], reached: [], nodes: { raw: fate("broken"), sales: fate("held") } });
+    expect(verdictText(shop, crashed)).toBe("Noticed, because the step dbt stopped with an error.");
+    expect(fateText(shop, sales, crashed)).toBe("the step dbt stopped with an error, so this still has its last good data.");
+  });
+});

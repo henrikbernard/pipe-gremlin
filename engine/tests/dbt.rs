@@ -9,6 +9,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     ops::Deref,
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::Command,
     sync::OnceLock,
@@ -17,6 +18,7 @@ use std::{
 };
 
 use gremlin::{
+    attack::Advice,
     floor::{CheckStatus, Factory, RunRequest, Status},
     pipeline,
     postgres::Address,
@@ -24,7 +26,10 @@ use gremlin::{
     release::Pad,
     runner::Runner,
 };
-use lab::{Lab, Shelf, all, only, run, state, statuses, web};
+use lab::{
+    Lab, Shelf, after, all, databases, gremlin, only, raid, refused, request, run, same, says, state, statuses, until_it_sleeps, verdicts,
+    web,
+};
 use tempfile::TempDir;
 
 /// A dbt project, and the database that its raw data is in.
@@ -528,8 +533,6 @@ fn says_what_keeps_it_from_starting() {
     run(&runner, all());
     assert_eq!(trouble(&runner), list(&[("raw.unused", "New")]));
 
-    let attack = runner.attacks("table.raw.orders").unwrap_err().to_string();
-    assert_eq!(attack, "The gremlin can't attack a dbt project on Postgres yet.");
     let targets = Pad::alone(shop.dir.path()).unwrap().targets().unwrap();
     assert!(targets[0].name == "dev" && targets[0].problem.as_ref().unwrap().contains("only deploy to DuckDB"), "{targets:?}");
 }
@@ -721,4 +724,456 @@ fn a_table_that_feeds_itself_is_no_reason_to_stop() {
     let runner = shop.open();
     run(&runner, all());
     assert_eq!(trouble(&runner), BTreeMap::new());
+}
+
+/// What the gremlin says about an attack that got through.
+fn advice(runner: &Runner, node: &str, attack: &str) -> Advice {
+    runner.details(node, attack).unwrap().advice.unwrap_or_else(|| panic!("nothing to say about {attack}"))
+}
+
+#[test]
+fn the_gremlin_finds_out_what_the_tests_notice() {
+    let Some(shop) = shop() else { return };
+    let runner = shop.open();
+    run(&runner, all());
+    let (project, before) = (runner.project(), format!("{:?}", runner.states()));
+    // It only works with what the factory copied, so someone's own database isn't needed for this.
+    shop.raw().batch_execute("DROP SCHEMA raw CASCADE").unwrap();
+
+    let orders = raid(&runner, "table.raw.orders", &[]);
+    same(
+        verdicts(&project, &orders),
+        &[
+            ("empty:amount", "Missed: > board"),
+            ("empty:customer_id", "Missed: > board"),
+            ("empty:id", "Caught: Postgres on raw.orders"),
+            ("empty:status", "Missed: > events order_status"),
+            ("gone:amount", "Caught: stg_orders can't be built"),
+            ("gone:customer_id", "Caught: stg_orders can't be built"),
+            ("gone:id", "Caught: not_null on raw.orders, unique on raw.orders"),
+            ("gone:status", "Caught: stg_orders can't be built"),
+            ("lost", "Missed: > board events"),
+            ("nothing", "Missed: > big board events"),
+            ("strange:status", "Missed: > events order_status"),
+            ("twice", "Caught: Postgres on raw.orders"),
+            ("wild:amount", "Missed: > big board"),
+            ("wild:customer_id", "Caught: relationships on stg_orders"),
+            ("wild:id", "Missed: > events order_status"),
+        ],
+    );
+    assert!(runner.unclear("table.raw.orders").is_empty(), "{:?}", runner.unclear("table.raw.orders"));
+    let notes = [
+        "Already failing on the good data, so these can't notice anything new: accepted_values on stg_orders.",
+        "I let dbt build incremental tables from scratch every time. In real life events keeps the rows it already has, so an attack can do less there, or stay longer.",
+        "dbt doesn't say what goes into dbt_me.log, so I can't tell what an attack does there.",
+    ];
+    assert_eq!(runner.reports("table.raw.orders").1, notes);
+    let said = after(&orders, "gone:amount").verdict.alarms[0].message.clone().unwrap();
+    assert!(said.contains("column \"amount\" does not exist"), "{said}");
+    // The dashboard has no rows of its own, but the model behind it does.
+    let details = runner.details("table.raw.orders", "wild:amount").unwrap();
+    let changed: Vec<&str> = details.changes.iter().map(|change| change.node.as_str()).collect();
+    assert_eq!(changed, ["table.dbt_me_marts.revenue", "table.dbt_me_marts.big"]);
+    assert_eq!(details.sample.unwrap().columns[0].name, "amount, before");
+    assert!(advice(&runner, "table.raw.orders", "lost").code.is_none());
+
+    let customers = raid(&runner, "table.raw.customers", &["lost", "twice", "empty:name", "gone:name"]);
+    let wanted = [
+        ("empty:name", "Harmless:"),
+        ("gone:name", "Caught: stg_customers can't be built"),
+        ("lost", "Caught: relationships on stg_orders"),
+        ("twice", "Missed: > board"),
+    ];
+    same(verdicts(&project, &customers), &wanted);
+    assert_eq!((databases(&shop), format!("{:?}", runner.states())), (vec![String::new()], before));
+}
+
+/// Every test that the gremlin comes up with has to pass on good data, and notice the attack.
+#[test]
+fn the_tests_that_the_gremlin_suggests_really_work() {
+    let Some(shop) = shop() else { return };
+    let odd =
+        "CREATE TABLE raw.\"Odd Sales\" AS SELECT i AS id, (ARRAY['new', 'paid', 'it is: sent'])[i % 3 + 1] AS \"State\", i AS \"order\",
+        date '2025-01-01' + i AS \"Sold at\" FROM generate_series(1, 40) i";
+    shop.raw().batch_execute(odd).unwrap();
+    // In an older project it's "tests", and dbt refuses a column with both words.
+    let (listed, old) = ("      - name: sales\n        identifier: Odd Sales\n        columns:\n", "          - name: id\n            ");
+    let tests = format!("{listed}{old}tests:\n              - not_null\n");
+    shop.change("models/sources.yml", "      - name: unused\n", &tests);
+    shop.write("models/marts/copy.sql", "select * from {{ source('raw', 'sales') }}");
+    let runner = shop.open();
+    run(&runner, all());
+    assert_eq!(trouble(&runner), BTreeMap::new());
+
+    let (raw, attacks) = ("table.raw.Odd Sales", ["ahead:Sold at", "empty:State", "nothing", "strange:State", "twice", "wild:order"]);
+    let missed: Vec<(&str, &str)> = attacks.iter().map(|id| (*id, "Missed: > copy")).collect();
+    same(verdicts(&runner.project(), &raid(&runner, raw, &attacks)), &missed);
+    // What's about the same column goes together.
+    let mut columns: BTreeMap<String, String> = [(old.to_string(), "              - not_null\n".to_string())].into();
+    for id in attacks {
+        let advice = advice(&runner, raw, id);
+        let (file, code) = (advice.file.unwrap(), advice.code.unwrap());
+        if file.ends_with(".sql") {
+            shop.write(&file, &code);
+            continue;
+        }
+        assert_eq!(file, "models/sources.yml");
+        let (head, about) = code.split_once("        columns:\n").unwrap();
+        assert_eq!(head, "sources:\n  - name: raw\n    tables:\n      - name: sales\n");
+        let (column, test) = about.split_once("tests:\n").unwrap();
+        columns.entry(column.into()).or_default().push_str(test);
+    }
+    let columns: String = columns.iter().map(|(column, tests)| format!("{column}tests:\n{tests}")).collect();
+    shop.change("models/sources.yml", &tests, &format!("{listed}{columns}"));
+    // Nobody has to run the factory first when there's only a new test.
+    let wanted = [
+        ("ahead:Sold at", "Caught: sales_sold_at_in_the_future on raw.sales"),
+        ("empty:State", "Caught: not_null on raw.sales"),
+        ("nothing", "Caught: sales_arrived on raw.sales"),
+        ("strange:State", "Caught: accepted_values on raw.sales"),
+        ("twice", "Caught: unique on raw.sales"),
+        ("wild:order", "Caught: sales_order_too_big on raw.sales"),
+    ];
+    let reports = raid(&runner, raw, &attacks);
+    same(verdicts(&runner.project(), &reports), &wanted);
+    run(&runner, all());
+    let checks = state(&runner, raw).checks;
+    assert!(checks.len() == 7 && checks.values().all(|check| check.status == CheckStatus::Passed), "{checks:?}");
+}
+
+/// Whatever is in the data stays data, also after someone pastes a test into the project.
+#[test]
+fn data_never_becomes_code_in_what_the_gremlin_suggests() {
+    let Some(shop) = shop() else { return };
+    let odd =
+        "CREATE TABLE raw.odd AS SELECT 'a' AS fine, '{{ env_var(''SECRET'') }}' AS kind, 1 AS \"{% raw %}\", 'env_var(\"HOME\")' AS call,
+        'it''s' AS quote, 1 AS \"a\"\" OR 1 = 1 --\"";
+    shop.raw().batch_execute(odd).unwrap();
+    shop.change("models/sources.yml", "- name: unused", "- name: odd");
+    // Nobody can tell when someone saves a file in a folder outside the project.
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("odd_copy.sql"), "{{ config(materialized='table') }} select * from {{ source('raw', 'odd') }}").unwrap();
+    let paths = format!("model-paths: [models, '../{}']", outside.path().file_name().unwrap().to_string_lossy());
+    shop.change("dbt_project.yml", "profile: shop\n", &format!("profile: shop\n{paths}\n"));
+    let runner = shop.open();
+    run(&runner, all());
+    // Older versions of dbt put the last one between quotes without looking inside.
+    let closed = ["empty:a\" OR 1 = 1 --", "strange:kind", "strange:call", "strange:quote", "empty:{% raw %}", "wild:{% raw %}"];
+    let open = ["strange:fine", "empty:kind", "wild:a\" OR 1 = 1 --"];
+    let attacks: Vec<&str> = closed.into_iter().chain(open).collect();
+    let reports = raid(&runner, "table.raw.odd", &attacks);
+    same(verdicts(&runner.project(), &reports), &attacks.iter().map(|id| (*id, "Missed: > odd_copy")).collect::<Vec<_>>());
+    let code = |id: &&str| advice(&runner, "table.raw.odd", id).code;
+    assert_eq!(attacks.iter().copied().filter(|id| code(id).is_some()).collect::<Vec<_>>(), open);
+    let own = code(&open[2]).unwrap();
+    assert!(own.ends_with("WHERE \"a\"\" OR 1 = 1 --\" > 2\n"), "{own}");
+}
+
+/// Postgres throws a view away together with what it shows. dbt only makes it again when nothing before it fails.
+#[test]
+fn a_view_can_be_gone_before_anyone_notices() {
+    let Some(shop) = shop() else { return };
+    shop.write("models/marts/recent.sql", "{{ config(materialized='view') }} select id, status from {{ ref('stg_orders') }}");
+    let stock = "{{ config(materialized='materialized_view') }} select status, count(*) as n from {{ ref('stg_orders') }} group by 1";
+    shop.write("models/marts/stock.sql", stock);
+    shop.write("models/marts/names.sql", "{{ config(materialized='view') }} select id, name from {{ ref('stg_customers') }}");
+    shop.change("models/sources.yml", "- name: customers", "- name: customers\n        columns: [{name: id, data_tests: [not_null]}]");
+    let people = "  - {name: people, type: dashboard, owner: {name: Someone}, depends_on: [\"source('raw', 'customers')\"]}\n";
+    shop.change(
+        "models/schema.yml",
+        "      - name: customer_id\n        data_tests:",
+        "      - {name: amount, data_tests: [not_null]}\n      - name: customer_id\n        data_tests:",
+    );
+    let glance = "  - {name: glance, type: dashboard, owner: {name: Someone}, depends_on: [ref('only_big')]}\n";
+    shop.write("models/schema.yml", &(shop.text("models/schema.yml") + people + glance));
+    let runner = shop.open();
+    run(&runner, all());
+    assert_eq!(trouble(&runner), list(&[("raw.unused", "New")]));
+
+    let raw = "table.raw.orders";
+    let reports = raid(&runner, raw, &["empty:amount", "gone:status", "wild:customer_id"]);
+    let wanted = [
+        ("empty:amount", "TooLate: not_null on stg_orders > recent stock"),
+        ("gone:status", "TooLate: stg_orders can't be built > recent stock"),
+    ];
+    same(verdicts(&runner.project(), &reports), &wanted);
+    for id in ["table.dbt_me_marts.recent", "table.dbt_me_marts.stock"] {
+        assert!(!after(&reports, "empty:amount").verdict.nodes[id].readable, "{id}");
+    }
+    // A test on the raw table keeps dbt from replacing anything.
+    assert_eq!(advice(&runner, raw, "empty:amount").file.as_deref(), Some("models/sources.yml"));
+    let said = advice(&runner, raw, "gone:status").text;
+    assert!(said.starts_with("recent, stock are gone. Postgres throws a view away together with a column that it shows"), "{said}");
+    // dbt only holds back what's made from both of the tables that this test is about, so it still makes the views again.
+    let why = &runner.unclear(raw)[0].why;
+    assert_eq!(
+        why,
+        "relationships on stg_orders noticed this, but it can also get to glance, where nobody can tell what it did. The notes say why."
+    );
+    let hidden = "glance uses only_big. That's only SQL inside other models, so there's no table that shows what gets there.";
+    assert!(runner.reports(raw).1.iter().any(|note| note == hidden), "{:?}", runner.reports(raw).1);
+
+    // What shows the raw table itself can't wait for a test.
+    let raw = "table.raw.customers";
+    same(
+        verdicts(&runner.project(), &raid(&runner, raw, &["empty:id"])),
+        &[("empty:id", "TooLate: not_null on raw.customers > names people")],
+    );
+    let said = advice(&runner, raw, "empty:id").text;
+    assert!(
+        said.contains("but names shows that table itself") && said.ends_with("Then it keeps what it has until that test passes."),
+        "{said}"
+    );
+    shop.change("models/marts/names.sql", "view", "table");
+    let why = refused(&runner, raw, &["empty:id"]);
+    assert_eq!(why, "names has changed. Run the factory first, so the gremlin works with the new version.");
+    run(&runner, only("table.dbt_me_marts.names"));
+    same(verdicts(&runner.project(), &raid(&runner, raw, &["empty:id"])), &[("empty:id", "TooLate: not_null on raw.customers > people")]);
+    let said = advice(&runner, raw, "empty:id").text;
+    assert!(said.starts_with("people reads raw.customers itself, so no test can keep broken data away from it."), "{said}");
+}
+
+#[test]
+fn the_gremlin_only_breaks_what_comes_in_and_is_up_to_date() {
+    let Some(shop) = shop() else { return };
+    let runner = shop.open();
+    let raw = "table.raw.orders";
+    let why = |node: &str| refused(&runner, node, &["lost"]);
+    assert!(why(raw).starts_with("Run the factory first."), "{}", why(raw));
+    let (code, text) = says(&shop, &["attack"]);
+    assert!(code == 2 && text.contains("Another Gremlin already has this project open"), "{code} {text}");
+    run(&runner, all());
+    let project = runner.project();
+    let breakable: Vec<&str> = project.nodes.iter().filter(|node| node.breakable).map(|node| node.name.as_str()).collect();
+    assert_eq!(breakable, ["raw.customers", "raw.orders"]);
+    let seed = "The gremlin only breaks raw data that comes in from somewhere else, and country is a file in your project.";
+    let made = "The gremlin only breaks raw data. revenue is made from it.";
+    for (node, wanted) in [
+        ("table.raw.unused", "Nothing uses raw.unused, so Gremlin doesn't copy it."),
+        ("table.dbt_me.country", seed),
+        ("table.dbt_me_marts.revenue", made),
+    ] {
+        assert_eq!(why(node), wanted);
+    }
+
+    shop.write("models/marts/fresh.sql", "select id from {{ ref('stg_orders') }}");
+    assert_eq!(why(raw), "fresh isn't there yet. Run the factory first.");
+    fs::remove_file(shop.dir.path().join("models/marts/fresh.sql")).unwrap();
+    // Revenue is made from both, so it would be about the old customers.
+    shop.change("models/staging/stg_customers.sql", "id, name", "id, upper(name) as name");
+    let changed = " has changed. Run the factory first, so the gremlin works with the new version.";
+    assert_eq!(why(raw), format!("stg_customers{changed}"));
+    // The new version doesn't work, so nothing that needs it gets its turn. The old customers are still there.
+    shop.change("models/staging/stg_customers.sql", "upper(name) as name", "nobody");
+    run(&runner, all());
+    same(verdicts(&runner.project(), &raid(&runner, raw, &["lost"])), &[("lost", "Missed: > events")]);
+    let left_out = "Left out, because it doesn't work without the gremlin either: revenue.";
+    assert!(runner.reports(raw).1.iter().any(|note| note == left_out), "{:?}", runner.reports(raw).1);
+    shop.change("models/staging/stg_customers.sql", "nobody", "name");
+    run(&runner, all());
+    // Something that has nothing to do with this can wait.
+    shop.change("models/marts/countries.sql", "code, name", "code");
+    same(verdicts(&runner.project(), &raid(&runner, raw, &["lost"])), &[("lost", "Missed: > board events")]);
+    let settings = shop.text("profiles.yml");
+    shop.write("profiles.yml", &settings.replace("threads: 4", "threads: 4, role: someone_else"));
+    assert_eq!(why(raw), format!("raw.orders{changed}"));
+}
+
+/// A model that takes a while as soon as an amount is missing, or too big.
+fn slow(seconds: u32) -> Option<Shop> {
+    let shop = shop()?;
+    let wrong = "exists (select from {{ source('raw', 'orders') }} where amount is null or amount > 1000)";
+    let nap = format!(
+        "select count(*) as n from {{{{ ref('stg_orders') }}}} where pg_sleep(case when id = 1 and {wrong} then {seconds} else 0 end) is not null"
+    );
+    shop.write("models/marts/nap.sql", &nap);
+    Some(shop)
+}
+
+#[test]
+fn a_raid_on_a_dbt_project_can_be_stopped() {
+    let Some(shop) = slow(60) else { return };
+    let runner = shop.open();
+    run(&runner, all());
+    let (raw, before) = ("table.raw.orders", format!("{:?}", runner.states()));
+    thread::scope(|scope| {
+        let raid = runner.clone().plan_attack(&request(raw, &["lost", "empty:amount", "gone:amount"]), None).unwrap();
+        let work = scope.spawn(|| raid().unwrap());
+        until_it_sleeps(&shop, "_trial");
+        let start = Instant::now();
+        runner.stop();
+        let done = work.join().unwrap();
+        assert_eq!((done.stopped, done.running, done.done, done.total), (true, false, 3, 5));
+        assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+    });
+    assert_eq!((databases(&shop), format!("{:?}", runner.states())), (vec![String::new()], before));
+    same(verdicts(&runner.project(), &runner.reports(raw).0), &[("lost", "Missed: > board events nap")]);
+}
+
+/// It would compare what the new project makes of broken data with what the old one made of good data.
+#[test]
+fn a_raid_stops_when_the_project_changes() {
+    let Some(shop) = slow(4) else { return };
+    let runner = shop.open();
+    run(&runner, all());
+    let raw = "table.raw.orders";
+    thread::scope(|scope| {
+        let raid = runner.clone().plan_attack(&request(raw, &["empty:amount", "wild:amount"]), None).unwrap();
+        let work = scope.spawn(|| raid().unwrap_err().to_string());
+        until_it_sleeps(&shop, "_trial");
+        // This has nothing to do with it.
+        shop.change("models/marts/countries.sql", "code, name", "code");
+        while runner.reports(raw).0.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        until_it_sleeps(&shop, "_trial");
+        shop.change("models/marts/revenue.sql", "sum(o.amount)", "sum(o.amount) + 1");
+        assert_eq!(work.join().unwrap(), "The project changed while the gremlin was busy, so it stopped. Let it loose again.");
+    });
+    assert_eq!(databases(&shop), [""]);
+    same(verdicts(&runner.project(), &runner.reports(raw).0), &[("empty:amount", "Missed: > board")]);
+    let why = refused(&runner, raw, &[]);
+    assert_eq!(why, "revenue has changed. Run the factory first, so the gremlin works with the new version.");
+}
+
+#[test]
+fn the_command_says_what_dbt_noticed() {
+    let (Some(program), Some(shop)) = (dbt(), shop()) else { return };
+    shop.raw().batch_execute("CREATE TABLE raw.visits AS SELECT generate_series(1, 40) AS id").unwrap();
+    shop.change("models/sources.yml", "- name: unused", "- name: visits\n        columns: [{name: id, data_tests: [not_null]}]");
+    shop.write("models/marts/visits.sql", "{{ config(materialized='view') }} select id from {{ source('raw', 'visits') }}");
+    // A hook that doesn't work when there's nothing.
+    shop.change("dbt_project.yml", "now()']", "now()', 'select 1 / (select count(*) from {{ target.schema }}_marts.visits)']");
+    let (code, text) = says(&shop, &["attack"]);
+    assert!(
+        code == 2 && text.contains("The raw data isn't here yet, so there's nothing to break. \"gremlin run\" copies it."),
+        "{code} {text}"
+    );
+    let (code, text) = says(&shop, &["run"]);
+    assert_eq!(code, 0, "{text}");
+    // Two builds on good data come first. During the third one, someone saves something that doesn't work and takes it back.
+    let script = format!(
+        "#!/bin/sh
+case \" $* \" in *' build '*) echo >> builds; [ $(wc -l < builds) -ne 3 ] || edit=yes ;; esac
+[ \"$edit\" ] || exec '{program}' \"$@\"
+cp models/marts/visits.sql kept
+echo 'select oops' > models/marts/visits.sql
+'{program}' \"$@\"
+code=$?
+cp kept models/marts/visits.sql
+exit $code
+"
+    );
+    shop.write("dbt.sh", &script);
+    let start = shop.dir.path().join("dbt.sh");
+    fs::set_permissions(&start, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = gremlin(&shop, &["attack", "--select", "raw.visits"]).env("GREMLIN_DBT", &start).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    // So that round began again. After the five attacks, there's one more on good data.
+    assert_eq!(shop.text("builds").len(), 2 + 1 + 5 + 1);
+    for line in [
+        "For every attack, dbt builds everything after the broken table again, in a copy of the database.",
+        "✗ One in ten rows never arrives      nothing noticed, and it's in visits\n",
+        "! Nothing arrives at all             noticed by on-run-end 3, which stopped with an error, but already in visits\n",
+        "! id is sometimes empty              noticed by not_null on raw.visits, but already in visits\n",
+        "0 caught, 2 noticed too late, 3 missed, 0 harmless.",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert_eq!(databases(&shop), [""]);
+}
+
+/// Then there's nothing between the raw table and the people who look at it, apart from a test.
+#[test]
+fn a_dashboard_can_show_the_raw_data_itself() {
+    let Some(shop) = shop() else { return };
+    shop.raw().batch_execute("CREATE TABLE raw.visits AS SELECT generate_series(1, 40) AS id").unwrap();
+    for folder in ["models", "snapshots", "tests"] {
+        fs::remove_dir_all(shop.dir.path().join(folder)).unwrap();
+    }
+    shop.write("models/sources.yml", "sources: [{name: raw, tables: [{name: visits, columns: [{name: id, data_tests: [not_null]}]}]}]");
+    shop.write("models/part.sql", "{{ config(materialized='ephemeral') }} select id from {{ source('raw', 'visits') }}");
+    let (code, text) = says(&shop, &["run"]);
+    assert_eq!(code, 0, "{text}");
+    // Nobody can see what that model does.
+    let (code, text) = says(&shop, &["attack"]);
+    assert_eq!((code, text.trim()), (0, "There's no raw data that anything uses, so there's nothing to break."));
+    let (runner, raw) = (shop.open(), "table.raw.visits");
+    let why = || refused(&runner, raw, &["empty:id"]);
+    assert_eq!(why(), "Nothing shows what's in raw.visits, so breaking it changes nothing.");
+
+    let board = "exposures: [{name: board, type: dashboard, owner: {name: Someone}, depends_on: [\"source('raw', 'visits')\"]}]";
+    shop.write("models/board.yml", board);
+    let reports = raid(&runner, raw, &["empty:id", "lost"]);
+    let wanted = [("empty:id", "TooLate: not_null on raw.visits > board"), ("lost", "Missed: > board")];
+    same(verdicts(&runner.project(), &reports), &wanted);
+    // When this goes wrong, dbt doesn't do anything else.
+    shop.change("dbt_project.yml", "on-run-end:", "on-run-start: ['select 1 / 0']\non-run-end:");
+    let said = "dbt never gets to the checks on raw.visits, not even with good data, so I can't tell what they'd notice. on-run-start: ";
+    assert!(why().starts_with(said), "{}", why());
+}
+
+/// Postgres looks after these where the raw data comes from, so broken rows don't get in there either.
+#[test]
+fn raw_tables_still_point_at_each_other() {
+    let Some(shop) = shop() else { return };
+    let tie = "ALTER TABLE raw.customers ADD PRIMARY KEY (id), ADD COLUMN boss int REFERENCES raw.customers (id);
+        CREATE TABLE raw.towns AS SELECT 1 AS id;
+        ALTER TABLE raw.towns ADD PRIMARY KEY (id);
+        ALTER TABLE raw.orders ADD CONSTRAINT who FOREIGN KEY (customer_id) REFERENCES raw.customers (id),
+        ADD CONSTRAINT unchecked FOREIGN KEY (id) REFERENCES raw.customers (id) NOT VALID,
+        ADD COLUMN town int DEFAULT 1 CONSTRAINT town REFERENCES raw.towns (id)";
+    shop.raw().batch_execute(tie).unwrap();
+    shop.change("models/sources.yml", "- name: unused", "- name: unused\n      - name: towns");
+    shop.write("models/marts/towns.sql", "select * from {{ source('raw', 'towns') }}");
+    // Its config is different every time that dbt starts, although nobody changes anything.
+    let join = "{{ config(tags=[invocation_id]) }} select o.id, c.id as customer_id from {{ source('raw', 'orders') }} o
+        join {{ source('raw', 'customers') }} c on c.id = o.customer_id";
+    shop.write("models/marts/sales.sql", join);
+    let contract = "  - name: sales
+    config: {contract: {enforced: true}}
+    constraints: [{type: foreign_key, name: buyer, columns: [customer_id], to: \"source('raw', 'customers')\", to_columns: [id]}]
+    columns: [{name: id, data_type: int}, {name: customer_id, data_type: int}]
+unit_tests:";
+    shop.change("models/schema.yml", "unit_tests:", contract);
+    let runner = shop.open();
+    let ties = || {
+        let all = "SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE contype = 'f'";
+        shop.inside().query_one(all, &[]).unwrap().get::<_, String>(0)
+    };
+    // The second time, there's something in the way.
+    for _ in 0..2 {
+        run(&runner, RunRequest { load: true, ..all() });
+        assert_eq!((trouble(&runner), ties()), (list(&[("raw.unused", "New")]), "buyer customers_boss_fkey town who".into()));
+    }
+    // This sale is about someone who isn't there any more, until dbt makes it again.
+    shop.raw().batch_execute("DELETE FROM raw.orders WHERE customer_id = 9; DELETE FROM raw.customers WHERE id = 9").unwrap();
+    run(&runner, RunRequest { load: true, ..only("table.raw.customers") });
+    assert_eq!(ties(), "customers_boss_fkey town who");
+    run(&runner, all());
+    assert_eq!((trouble(&runner), ties()), (list(&[("raw.unused", "New")]), "buyer customers_boss_fkey town who".into()));
+
+    let reports = raid(&runner, "table.raw.orders", &["wild:customer_id", "lost"]);
+    let wanted = [("lost", "Missed: > big board events sales"), ("wild:customer_id", "Caught: Postgres on raw.orders")];
+    same(verdicts(&runner.project(), &reports), &wanted);
+    let said = after(&reports, "wild:customer_id").verdict.alarms[0].message.clone().unwrap();
+    assert!(said.contains("violates foreign key constraint \"who\""), "{said}");
+    let lost = || verdicts(&runner.project(), &raid(&runner, "table.raw.customers", &["lost"]));
+    same(lost(), &[("lost", "Caught: Postgres on raw.customers")]);
+
+    // The sales are about the old customers, and dbt makes them again after this. So they keep nothing out. They read the raw
+    // tables themselves, so the test on another table doesn't hold them back either. And nothing uses the towns any more, so Gremlin
+    // doesn't hear about the new one.
+    let news = "ALTER TABLE raw.orders DROP CONSTRAINT who; INSERT INTO raw.towns VALUES (2); UPDATE raw.orders SET town = 2 WHERE id = 1";
+    shop.raw().batch_execute(news).unwrap();
+    fs::remove_file(shop.dir.path().join("models/marts/towns.sql")).unwrap();
+    shop.change("models/sources.yml", "- name: unused\n      - name: towns", "- name: missing");
+    shop.write("models/marts/lonely.sql", "select * from {{ source('raw', 'missing') }}");
+    run(&runner, RunRequest { load: true, ..all() });
+    assert_eq!(
+        (trouble(&runner).into_keys().collect::<Vec<_>>(), ties()),
+        (vec!["lonely".into(), "raw.missing".into()], "buyer customers_boss_fkey".into())
+    );
+    same(lost(), &[("lost", "TooLate: relationships on stg_orders > sales")]);
 }

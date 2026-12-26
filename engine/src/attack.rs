@@ -3,16 +3,22 @@
 //!
 //! What it takes to do that in DuckDB is in here as well. The same for Postgres is in postgres.rs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 use anyhow::{Result, bail};
 use duckdb::Connection;
 use serde::Serialize;
+use serde_json::Value as Json;
 
 use crate::{
     jinja::{quote_ident, quote_text},
     project::{CONTROL, Check, Kind, Node, Project, TRIAL, hash, is_call, jinja_literal},
     warehouse::{Column, Rows, columns, count, failures, look, table, within_limit},
+    yaml,
 };
 
 pub mod postgres;
@@ -23,6 +29,8 @@ const ROW: &str = "gremlin_row";
 const MANY: u64 = 100_000;
 /// How many rows are kept to show what happened.
 const EVIDENCE: usize = 5;
+/// What the tests of a column are called since dbt 1.8. It has a line of its own.
+const NEW_WORD: &str = "data_tests:";
 /// Comparing larger tables row by row only to show an example takes too long.
 pub(crate) const COMPARABLE: u64 = 1_000_000;
 
@@ -841,7 +849,11 @@ fn fates<'p>(project: &'p Project, target: &str, control: &Round, restless: &Res
         // did notice. That's how people write checks of their own.
         let clear = fate.as_ref().is_some_and(|fate| fate.state != State::Broken || node.kind != Kind::Step);
         // Something that never works has nothing to hide, unless it does work with broken data.
-        let works = if known { control.works(&node.id) || round.works(&node.id) } else { look.is_some() || node.kind == Kind::Exposure };
+        let works = if known {
+            control.works(&node.id) || round.works(&node.id)
+        } else {
+            look.is_some() || matches!(node.kind, Kind::Exposure | Kind::Ephemeral)
+        };
         if fed && works && !clear {
             let only_load = if live {
                 let fine = |id: &str| all.loaded.contains(id) || !(all.dark.contains(id) || all.spared.contains(id));
@@ -963,6 +975,45 @@ pub struct Advice {
     pub listing: Option<String>,
 }
 
+impl Advice {
+    /// dbt refuses a column that has both "tests" and "data_tests". So this takes the old word when that's already there.
+    pub fn in_their_words(mut self, root: &Path) -> Self {
+        let there = self.file.as_ref().and_then(|file| fs::read_to_string(root.join(file)).ok()).unwrap_or_default();
+        let read = |text: &str| yaml::parse(text).unwrap_or_default();
+        if let Some(code) = self.code.as_mut().filter(|code| has_old_word(&read(code), &read(&there))) {
+            let line = |line: &str| if line.trim() == NEW_WORD { line.replace(NEW_WORD, "tests:") } else { line.into() };
+            *code = code.lines().map(|text| line(text) + "\n").collect();
+        }
+        self
+    }
+}
+
+/// Whether a column in the first one already has tests under the old word in the second one.
+fn has_old_word(mine: &Json, theirs: &Json) -> bool {
+    ["sources", "seeds", "tables", "columns"].iter().any(|key| {
+        let [mine, theirs] = [mine, theirs].map(|all| all[key].as_array().map(Vec::as_slice).unwrap_or_default());
+        mine.iter().any(|one| {
+            let named = |other: &&Json| other["name"] == one["name"];
+            // Only dbt knows what a template comes down to. When nothing else has this name, it can be that one.
+            let hidden = |other: &&Json| !theirs.iter().any(|other| named(&other)) && other["name"].as_str().is_some_and(is_template);
+            let mut same = theirs.iter().filter(|other| named(other) || hidden(other));
+            same.any(|other| (*key == "columns" && !other["tests"].is_null()) || has_old_word(one, other))
+        })
+    })
+}
+
+/// The tables where people get to see what came of it. An end outside the project shows whatever is in the ones that it reads.
+pub fn shown<'p>(project: &'p Project, target: &Node, reached: &[String]) -> Vec<&'p Node> {
+    let mut shown: Vec<&Node> = Vec::new();
+    for end in reached.iter().filter_map(|id| project.node(id)) {
+        let tables = if end.kind == Kind::Exposure { end.parents.iter().filter_map(|id| project.node(id)).collect() } else { vec![end] };
+        shown.extend(tables.into_iter().filter(|node| node.id != target.id));
+    }
+    let mut once = HashSet::new();
+    shown.retain(|node| once.insert(&node.id));
+    shown
+}
+
 /// Collects the evidence while the broken tables are still there. What can't be shown is left out.
 pub fn details(
     conn: &Connection,
@@ -975,15 +1026,7 @@ pub fn details(
 ) -> Details {
     let verdict = &report.verdict;
     let sample = damage.sample.as_ref().filter(|_| report.broken > 0).and_then(|sql| look(conn, sql, EVIDENCE).ok());
-    // An end outside the project shows whatever is in the tables it reads.
-    let mut shown: Vec<&Node> = Vec::new();
-    for end in verdict.reached.iter().filter_map(|id| project.node(id)) {
-        let tables = if end.kind == Kind::Exposure { end.parents.iter().filter_map(|id| project.node(id)).collect() } else { vec![end] };
-        shown.extend(tables.into_iter().filter(|n| n.id != target.id));
-    }
-    let mut once = HashSet::new();
-    shown.retain(|n| once.insert(&n.id));
-    let changes = shown.into_iter().filter_map(|node| {
+    let changes = shown(project, target, &verdict.reached).into_iter().filter_map(|node| {
         let fate = verdict.nodes.get(&node.id).filter(|f| f.state == State::Broken && f.readable)?;
         // The good version of a view would read the broken tables.
         let kept = matches!(node.kind, Kind::Table | Kind::Incremental) && fate.before.max(fate.rows)? <= COMPARABLE;
@@ -1061,14 +1104,15 @@ fn advice(conn: &Connection, project: &Project, target: &Node, base: &str, attac
         bad(base) == Some(0) && bad(&broken).is_some_and(|n| n > 0)
     };
     let short = target.name.rsplit('.').next().unwrap_or(&target.name);
+    let source = target.id.strip_prefix("source.").and_then(|id| id.split_once('.'));
     let own = |what: &str, text: String, sql: &dyn Fn(&str) -> String| {
         let file = file_name(&format!("{short}_{what}"));
-        let code = (!is_template(&sql("")) && notices(sql)).then(|| format!("{}\n", sql(&format!("{{{{ {} }}}}", reference(target)))))?;
+        let code = (!is_template(&sql("")) && notices(sql)).then(|| format!("{}\n", sql(&reference(source, &target.name))))?;
         Some(Advice { text, file: Some(format!("{}/{file}.sql", project.tests)), code: Some(code), listing: None })
     };
     let listed = |column: &str, test: &str, text: String, sql: &dyn Fn(&str) -> String| {
         let quoted = !plain(column) || is_keyword(conn, column);
-        let code = Some(yaml(target, column, quoted, test)).filter(|code| !is_template(code) && notices(sql))?;
+        let code = yml_lines(source, &target.name, column, quoted, test).filter(|_| notices(sql))?;
         Some(Advice { text, file: target.listed.clone(), code: Some(code), listing: None })
     };
     let words = |text: String| Advice { text, ..Advice::default() };
@@ -1090,12 +1134,13 @@ fn advice(conn: &Connection, project: &Project, target: &Node, base: &str, attac
             format!("select 'nothing arrived' as problem\nwhere not exists (select 1 from {from})")
         })
         .unwrap_or_else(|| words("Check that something arrived.".into())),
-        Trick::Empty => listed(&column, "not_null", format!("Check that {column} is never empty."), &|from| {
-            format!("SELECT * FROM {from} WHERE {name} IS NULL")
-        })
-        .unwrap_or_else(|| {
-            words(format!("{column} is already empty in some rows, so a plain not_null would always fail. A test of your own can say how many are normal."))
-        }),
+        Trick::Empty => {
+            let (text, sql) = (format!("Check that {column} is never empty."), |from: &str| format!("SELECT * FROM {from} WHERE {name} IS NULL"));
+            let red = || {
+                format!("{column} is already empty in some rows, so a plain not_null would always fail. A test of your own can say how many are normal.")
+            };
+            listed(&column, "not_null", text.clone(), &sql).unwrap_or_else(|| words(if notices(&sql) { text } else { red() }))
+        }
         Trick::Gone => words(format!("Name {column} in the first model that reads this table, instead of using select *. Then the build stops when it's gone.")),
         Trick::Strange => {
             let known = look(conn, &format!("(SELECT DISTINCT {name} FROM {base} WHERE {name} IS NOT NULL ORDER BY 1)"), 12).ok();
@@ -1158,17 +1203,17 @@ fn key(conn: &Connection, base: &str) -> Result<Option<String>> {
     Ok(keys.into_iter().next())
 }
 
-/// How a project refers to a raw table.
-fn reference(node: &Node) -> String {
-    match node.id.strip_prefix("source.").and_then(|id| id.split_once('.')) {
-        Some((group, name)) => format!("source({}, {})", jinja_literal(&group.into()), jinja_literal(&name.into())),
-        None => format!("ref({})", jinja_literal(&node.name.as_str().into())),
+/// How a dbt project refers to a raw table: a source and a table in it, or a seed with this name.
+pub(crate) fn reference(source: Option<(&str, &str)>, seed: &str) -> String {
+    match source {
+        Some((group, name)) => format!("{{{{ source({}, {}) }}}}", jinja_literal(&group.into()), jinja_literal(&name.into())),
+        None => format!("{{{{ ref({}) }}}}", jinja_literal(&seed.into())),
     }
 }
 
 /// dbt runs whatever is between these, also when it's in the middle of a value. What's in the data must
 /// never become part of the project that way.
-fn is_template(code: &str) -> bool {
+pub(crate) fn is_template(code: &str) -> bool {
     ["{{", "{%", "{#"].iter().any(|start| code.contains(start))
 }
 
@@ -1193,9 +1238,10 @@ pub(crate) fn yaml_text(value: &str) -> String {
     if plain(value) { value.into() } else { serde_json::Value::from(value).to_string() }
 }
 
-/// The lines for a .yml file that add one check to one column of a raw table.
-fn yaml(node: &Node, column: &str, quoted: bool, test: &str) -> String {
-    let mut lines = match node.id.strip_prefix("source.").and_then(|id| id.split_once('.')) {
+/// The lines for a .yml file that add one check to one column of a raw table: a source and a table in it, or a seed with this name.
+/// None when dbt would run a part of it.
+pub(crate) fn yml_lines(source: Option<(&str, &str)>, seed: &str, column: &str, quoted: bool, test: &str) -> Option<String> {
+    let mut lines = match source {
         Some((group, name)) => {
             vec![
                 "sources:".into(),
@@ -1204,7 +1250,7 @@ fn yaml(node: &Node, column: &str, quoted: bool, test: &str) -> String {
                 format!("      - name: {}", yaml_text(name)),
             ]
         }
-        None => vec!["seeds:".into(), format!("  - name: {}", yaml_text(&node.name))],
+        None => vec!["seeds:".into(), format!("  - name: {}", yaml_text(seed))],
     };
     let indent = " ".repeat(if lines.len() > 2 { 8 } else { 4 });
     lines.push(format!("{indent}columns:"));
@@ -1212,9 +1258,11 @@ fn yaml(node: &Node, column: &str, quoted: bool, test: &str) -> String {
     if quoted {
         lines.push(format!("{indent}    quote: true"));
     }
-    lines.push(format!("{indent}    data_tests:"));
+    lines.push(format!("{indent}    {NEW_WORD}"));
     lines.push(format!("{indent}      - {test}"));
-    lines.join("\n") + "\n"
+    let code = lines.join("\n") + "\n";
+    // Older versions of dbt put a name between quotes without looking for one inside.
+    (!is_template(&code) && !column.contains('"')).then_some(code)
 }
 
 #[cfg(test)]
@@ -1589,6 +1637,36 @@ mod tests {
         assert!(restless.learn(&round(1), &round(1)).is_empty());
         assert_eq!(restless.learn(&round(1), &round(2)), ["a".to_string()].into());
         assert_eq!(restless.columns("a"), ["stamp".to_string()].into());
+    }
+
+    /// Older projects say "tests", and dbt refuses a column with both.
+    #[test]
+    fn the_advice_takes_the_word_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let written =
+            "seeds: [{name: users, tests: [mine], columns: [{name: id, tests: [unique]}, {name: 'data_tests:', data_tests: [unique]}]}]
+sources:
+  - {name: old, tables: [{name: users, columns: [{name: id, data_tests: [unique]}, {name: 'data_tests:', tests: [unique]}]}]}
+  - {name: users, tables: [{name: users}]}
+  - {name: \"{{ var('raw') }}\", tables: [{name: users, columns: [{name: id, tests: [unique]}]}]}";
+        fs::write(dir.path().join("all.yml"), written).unwrap();
+        let word = |source: Option<&str>, column: &str, file: &str| {
+            let code =
+                yml_lines(source.map(|source| (source, "users")), "users", column, false, "accepted_values: ['data_tests:']").unwrap();
+            let advice = Advice { file: Some(file.into()), code: Some(code.clone()), ..Advice::default() }.in_their_words(dir.path());
+            let now = advice.code.unwrap();
+            let changed: Vec<&str> =
+                now.lines().zip(code.lines()).filter(|(now, before)| now != before).map(|(now, _)| now.trim()).collect();
+            assert_eq!((now.lines().count(), now.ends_with('\n')), (code.lines().count(), true));
+            changed.join(" ")
+        };
+        assert_eq!(
+            (word(None, "id", "all.yml"), word(None, "data_tests:", "all.yml"), word(None, "name", "all.yml")),
+            ("tests:".into(), "".into(), "".into())
+        );
+        assert_eq!((word(Some("old"), "id", "all.yml"), word(Some("old"), "data_tests:", "all.yml")), ("".into(), "tests:".into()));
+        assert_eq!((word(Some("new"), "id", "all.yml"), word(Some("new"), "name", "all.yml")), ("tests:".into(), "".into()));
+        assert_eq!((word(Some("users"), "id", "all.yml"), word(None, "id", "no.yml")), Default::default());
     }
 
     #[test]

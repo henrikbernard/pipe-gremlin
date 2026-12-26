@@ -15,7 +15,7 @@ use super::{Attack, Change, Digest, EVIDENCE, Link, MANY, Print, ROW, TIE, Trick
 use crate::{
     jinja::{quote_ident, quote_text},
     lineage::Said,
-    postgres::{Name, Reader, Reads, count, describe, is_empty, is_objection, look, look_for, numbered, reading, refused},
+    postgres::{Name, Reader, Reads, count, describe, is_empty, is_objection, look, look_for, numbered, reading, refused, try_all},
     warehouse::{Column, Rows},
 };
 
@@ -48,6 +48,9 @@ pub struct Raw {
     pub emptied: Vec<Name>,
     /// Whether a load switches off the rules between tables.
     lawless: bool,
+    /// The tables that Gremlin copied, this one too. Then every value comes along, and whatever needs a column goes when that
+    /// does. None for someone's own code.
+    pub copied: Vec<Name>,
 }
 
 /// What arrives in a raw table, and how much of that is broken.
@@ -63,8 +66,8 @@ pub struct Damage {
 }
 
 impl Raw {
-    /// `said` is what the code says that brings it in.
-    pub fn read(client: &mut Client, name: &Name, said: &Said) -> Result<Self> {
+    /// `said` is what the code says that brings it in. None when Gremlin copies it.
+    pub fn read(client: &mut Client, name: &Name, said: Option<&Said>) -> Result<Self> {
         // What Postgres works out by itself never arrives, and nobody can fill it either. A type of someone's own can be
         // an existing one with a rule. Then the attacks are about that one, and the rule counts when the rows arrive.
         let sql = "WITH RECURSIVE kinds AS (
@@ -94,17 +97,17 @@ impl Raw {
         // Whether Postgres fills a column by itself: the code that brings the rows in often names the columns that it
         // fills. Otherwise a counter that was never used says that the numbers arrive as well, and so does one that was
         // set to where it is now. Postgres keeps some numbers ready when it gives them out itself.
-        let (listed, mut unsure, mut fields) = (said.columns(name), Vec::new(), Vec::new());
+        let (listed, mut unsure, mut fields) = (said.and_then(|said| said.columns(name)), Vec::new(), Vec::new());
         for row in &rows {
             let (column, counter): (String, Option<String>) = (row.get(0), row.get(5));
-            let counts = match (row.get(3), &listed, counter) {
+            let counts = match (said.is_some() && row.get(3), &listed, counter) {
                 (false, ..) => false,
                 (true, Some(listed), _) => !listed.contains(&column),
                 (true, None, Some(counter)) => {
                     let set = |client: &mut Client| -> Result<bool> {
                         Ok(client.query_one(&format!("SELECT log_cnt = 0 FROM {counter}"), &[]).map_err(refused)?.get(0))
                     };
-                    row.get(6) && !(said.sets_counters && set(client)?)
+                    row.get(6) && !(said.is_some_and(|said| said.sets_counters) && set(client)?)
                 }
                 (true, None, None) => {
                     unsure.push(column.clone());
@@ -118,7 +121,8 @@ impl Raw {
                    WHERE k.contype = 'f' AND k.confrelid = to_regclass($1) AND k.conrelid <> k.confrelid";
         let children = client.query(sql, &[&name.sql()]).map_err(refused)?;
         let children = children.iter().map(|row| Name::new(row.get(0), row.get(1))).collect();
-        let raw = Self { name: name.clone(), fields, from, unsure, children, emptied: Vec::new(), lawless: said.breaks_rules(name) };
+        let lawless = said.is_some_and(|said| said.breaks_rules(name));
+        let raw = Self { name: name.clone(), fields, from, unsure, children, emptied: Vec::new(), lawless, copied: Vec::new() };
         if raw.columns().is_empty() {
             bail!("Postgres fills every column of {name} itself, so there's nothing to break.");
         }
@@ -257,19 +261,29 @@ impl Raw {
         if lawless {
             to.batch_execute("SET LOCAL session_replication_role = replica").map_err(refused)?;
         }
-        // A table that others point at can't be emptied. The rules come back at the end, and then the rows have to
-        // follow them.
-        let tables: Vec<String> = [table.clone()].into_iter().chain(self.emptied.iter().map(Name::sql)).collect();
-        let sql = "SELECT conrelid::regclass::text, quote_ident(conname), pg_get_constraintdef(oid), convalidated FROM pg_constraint
-                   WHERE contype = 'f' AND conrelid <> confrelid AND conparentid = 0
-                   AND confrelid = ANY(SELECT to_regclass(name) FROM unnest($1::text[]) AS name)
-                   AND conrelid <> ALL(SELECT to_regclass(name) FROM unnest($1::text[]) AS name) ORDER BY oid";
-        let mut links: Vec<[String; 3]> = Vec::new();
-        for row in to.query(sql, &[&tables]).map_err(refused)? {
-            let unchecked = if lawless && row.get(3) { " NOT VALID" } else { "" };
-            links.push([row.get(0), row.get(1), row.get::<_, String>(2) + unchecked]);
+        let gone = damage.gone.as_ref().map(|column| format!("ALTER TABLE {table} DROP COLUMN {}", quote_ident(column)));
+        let is_copy = !self.copied.is_empty();
+        if let (Some(sql), true) = (&gone, is_copy) {
+            to.batch_execute(&format!("{sql} CASCADE")).map_err(refused)?;
         }
-        for [child, name, _] in &links {
+        // A table that others point at can't be emptied. The rules come back at the end, and then the rows have to
+        // follow them. For many rows that's also a lot faster than one by one, and what Gremlin copied has no other rules
+        // than the ones that all of its rows follow.
+        let tables: Vec<String> = [table.clone()].into_iter().chain(self.emptied.iter().map(Name::sql)).collect();
+        let copied: Vec<String> = self.copied.iter().map(Name::sql).collect();
+        let sql = "WITH mine AS (SELECT to_regclass(name) AS id FROM unnest($1::text[]) AS name),
+                   copied AS (SELECT to_regclass(name) AS id FROM unnest($2::text[]) AS name)
+                   SELECT k.conrelid::regclass::text, quote_ident(k.conname), pg_get_constraintdef(k.oid), k.convalidated, c.id IS NOT NULL
+                   FROM pg_constraint k LEFT JOIN copied c ON c.id = k.conrelid
+                   WHERE k.contype = 'f' AND k.conrelid <> k.confrelid AND k.conparentid = 0
+                   AND CASE WHEN k.conrelid IN (SELECT id FROM mine) THEN c.id IS NOT NULL ELSE k.confrelid IN (SELECT id FROM mine) END
+                   ORDER BY k.oid";
+        let mut links: Vec<([String; 3], bool)> = Vec::new();
+        for row in to.query(sql, &[&tables, &copied]).map_err(refused)? {
+            let unchecked = if lawless && row.get(3) { " NOT VALID" } else { "" };
+            links.push(([row.get(0), row.get(1), row.get::<_, String>(2) + unchecked], is_copy && !row.get::<_, bool>(4)));
+        }
+        for ([child, name, _], _) in &links {
             to.batch_execute(&format!("ALTER TABLE {child} DROP CONSTRAINT {name}")).map_err(refused)?;
         }
         // Without ONLY, this also goes for what inherits from it. That can be a foreign table, with its rows in another system.
@@ -277,8 +291,8 @@ impl Raw {
                    WHERE oid = ANY(SELECT to_regclass(name) FROM unnest($1::text[]) AS name)";
         let emptied: String = to.query_one(sql, &[&tables]).map_err(refused)?.get(0);
         to.batch_execute(&format!("TRUNCATE {emptied}")).map_err(refused)?;
-        if let Some(column) = &damage.gone {
-            to.batch_execute(&format!("ALTER TABLE {table} DROP COLUMN {}", quote_ident(column))).map_err(refused)?;
+        if let (Some(sql), false) = (&gone, is_copy) {
+            to.batch_execute(sql).map_err(refused)?;
         }
         for (names, query) in &damage.parts {
             if names.is_empty() {
@@ -298,8 +312,14 @@ impl Raw {
             sink.finish().map_err(refused)?;
         }
         to.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").map_err(refused)?;
-        for [child, name, rule] in &links {
-            to.batch_execute(&format!("ALTER TABLE {child} ADD CONSTRAINT {name} {rule}")).map_err(refused)?;
+        for ([child, name, rule], made_again) in &links {
+            let back = format!("ALTER TABLE {child} ADD CONSTRAINT {name} {rule}");
+            if *made_again {
+                // What dbt made is about the rows from before. It keeps no new ones out, because dbt makes it again after this.
+                let _ = try_all(&mut to, &[back])?;
+            } else {
+                to.batch_execute(&back).map_err(refused)?;
+            }
         }
         to.commit().map_err(refused)?;
         // Otherwise it can look as if the next step wrote all this.

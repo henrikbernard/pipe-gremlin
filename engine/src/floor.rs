@@ -453,7 +453,8 @@ impl Floor {
     }
 
     /// Keeps a report and tells everyone about it.
-    pub fn report(&self, report: Report, details: Details, notes: Vec<String>) {
+    pub fn report(&self, report: Report, mut details: Details, notes: Vec<String>) {
+        details.advice = details.advice.map(|advice| advice.in_their_words(&self.root));
         let mut trials = lock(&self.trials);
         let trials = trials.entry(report.node.clone()).or_default();
         let event = json!({"type": "attack", "report": report, "notes": notes});

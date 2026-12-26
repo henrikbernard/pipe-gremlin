@@ -4,7 +4,7 @@ This repository holds two versions: [the rebuild](#the-rebuild), where you walk 
 
 ## The rebuild
 
-Your data pipeline becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. It works with dbt projects on DuckDB, and with [your own scripts on Postgres](#without-dbt). [dbt projects on Postgres](docs/postgres.md#dbt-on-postgres) can be built and checked, but not attacked or released yet. You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
+Your data pipeline becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. It works with dbt projects on DuckDB, and with [your own scripts on Postgres](#without-dbt). [dbt projects on Postgres](docs/postgres.md#dbt-on-postgres) work too, but can't be released yet. You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
 
 ![A dbt project as a factory. The gremlin stands next to a table with a red lamp and says that 51 of its rows have a station_id that matches nothing.](docs/world.webp)
 
@@ -74,7 +74,7 @@ Is your pipeline a pile of Python and SQL that fills tables in Postgres (15 or n
 
 This is about dbt projects. For your own code, [it's in the guide](docs/custom-code.md#your-databases-stay-the-way-they-are).
 
-With DuckDB, Gremlin runs your project itself and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. With Postgres, it starts your own dbt in a database that it made on the server in `GREMLIN_DB`, and copies the raw tables that your project uses there, in a transaction that can't write. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in two more databases in that folder, which are deleted afterwards.
+With DuckDB, Gremlin runs your project itself and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. With Postgres, it starts your own dbt in a database that it made on the server in `GREMLIN_DB`, and copies the raw tables that your project uses there, in a transaction that can't write. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in copies next to that database, and those are deleted afterwards.
 
 Only a release that you confirm, an undo or a refresh changes production. That also gives it a small extra schema, `gremlin`, with the list of releases.
 

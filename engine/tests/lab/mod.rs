@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     path::Path,
+    process::Command,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -258,7 +259,8 @@ pub fn verdicts(project: &Project, reports: &[Report]) -> BTreeMap<String, Strin
                 format!(" {} on {}", node.checks.iter().find(|c| c.id == *check).unwrap().name, node.name)
             }
             (None, Some(step)) => format!(" step {step}"),
-            (None, None) => format!(" Postgres on {}", name(&alarm.node)),
+            (None, None) if alarm.node == report.node => format!(" Postgres on {}", name(&alarm.node)),
+            (None, None) => format!(" {} can't be built", name(&alarm.node)),
         });
         let who: Vec<String> = who.collect();
         let mut reached: Vec<String> = report.verdict.reached.iter().map(name).collect();
@@ -281,6 +283,28 @@ pub fn databases(lab: &Lab) -> Vec<String> {
     rows.iter().map(|row| row.get::<_, String>(0)[base.len()..].to_string()).collect()
 }
 
+/// Waits until something in this copy is asleep. With good data, nothing in there sleeps at all.
+pub fn until_it_sleeps(lab: &Lab, copy: &str) {
+    let asleep = "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND wait_event = 'PgSleep'";
+    let (mut admin, name, start) = (lab.admin(), lab.database().unwrap() + copy, Instant::now());
+    while admin.query_one(asleep, &[&name]).unwrap().get::<_, i64>(0) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(180), "It never got there");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub fn gremlin(lab: &Lab, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gremlin"));
+    command.args(args).arg(lab.dir.path());
+    command
+}
+
+/// How the command ended, and what it said.
+pub fn says(lab: &Lab, args: &[&str]) -> (i32, String) {
+    let output = gremlin(lab, args).output().unwrap();
+    (output.status.code().unwrap(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
+}
+
 /// The shop, with a silver step that changes everything at once or nothing at all.
 pub fn neat() -> Option<Lab> {
     let lab = shop()?;
@@ -292,7 +316,7 @@ pub fn neat() -> Option<Lab> {
 /// The example that's in this repository. It needs Python with psycopg.
 pub fn cafe() -> Option<Lab> {
     let server = env::var("GREMLIN_TEST_DB").ok()?;
-    let psycopg = std::process::Command::new("python3").args(["-c", "import psycopg"]).output().is_ok_and(|out| out.status.success());
+    let psycopg = Command::new("python3").args(["-c", "import psycopg"]).output().is_ok_and(|out| out.status.success());
     if !psycopg {
         assert!(env::var_os("CI").is_none(), "CI has to try the example");
         eprintln!("Skipped: python3 has no psycopg, and the example needs that.");

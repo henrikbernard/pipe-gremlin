@@ -285,7 +285,9 @@ impl Runner {
             },
         };
         let time = started.elapsed();
-        let (ms, late) = (time.as_millis() as u64, failed.is_some() && turn.limit.is_some_and(|limit| time >= limit));
+        // dbt can still say what came of everything when it's told to stop.
+        let cut = (failed.is_some() || step.work == Work::Dbt) && turn.limit.is_some_and(|limit| time >= limit);
+        let ms = time.as_millis() as u64;
         let mut report = Report { machines: wrong, ..Report::default() };
         if let Some(outcomes) = outcomes {
             // It read the project again, and someone can have saved a file since the last time.
@@ -313,7 +315,7 @@ impl Runner {
         }
         let touched = with_views(&change.written, &after);
         let (step, dbt) = (step.clone(), now.pipeline.dbt.clone());
-        Ok(Act { step, secrets: now.secrets, failed, late, ms, undone, after, change, touched, marks, files, report, dbt })
+        Ok(Act { step, secrets: now.secrets, failed, late: cut, ms, undone, after, change, touched, marks, files, report, dbt })
     }
 
     /// Writes down which files a step wrote in. From now on, those are no reason to think that someone changed something. The

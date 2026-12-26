@@ -19,7 +19,7 @@ use gremlin::{
     postgres::Address,
     runner::Runner,
 };
-use lab::{Lab, PSQL, after, all, databases, lab, neat, raid, ready, refused, request, run, same, shop, state, verdicts, web};
+use lab::{Lab, PSQL, after, all, databases, lab, neat, raid, ready, refused, request, run, same, says, shop, state, verdicts, web};
 
 /// A pipeline of SQL files: the name of every step, what else gremlin.yml says about it, and the SQL.
 fn files(steps: &[(&str, &str, &str)], rest: &str) -> Option<Lab> {
@@ -28,11 +28,6 @@ fn files(steps: &[(&str, &str, &str)], rest: &str) -> Option<Lab> {
     let texts: Vec<(String, &str)> = steps.iter().map(|(name, _, sql)| (format!("{name}.sql"), *sql)).collect();
     let texts: Vec<(&str, &str)> = texts.iter().map(|(name, sql)| (name.as_str(), *sql)).collect();
     lab(&format!("steps:\n{list}{rest}"), &texts)
-}
-
-fn says(lab: &Lab, args: &[&str]) -> (i32, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_gremlin")).args(args).arg(lab.dir.path()).output().unwrap();
-    (output.status.code().unwrap(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
 }
 
 fn unclear(runner: &Arc<Runner>, node: &str) -> Vec<(String, String)> {

@@ -264,6 +264,7 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
 
 .recipe { display: grid; gap: 6px; min-width: 0; }
 .recipe-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
+.recipe-line button { flex: none; }
 
 .switch { display: flex; flex-wrap: wrap; gap: 6px; }
 .switch button { max-width: 100%; overflow-wrap: anywhere; }

@@ -282,6 +282,12 @@ impl Project {
         Ok(read_project(root)?.0["vars"].to_string())
     }
 
+    /// The folder for hand-written checks.
+    pub fn tests(root: &Path) -> Result<String> {
+        let folders = folders(&read_project(root)?.0, "test-paths", "tests");
+        Ok(folders.first().map_or("tests".into(), |folder| folder.to_string_lossy().into_owned()))
+    }
+
     /// Every output in profiles.yml.
     pub fn outputs(root: &Path) -> Result<Vec<Output>> {
         let (yml, name) = read_project(root)?;

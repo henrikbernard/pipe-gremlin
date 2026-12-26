@@ -780,10 +780,10 @@ impl Pipeline {
 
         // Only what comes from somewhere else, or is made once and never again. Breaking a table that a step makes
         // again every time wouldn't last. And whoever writes in a foreign table writes in the other system.
-        // The gremlin can't attack a dbt project on Postgres yet.
-        for name in all.iter().filter(|name| self.dbt.is_none() && catalog[**name].definition.is_none() && !catalog[**name].foreign) {
-            let Some(node) = nodes.get_mut(&table_id(name)) else { continue };
-            node.breakable = self.first_load(node).is_some();
+        for node in nodes.values_mut() {
+            let thing = node.relation.as_ref().and_then(|at| catalog.get(&Name::new(&at.schema, &at.name)));
+            let is_table = thing.is_some_and(|thing| thing.definition.is_none() && !thing.foreign);
+            node.breakable = is_table && self.first_load(node).is_some();
         }
 
         let ran = |step: &&Step| traces.get(&step.name).is_some_and(|trace| trace.is_done(step));
@@ -854,7 +854,7 @@ impl Pipeline {
             nodes: sorted,
             notices,
             obstacles: Vec::new(),
-            tests: String::new(),
+            tests: self.dbt.as_ref().map(|dbt| dbt.manifest.tests.clone()).unwrap_or_default(),
             profile: Profile::default(),
         }
     }

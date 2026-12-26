@@ -18,7 +18,10 @@ use gremlin::{
     floor::{CheckStatus, Factory, Status},
     runner::Runner,
 };
-use lab::{Lab, PSQL, after, all, databases, lab, neat, raid, ready, refused, request, run, same, shop, state, statuses, verdicts};
+use lab::{
+    Lab, PSQL, after, all, databases, gremlin, lab, neat, raid, ready, refused, request, run, same, says, shop, state, statuses,
+    until_it_sleeps, verdicts,
+};
 
 #[test]
 fn every_attack_on_raw_tables_gets_the_right_verdict() {
@@ -416,16 +419,6 @@ fn slow() -> Option<Lab> {
         "SELECT pg_sleep(CASE WHEN EXISTS (SELECT FROM bronze.orders WHERE amount IS NULL) THEN 60 ELSE 0 END); BEGIN;",
     );
     Some(lab)
-}
-
-/// Waits until something in this copy is asleep. With good data, the slow step doesn't sleep at all.
-fn until_it_sleeps(lab: &Lab, copy: &str) {
-    let asleep = "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND wait_event = 'PgSleep'";
-    let (mut admin, name, start) = (lab.admin(), lab.database().unwrap() + copy, Instant::now());
-    while admin.query_one(asleep, &[&name]).unwrap().get::<_, i64>(0) == 0 {
-        assert!(start.elapsed() < Duration::from_secs(180), "It never got there");
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 #[test]
@@ -1000,17 +993,6 @@ fn the_example_has_something_to_find() {
     let advice = runner.details("table.bronze.products", "wild:pricecents").unwrap().advice.unwrap();
     assert_eq!(advice.file.as_deref(), Some("checks/bronze_products_pricecents_too_big.sql"));
     assert_eq!(databases(&lab), [""]);
-}
-
-fn gremlin(lab: &Lab, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gremlin"));
-    command.args(args).arg(lab.dir.path());
-    command
-}
-
-fn says(lab: &Lab, args: &[&str]) -> (i32, String) {
-    let output = gremlin(lab, args).output().unwrap();
-    (output.status.code().unwrap(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
 }
 
 #[test]

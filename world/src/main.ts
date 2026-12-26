@@ -234,9 +234,11 @@ function loose(id: string | null): void {
   const own = isOwnCode(here.project);
   // Someone's own code really runs, so they first get to read what that means.
   if (node && attackable(here.project, node)) return known(node.id) || seesRelease() || own ? lookInside(node.id, "Attacks") : void begin(() => api.attack(node.id), true);
-  if (isDbtOnPostgres(here.project)) return world.say({ text: "I can't attack a dbt project on Postgres yet." });
   const raw = rawFor(here.project, id);
-  world.say(raw ? { node: raw.id, text: `I only break raw data, like ${raw.name}. Come along!` } : { text: own ? 'I only break raw data: what the steps with "from" in gremlin.yml bring in, and what\'s only made once. After a run, I know which tables that is.' : "There's no raw data here that I could break a copy of." });
+  if (raw) return world.say({ node: raw.id, text: `I only break raw data, like ${raw.name}. Come along!` });
+  const comes = isDbtOnPostgres(here.project) && here.project.nodes.some((n) => n.kind === "source" && !isLeftOut(here.project, n));
+  world.say({ text: own ? 'I only break raw data: what the steps with "from" in gremlin.yml bring in, and what\'s only made once. After a run, I know which tables that is.'
+    : comes ? "I only break raw data, and that isn't here yet. Run the factory first." : "There's no raw data here that I could break a copy of." });
 }
 
 function watch(what: { node: string; attack: string } | null): void {

@@ -1,12 +1,14 @@
-//! Lets the gremlin loose on a pipeline of someone's own code. It works in copies of the database that Gremlin made,
-//! and those are gone when it's done.
+//! Lets the gremlin loose on a pipeline of someone's own code, or on a dbt project on Postgres. It works in copies of the
+//! database that Gremlin made, and those are gone when it's done.
+
+mod dbt;
 
 use super::*;
 use crate::{
     attack::{
         self, Attack, COMPARABLE, Details, Digest, Look, Outcome, Report, Restless, Round, State, Trick, Verdict, Way, When,
         postgres::{Damage, Raw, digest, examples},
-        reason,
+        reason, shown,
     },
     floor::Trials,
     project::Maker,
@@ -16,6 +18,10 @@ use crate::{
 const PATIENCE: Duration = Duration::from_secs(120);
 /// With broken data, a step or a check gets ten times as long as with good data, and this on top.
 const EXTRA: Duration = Duration::from_secs(60);
+
+const EDITED: &str = "The project changed while the gremlin was busy, so it stopped. Let it loose again.";
+/// How often a round begins again because someone saves a file while dbt works.
+const TRIES: usize = 5;
 
 /// By machine.
 type Ways = BTreeMap<String, Vec<(usize, Way)>>;
@@ -27,8 +33,10 @@ pub struct Raid {
     /// Where the raw table is in the project.
     target: usize,
     pub(super) raw: Raw,
-    /// What runs again every time: everything after the load.
+    /// What runs again every time: everything after the load. Nothing for a dbt project.
     steps: Vec<usize>,
+    /// What dbt builds again every time. None for someone's own code.
+    order: Option<Order>,
     /// The machines that broken data can get to that way.
     line: Vec<usize>,
     /// How it gets to machines in real life, although a trial doesn't show it. With the place of the step that does it.
@@ -48,6 +56,8 @@ pub struct Raid {
     until: Option<Instant>,
     /// The word in the database that the copies are made from. They get the same one.
     word: String,
+    /// The project the way someone saved it since. dbt only reads it again when a file changes.
+    seen: Mutex<Option<Pipeline>>,
     shift: Arc<Shift>,
 }
 
@@ -69,6 +79,11 @@ impl Raid {
         };
         let all = self.project.nodes.iter().enumerate().filter(|(i, node)| node.error.is_none() && wanted(*i, node));
         all.map(|(_, node)| node).collect()
+    }
+
+    /// Whether this always shows what's in the tables behind it. An ephemeral model only passes that on.
+    pub(super) fn is_live(&self, node: &Node) -> bool {
+        node.kind == Kind::Ephemeral || self.live.contains(&node.id)
     }
 
     /// Every machine that's made from the raw table, for as far as it works.
@@ -112,6 +127,12 @@ impl Raid {
     fn unless_edited(&self, settings: &Settings, now: &Pipeline) -> Result<()> {
         if *settings != self.setup.settings {
             bail!("Someone changed .env while the gremlin was busy, so it stopped. Let it loose again.");
+        }
+        if let Some(order) = &self.order {
+            let print = |pipeline: &Pipeline| pipeline.dbt.as_ref().map(|dbt| dbt.manifest.print(order));
+            if print(now) != print(&self.setup.pipeline) {
+                bail!(EDITED);
+            }
         }
         let same = |step: &Step| now.step(&step.name).is_some_and(|now| now.news != News::Changed);
         match self.steps().into_iter().find(|step| !same(step)) {
@@ -305,6 +326,10 @@ struct Played {
     odd: Option<String>,
     /// The step that got its turn, although it never gets to the end with good data.
     new: Option<String>,
+    /// Someone saved a file while dbt worked, so nobody can tell which version of it this is about.
+    mixed: bool,
+    /// dbt never got to the checks on the raw table.
+    mute: bool,
 }
 
 /// The copies that a raid works in, and what it found out about them.
@@ -336,7 +361,7 @@ impl Runner {
         let name = name_of(node).with_context(|| format!("There's no table to break at {}", node.name))?;
         if !node.breakable {
             if self.setup().pipeline.dbt.is_some() {
-                bail!("The gremlin can't attack a dbt project on Postgres yet.");
+                bail!(dbt::unbreakable(node));
             }
             if lock(&self.catalog).get(&name).is_some_and(|thing| thing.foreign) {
                 bail!("The rows of {} are in another system, so the gremlin stays away from them.", node.name);
@@ -351,7 +376,9 @@ impl Runner {
             bail!("The gremlin only breaks raw data. {} is made from it.", node.name);
         }
         let setup = self.setup();
-        setup.own.with(|client| Raw::read(client, &name, &setup.pipeline.said_by_loads(node)))
+        // Gremlin copies the raw data of a dbt project itself.
+        let said = setup.pipeline.dbt.is_none().then(|| setup.pipeline.said_by_loads(node));
+        setup.own.with(|client| Raw::read(client, &name, said.as_ref()))
     }
 
     pub fn plan_raid(&self, request: &RaidRequest, until: Option<Instant>) -> Result<Raid> {
@@ -373,12 +400,44 @@ impl Runner {
         if word.is_empty() || setup.own.find()?.as_ref() != Some(&word) {
             bail!("Run the factory first. The gremlin only breaks a copy of something that works.");
         }
-        let mut raw = self.raw(node)?;
+        let raw = self.raw(node)?;
         let mut attacks = attack::attacks(&raw.columns());
         if let Some(unknown) = request.attacks.iter().find(|id| !attacks.iter().any(|a| a.id == **id)) {
             bail!("There is no attack called '{unknown}' on this table");
         }
         attacks.retain(|a| request.attacks.is_empty() || request.attacks.contains(&a.id));
+        let mut raid = Raid {
+            basis: attack::basis(&project, &node.id),
+            setup: setup.clone(),
+            project: project.clone(),
+            target,
+            raw,
+            steps: Vec::new(),
+            order: None,
+            line: Vec::new(),
+            ways: Ways::new(),
+            early: BTreeSet::new(),
+            live: BTreeSet::new(),
+            traces,
+            attacks,
+            remarks: Vec::new(),
+            number: self.raids.fetch_add(1, Ordering::Relaxed),
+            until,
+            word,
+            seen: Mutex::default(),
+            shift,
+        };
+        match &setup.pipeline.dbt {
+            Some(dbt) => self.with_dbt(&mut raid, &dbt.manifest)?,
+            None => self.with_steps(&mut raid)?,
+        }
+        Ok(raid)
+    }
+
+    /// Finds out what runs again every time in a pipeline of someone's own code, and how broken data goes through that.
+    fn with_steps(&self, raid: &mut Raid) -> Result<()> {
+        let (setup, project) = (raid.setup.clone(), raid.project.clone());
+        let (node, raw, traces) = (&project.nodes[raid.target], &raid.raw, &raid.traces);
         let all = &setup.pipeline.steps;
         for step in all.iter().filter(|step| !step.only_release) {
             match traces.get(&step.name) {
@@ -405,7 +464,7 @@ impl Runner {
         let writes = |step: &Step, name: &Name| traces.get(&step.name).is_some_and(|trace| trace.writes.contains(name));
 
         // What only gets there when the load itself runs would look as if nothing can happen to it.
-        let (tables, busy) = reach(&raw.name, &runs, &traces, &lock(&self.catalog).clone());
+        let (tables, busy) = reach(&raw.name, &runs, traces, &lock(&self.catalog).clone());
         let reached = |node: &Node| match name_of(node) {
             Some(name) => tables.contains(&name),
             None => node.makers.iter().any(|maker| busy.contains(&maker.step)),
@@ -464,28 +523,9 @@ impl Runner {
         // Whoever empties a table with rows in another system empties those too.
         let here = |name: &Name| lock(&self.catalog).get(name).is_none_or(|thing| !thing.foreign);
         let emptied = filled.into_iter().filter(|name| **name != raw.name && here(name) && loads.iter().any(|i| empties(&all[*i], name)));
-        raw.emptied = emptied.cloned().collect();
-
-        let (basis, number) = (attack::basis(&project, &node.id), self.raids.fetch_add(1, Ordering::Relaxed));
-        Ok(Raid {
-            setup: setup.clone(),
-            project: project.clone(),
-            target,
-            raw,
-            steps,
-            line,
-            ways,
-            early,
-            live,
-            traces,
-            attacks,
-            remarks,
-            basis,
-            number,
-            until,
-            word,
-            shift,
-        })
+        raid.raw.emptied = emptied.cloned().collect();
+        (raid.steps, raid.line, raid.ways, raid.early, raid.live, raid.remarks) = (steps, line, ways, early, live, remarks);
+        Ok(())
     }
 
     /// Carries out every attack of a raid. The factory itself isn't touched.
@@ -526,10 +566,13 @@ impl Runner {
         change(lock(&self.trials).entry(raid.node().id.clone()).or_default());
     }
 
-    /// Fails when someone changed a step since the raid began, also in gremlin.yml.
-    fn unless_edited(&self, raid: &Raid) -> Result<()> {
+    /// Fails when someone changed a step since the raid began, also in gremlin.yml. The answer is whether someone saved a file
+    /// of a dbt project since the last time, even if nothing comes out in another way.
+    fn unless_edited(&self, raid: &Raid) -> Result<bool> {
         let settings = raid.setup.settings.again(&self.root);
-        let loaded = Pipeline::read(&self.root, &settings, &mut lock(&self.library), Some(&raid.setup.pipeline));
+        let mut seen = lock(&raid.seen);
+        let last = seen.as_ref().unwrap_or(&raid.setup.pipeline);
+        let loaded = Pipeline::read(&self.root, &settings, &mut lock(&self.library), Some(last));
         let now = match loaded {
             Ok(mut now) => {
                 let notebook = lock(&self.notebook);
@@ -537,9 +580,13 @@ impl Runner {
                 now
             }
             // Someone is in the middle of something in gremlin.yml. The steps still do what they did.
-            Err(_) => self.now(&raid.setup).pipeline,
+            Err(_) if raid.order.is_none() => self.now(&raid.setup).pipeline,
+            Err(_) => bail!(EDITED),
         };
-        raid.unless_edited(&settings, &now)
+        raid.unless_edited(&settings, &now)?;
+        let saved = now.dbt.as_ref().zip(last.dbt.as_ref()).is_some_and(|(now, last)| now.is_saved_since(last));
+        *seen = Some(now);
+        Ok(saved)
     }
 
     /// `dirt` ends up with what's still about broken data outside the database.
@@ -581,12 +628,13 @@ impl Runner {
             remarks.push(format!("Something went wrong once, also without me.{}", reason(project, &alarm)));
         }
         lock(&stage.slow).extend(first.unread.into_iter().chain(second.unread));
+        let mute = first.mute && second.mute;
         let (mut control, mut second) = (first.round, second.round);
         let line: Vec<usize> = {
             let slow = lock(&stage.slow);
             raid.line.iter().copied().filter(|i| !slow.contains(&project.nodes[*i].id)).collect()
         };
-        if line.is_empty() {
+        if line.is_empty() && !raid.line.is_empty() {
             bail!("Everything after {} takes too long to read through, so I can't tell what an attack does to it.", target.name);
         }
         let moving = restless.learn(&control, &second);
@@ -610,16 +658,21 @@ impl Runner {
             lost.fill_in(&control);
             control.also(lost);
         }
-        if control.broken(project, &line).len() == line.len() {
-            let why = control.alarms.iter().find(|alarm| alarm.stops).map(|alarm| reason(project, alarm)).unwrap_or_default();
-            bail!("Nothing after {} works when I run it again with the same data, so there's nothing to break.{why}", target.name);
+        let why = || control.alarms.iter().find(|alarm| alarm.stops).map(|alarm| reason(project, alarm)).unwrap_or_default();
+        if !line.is_empty() && control.broken(project, &line).len() == line.len() {
+            bail!("Nothing after {} works when I run it again with the same data, so there's nothing to break.{}", target.name, why());
+        }
+        // Something outside the project can also read the raw table itself. Then there's nothing in between, apart from its checks.
+        if line.is_empty() && mute {
+            bail!("dbt never gets to the checks on {}, not even with good data, so I can't tell what they'd notice.{}", target.name, why());
         }
         lock(&stage.still).clear();
         self.step_done();
 
         let silent = raid.silent();
+        let maker = if raid.order.is_some() { "model" } else { "step" };
         let kept = format!(
-            "When nothing came in, everything after {} stayed the same. That's what happens when the steps there keep what they got in earlier runs. Then I only break rows that they've seen before, and new ones with the same mistakes can still get through.",
+            "When nothing came in, everything after {} stayed the same. That's what happens when the {maker}s there keep what they got in earlier runs. Then I only break rows that they've seen before, and new ones with the same mistakes can still get through.",
             target.name
         );
         let notes = |control: &Round, restless: &Restless, blind: &BTreeSet<(Way, String)>, remarks: &[String], left: usize| {
@@ -723,7 +776,7 @@ impl Runner {
         let Some(last) = stage.play(&stage.trial, &whole, &restless)? else { return Ok(()) };
         self.unless_edited(raid)?;
         let mut last = last.round;
-        for alarm in last.alarms.iter().filter(|alarm| alarm.step.is_some() && !control.expects(alarm)) {
+        for alarm in last.alarms.iter().filter(|alarm| alarm.check.is_none() && !control.expects(alarm)) {
             remarks.push(format!("Something goes wrong now and then, also without me.{}", reason(project, alarm)));
         }
         last.fill_in(&control);
@@ -748,8 +801,9 @@ impl Runner {
             if trials.quiet {
                 trials.notes.retain(|note| *note != kept);
                 trials.notes.push(format!(
-                    "Whatever I did, nothing after {} changed, so this says nothing about your checks. That's what happens when a step only takes rows that it hasn't seen before, or when it fills that table again itself.",
-                    target.name
+                    "Whatever I did, nothing after {} changed, so this says nothing about your checks. That's what happens when a {maker} only takes rows that it hasn't seen before{}.",
+                    target.name,
+                    if raid.order.is_some() { "" } else { ", or when it fills that table again itself" }
                 ));
             }
         });
@@ -772,8 +826,19 @@ impl Stage<'_> {
         })
     }
 
-    /// Fills the raw table in a new copy, and runs everything after the load. None when someone stopped it.
+    /// One round, from the start. None when someone stopped it.
     fn play(&self, place: &Own, damage: &Damage, restless: &Restless) -> Result<Option<Played>> {
+        for _ in 0..TRIES {
+            let played = self.play_once(place, damage, restless)?;
+            if !played.as_ref().is_some_and(|played| played.mixed) {
+                return Ok(played);
+            }
+        }
+        bail!(EDITED)
+    }
+
+    /// Fills the raw table in a new copy, and runs everything after the load.
+    fn play_once(&self, place: &Own, damage: &Damage, restless: &Restless) -> Result<Option<Played>> {
         let (raid, target) = (self.raid, self.raid.node());
         let (setup, shift) = (&raid.setup, &raid.shift);
         place.copy(&self.good, &raid.word, |halt| shift.on_stop(vec![halt]))?;
@@ -790,6 +855,9 @@ impl Stage<'_> {
             let all = raid.watched().into_iter().chain(raid.after());
             played.round.looks = all.map(|node| (node.id.clone(), self.untouched(node))).collect();
             return Ok(Some(played));
+        }
+        if let Some(order) = &raid.order {
+            return self.build(&mut crew, &start, order, damage, restless);
         }
 
         let steps = raid.steps();
@@ -879,7 +947,15 @@ impl Stage<'_> {
             return Ok(None);
         }
         played.round.waiting = std::mem::take(&mut crew.due);
-        (played.round.looks, played.unread) = self.look(&mut crew, &start, &left, restless)?;
+        // Whatever still has to be made, and what's made from that. A step without a table knows best itself whether it had its turn.
+        let project = &raid.project;
+        let mut waiting: HashSet<&str> = HashSet::new();
+        for node in project.nodes.iter().filter(|node| left.iter().any(|step| made_by(node, &step.name))) {
+            waiting.insert(&node.id);
+            let after = project.after(&node.id).into_iter().map(|i| &project.nodes[i]);
+            waiting.extend(after.filter(|node| node.kind != Kind::Step).map(|node| node.id.as_str()));
+        }
+        (played.round.looks, played.unread) = self.look(&mut crew, &start, &waiting, restless)?;
         // What the gremlin finds there with good data is no measure for anything.
         if damage.is_any() {
             self.elsewhere(blocked.then_some(last), &mut played.round);
@@ -1003,23 +1079,17 @@ impl Stage<'_> {
         Ok(stopped)
     }
 
-    /// What there is to see after a round, and what took too long to read. `start` is what was there when it began.
+    /// What there is to see after a round, and what took too long to read. `start` is what was there when it began, and
+    /// `waiting` are the machines that weren't made again.
     fn look(
         &self,
         crew: &mut Crew,
         start: &Catalog,
-        left: &[&Step],
+        waiting: &HashSet<&str>,
         restless: &Restless,
     ) -> Result<(BTreeMap<String, Look>, BTreeSet<String>)> {
-        let raid = self.raid;
-        let after = crew.own.catalog(&mut crew.clients[0])?;
-        let (project, own) = (&raid.project, crew.own);
-        // Whatever still has to be made, and what's made from that.
-        let mut waiting: HashSet<&str> = HashSet::new();
-        for node in project.nodes.iter().filter(|node| left.iter().any(|step| made_by(node, &step.name))) {
-            waiting.insert(&node.id);
-            waiting.extend(project.after(&node.id).into_iter().map(|i| project.nodes[i].id.as_str()));
-        }
+        let (raid, own) = (self.raid, crew.own);
+        let after = own.catalog(&mut crew.clients[0])?;
         // What just made it the first time shouldn't be blamed on the gremlin later.
         let limit = if own.name == self.control.name { PATIENCE } else { PATIENCE * 3 };
         let (nodes, slow) = (raid.watched(), lock(&self.slow).clone());
@@ -1028,11 +1098,11 @@ impl Stage<'_> {
             // The raw table itself is always the new one.
             let waits = waiting.contains(node.id.as_str()) && node.id != raid.node().id;
             let Some(name) = name_of(node) else {
-                let done = !left.iter().any(|step| made_by(node, &step.name));
-                return Ok(Some(Look { built: done, held: !done, digest: Some(Digest::default()), ..Look::default() }));
+                return Ok(Some(Look { built: !waits, held: waits, digest: Some(Digest::default()), ..Look::default() }));
             };
             let version = |catalog: &Catalog| catalog.get(&name).filter(|thing| thing.has_rows()).map(|thing| thing.version.clone());
-            if waits && version(start).is_some() && version(start) == version(&after) {
+            let never = !start.contains_key(&name) && !after.contains_key(&name);
+            if waits && (never || version(start).is_some() && version(start) == version(&after)) {
                 return Ok(Some(self.untouched(node)));
             }
             if slow.contains(&node.id) {
@@ -1095,7 +1165,7 @@ impl Stage<'_> {
             })
         };
         let mut changes = Vec::new();
-        for node in verdict.reached.iter().filter_map(|id| raid.project.node(id)).take(4) {
+        for node in shown(&raid.project, raid.node(), &verdict.reached).into_iter().take(4) {
             let fate = verdict.nodes.get(&node.id).filter(|fate| fate.state == State::Broken && fate.readable);
             let Some((fate, name)) = fate.zip(name_of(node)) else { continue };
             if fate.before.max(fate.rows).is_none_or(|rows| rows > COMPARABLE) {
@@ -1113,7 +1183,7 @@ impl Stage<'_> {
         let mut advice = None;
         if matches!(verdict.outcome, Outcome::Missed | Outcome::TooLate) {
             let _ = both(&mut |good, bad| {
-                advice = Some(super::advice::advice(raid, &self.runner.root, report, good, bad));
+                advice = Some(super::advice::advice(raid, &self.runner.root, raid.in_dbt(&trial.name), report, good, bad));
                 Ok(())
             });
         }

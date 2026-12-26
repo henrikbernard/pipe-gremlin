@@ -18,11 +18,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value as Json};
 
 use crate::{
-    blueprint::{Blueprint, PLAIN, make_all, pour},
+    blueprint::{Blueprint, Link, PLAIN, make_all, pour},
     floor::{CheckState, CheckStatus, Shift, Shifts, Status},
     jinja::{Relation, quote_ident},
     pipeline::{Settings, table_id},
-    postgres::{self as pg, Address, Name, refused},
+    postgres::{self as pg, Address, Name, refused, try_all},
     process::{self, Output, Surroundings},
     project::{Check, Kind, Maker, Node, Profile, Project, Site, blank, hash},
     warehouse::Column,
@@ -48,6 +48,8 @@ pub const BUILD: &str = "dbt";
 const PATIENCE: Duration = Duration::from_secs(600);
 /// This many of the last lines are shown when dbt can't read a project.
 const LAST_LINES: usize = 30;
+/// A command that's longer than this goes in a file. Linux takes 128 kB at most.
+const LONGEST: usize = 100_000;
 
 /// The last lines of what dbt said, without the ones where Python lists its own code. Those stay in the output.
 fn last_words(said: String) -> String {
@@ -98,10 +100,16 @@ pub struct Manifest {
     pub nodes: Vec<Node>,
     /// By the name that dbt gives everything.
     pub places: BTreeMap<String, Place>,
-    /// How to point at a machine or a check on the command line.
-    selectors: BTreeMap<String, Vec<String>>,
+    /// How to point at a machine or a check on the command line, with the name that dbt gives it.
+    selectors: BTreeMap<String, Vec<(String, String)>>,
+    /// What's made straight from something, by the names that dbt gives everything.
+    children: BTreeMap<String, Vec<String>>,
     /// The raw tables that the project also makes itself.
     shared: Vec<(String, Name)>,
+    /// What the project calls its raw tables: the source, and the table in it.
+    pub sources: BTreeMap<String, (String, String)>,
+    /// The folder for tests that someone writes in SQL.
+    pub tests: String,
     pub notices: Vec<String>,
     /// Changes when something in the project would come out in another way.
     pub version: String,
@@ -342,11 +350,16 @@ impl Dbt {
         Ok(hash(&parts.iter().map(String::as_str).collect::<Vec<_>>()))
     }
 
+    /// Whether someone saved a file between these two. Without a list of the files, Gremlin can't tell, and then this says no.
+    pub fn is_saved_since(&self, last: &Self) -> bool {
+        self.print != last.print
+    }
+
     /// Lets dbt read the project, unless nothing changed since the last time.
     pub fn read(mut self, root: &Path, around: &Surroundings, last: Option<&Self>) -> Result<Self> {
         // Without a list of its files, nobody knows whether something is different.
         self.print = self.print(root, around).unwrap_or_default();
-        if let Some(last) = last.filter(|last| !last.print.is_empty() && last.print == self.print) {
+        if let Some(last) = last.filter(|last| !self.print.is_empty() && self.print == last.print) {
             // How to get to the raw data can have changed.
             return Ok(Self { manifest: last.manifest.clone(), ..self });
         }
@@ -402,6 +415,7 @@ impl Dbt {
         let vars = Project::vars(root)? + &self.profile.target;
         let setting = |name: &str| around.get(name).cloned().unwrap_or_else(|| std::env::var(name).ok());
         let mut manifest = Manifest::read(&json, (database, &shelf), &vars, &self.profile.target, &setting);
+        manifest.tests = Project::tests(root)?;
         let place = self.origin_print();
         manifest
             .nodes
@@ -468,7 +482,14 @@ impl Dbt {
         if order.anew {
             more.push_str(" --full-refresh");
         }
-        Ok(self.command("build", database, &more))
+        let command = self.command("build", database, &more);
+        if command.len() < LONGEST {
+            return Ok(command);
+        }
+        let file = self.shelf(database).join("command.sh");
+        fs::create_dir_all(self.shelf(database))?;
+        fs::write(&file, command)?;
+        Ok(format!(". {}", quoted(&file.to_string_lossy())))
     }
 
     /// Lets dbt build this. `tell` hears about everything as soon as it happens. The answer has what came of it, and what went
@@ -537,6 +558,14 @@ impl Dbt {
         serde_json::from_slice::<Results>(&written).ok().map(|all| all.results)
     }
 
+    /// Whether a test in this project can have its arguments under "arguments". That depends on the version of dbt, and on a setting in
+    /// dbt_project.yml. dbt only says it when it has worked in this database.
+    pub fn takes_arguments(&self, database: &str) -> bool {
+        let written = fs::read(self.shelf(database).join("run_results.json")).ok();
+        let results = written.and_then(|written| serde_json::from_slice::<Json>(&written).ok());
+        results.is_some_and(|results| results["args"]["require_generic_test_arguments_property"] == true)
+    }
+
     /// Copies the raw tables that something in the project reads. The answer has what's wrong, by machine. Nothing changes in the
     /// database that they come from: it's one transaction that can't write.
     pub fn fetch(&self, server: &Address, database: &str, output: &Output, shift: &Shift) -> Result<BTreeMap<String, String>> {
@@ -564,12 +593,21 @@ impl Dbt {
         write.batch_execute(PLAIN).map_err(refused)?;
         let here = Blueprint::read(&mut write)?;
         let mut wrong = BTreeMap::new();
-        let mut done = Vec::new();
+        let mut done = BTreeSet::new();
         // What dbt makes itself only comes along the first time, because something can need it before dbt gets to it. After that
         // it belongs to dbt.
         let shared = self.manifest.shared.iter().filter(|(_, name)| there.has(name) && !here.has(name)).cloned();
         let shared: BTreeMap<String, Name> = shared.collect();
-        for (id, name) in self.manifest.raw().into_iter().chain(shared.clone()) {
+        let all: Vec<(String, Name)> = self.manifest.raw().into_iter().chain(shared.clone()).collect();
+        // A table that others point at can't be emptied, and one that points at what an earlier run copied can't take every row. So
+        // nothing points anywhere until all the rows are in.
+        let mine: BTreeSet<Name> = all.iter().map(|(_, name)| name.clone()).collect();
+        let loose: Vec<(&Name, &Link)> = links(&here).filter(|(name, link)| mine.contains(*name) || mine.contains(&link.to)).collect();
+        for (name, link) in &loose {
+            let sql = format!("ALTER TABLE {} DROP CONSTRAINT {}", name.sql(), quote_ident(&link.name));
+            write.batch_execute(&sql).map_err(refused)?;
+        }
+        for (id, name) in all {
             let copied = match there.has(&name) {
                 true => one(&mut read, &mut write, &name, &there, &here),
                 false => Err(anyhow::anyhow!("There's no {name} in {}.", self.origin())),
@@ -579,7 +617,7 @@ impl Dbt {
                 _ if shift.cancelled() => return Ok(BTreeMap::new()),
                 Ok(rows) => {
                     output.say(&format!("{name}: {rows} rows"));
-                    done.push(name);
+                    done.insert(name);
                 }
                 Err(why) => {
                     // What an earlier run copied isn't what's there now.
@@ -591,6 +629,16 @@ impl Dbt {
                 }
             }
         }
+        // Raw tables point at each other the way they do where they come from, because broken rows don't get past that either. Postgres
+        // may never have checked the rows that were there first. If those are wrong, no row could come in again.
+        for (name, link) in links(&there).filter(|(name, link)| done.contains(*name) && done.contains(&link.to)) {
+            let check = format!("ALTER TABLE {} VALIDATE CONSTRAINT {}", name.sql(), quote_ident(&link.name));
+            let _ = try_all(&mut write, &[link.add(name, &link.to), check])?;
+        }
+        // What dbt made points at them again, unless its rows are about something that isn't there any more.
+        for (name, link) in loose.into_iter().filter(|(name, _)| !mine.contains(*name)) {
+            let _ = try_all(&mut write, &[link.add(name, &link.to)])?;
+        }
         write.commit().map_err(refused)?;
         for name in &done {
             // Without this, Postgres has no idea how large they are, and can take a very slow way.
@@ -600,13 +648,18 @@ impl Dbt {
     }
 }
 
+/// Every link between tables, with the table that has it.
+fn links(all: &Blueprint) -> impl Iterator<Item = (&Name, &Link)> {
+    all.tables.iter().flat_map(|(name, table)| table.links.iter().map(move |link| (name, link)))
+}
+
 /// Copies one table, view or whatever else has rows. It becomes a table with the same keys, if that's possible.
 fn one(read: &mut Transaction, write: &mut Transaction, name: &Name, there: &Blueprint, here: &Blueprint) -> Result<u64> {
     let columns = there.columns(name).unwrap_or_default();
     let mut read = read.transaction().map_err(refused)?;
     let mut write = write.transaction().map_err(refused)?;
     let table = there.tables.get(name).filter(|_| !there.odd.contains_key(name));
-    // Links to other tables, triggers and statistics never come along.
+    // Triggers and statistics never come along. Links to other tables have to wait for those.
     let now = here.tables.get(name).filter(|now| match table {
         Some(table) => table.alone().is_like(&now.alone()),
         // Without a key or anything else that could refuse a row.
@@ -655,15 +708,6 @@ fn clear(write: &mut Transaction, name: &Name) -> Result<()> {
         Some(_) => "TABLE",
     };
     write.batch_execute(&format!("DROP {what} {} CASCADE", name.sql())).map_err(refused)
-}
-
-/// Does all of it, or nothing.
-fn try_all(t: &mut Transaction, sql: &[String]) -> Result<Result<()>> {
-    let mut part = t.transaction().map_err(refused)?;
-    match sql.iter().try_for_each(|sql| part.batch_execute(sql)).map_err(refused) {
-        Ok(()) => part.commit().map_err(refused).map(Ok),
-        Err(why) => part.rollback().map_err(refused).map(|()| Err(why)),
-    }
 }
 
 /// A table with these columns and nothing else. When it needs a type that isn't there yet, that's made first.
@@ -793,6 +837,11 @@ impl Manifest {
         let all = |key: &str| json[key].as_object().unwrap_or(&empty);
         let mut macros = Macros { all: &json["macros"], known: HashMap::new(), setting };
         let mut manifest = Self::default();
+        // A test comes along with every table that it's about, so that's not in here.
+        let kinds = ["model.", "seed.", "snapshot.", "function.", "exposure."];
+        let children =
+            |after: &Json| strings(after).into_iter().filter(|unique| kinds.iter().any(|kind| unique.starts_with(kind))).collect();
+        manifest.children = all("child_map").iter().map(|(unique, after)| (unique.clone(), children(after))).collect();
         let mut places: BTreeMap<String, Place> = BTreeMap::new();
         let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
         let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -856,12 +905,16 @@ impl Manifest {
                      its own. Leave out 'database', or make it \"{{{{ target.dbname }}}}\"."
                 )
             });
+            if source {
+                manifest.sources.insert(id.clone(), (said(&thing["source_name"]), said(&thing["name"])));
+            }
             let columns = thing["columns"].as_object().unwrap_or(&empty);
             let raw = said(&thing["raw_code"]);
             let config = thing["config"].to_string();
             let about = [said(&thing["checksum"]["checksum"]), thing["loader"].to_string(), macros.of(thing)];
             let node = Node {
                 file: Some(said(&thing["original_file_path"])),
+                listed: (source && own).then(|| said(&thing["original_file_path"])),
                 description: said(&thing["description"]),
                 tags: strings(&thing["tags"]),
                 columns: columns
@@ -870,6 +923,7 @@ impl Manifest {
                     .filter(|(_, text)| !text.is_empty())
                     .collect(),
                 compiled: sent(shelf, thing).unwrap_or_default(),
+                config: thing["config"].as_object().cloned().unwrap_or_default(),
                 fingerprint: hash(&[&id, &raw, &config, vars, &about.concat(), &settings_in(&raw, setting)]),
                 // A seed is a file with rows, and dbt has nothing to say about how it's made.
                 raw,
@@ -888,7 +942,7 @@ impl Manifest {
                     takes: Vec::new(),
                     old: Vec::new(),
                 }],
-                // The gremlin can't attack these yet.
+                // That's only clear once the rows are there.
                 breakable: false,
                 ..blank(id.clone(), name, kind)
             };
@@ -897,7 +951,7 @@ impl Manifest {
             if !source && nodes.get(&id).is_some_and(|other| other.kind == Kind::Source) {
                 manifest.shared.extend(table.clone().map(|name| (id.clone(), name)));
             }
-            manifest.selectors.entry(id.clone()).or_default().extend(selector);
+            manifest.selectors.entry(id.clone()).or_default().extend(selector.map(|text| (unique.clone(), text)));
             parents.insert(id.clone(), strings(&thing["depends_on"]["nodes"]));
             nodes.insert(id, node);
         }
@@ -968,11 +1022,12 @@ impl Manifest {
             let full = said(&test["name"]);
             let mut says = full.clone() + &said(&test["raw_code"]);
             ["config", "test_metadata", "checksum"].iter().for_each(|key| says += &test[key].to_string());
+            // The SQL of an ephemeral model is a part of this as well.
+            near.iter().map(|(_, id)| &nodes[id]).filter(|node| node.kind == Kind::Ephemeral).for_each(|node| says += &node.fingerprint);
             let print = hash(&[&says, vars, &macros.of(test), &settings_in(&says, setting)]);
-            manifest.selectors.insert(
-                unique.clone(),
-                vec![format!("fqn:{},resource_type:{}", pattern(&strings(&test["fqn"]).join("."), true), said(&test["resource_type"]))],
-            );
+            let selector =
+                format!("fqn:{},resource_type:{}", pattern(&strings(&test["fqn"]).join("."), true), said(&test["resource_type"]));
+            manifest.selectors.insert(unique.clone(), vec![(unique.clone(), selector)]);
             let Some(id) = named.or_else(|| spoken().or_else(last).map(|(_, id)| id.clone())) else {
                 // It isn't about any table, so there's no gate for it. It's a machine of its own, because it can still fail.
                 checks.push((unique.clone(), Place::Machine(unique.clone())));
@@ -1034,15 +1089,51 @@ impl Manifest {
         manifest
     }
 
+    /// Changes when dbt would do something else for this order.
+    pub fn print(&self, order: &Order) -> String {
+        let mine = |id: &String| order.only.as_ref().is_none_or(|only| only.contains(id));
+        let mut parts: Vec<String> = Vec::new();
+        // Something new can give the others another place.
+        let all: BTreeMap<&String, &Node> = self.nodes.iter().map(|node| (&node.id, node)).collect();
+        for node in all.into_values() {
+            let builds = mine(&node.id) || is_hook(node);
+            parts.extend(builds.then(|| [node.id.clone(), node.fingerprint.clone()]).into_iter().flatten());
+            // dbt also builds what someone adds after these.
+            parts.extend(node.parents.iter().filter(|id| !builds && mine(id)).flat_map(|from| [node.id.clone(), from.clone()]));
+            let checks = node.checks.iter().filter(|check| builds || check.needs.iter().any(mine));
+            parts.extend(checks.flat_map(|check| [check.id.clone(), check.fingerprint()]));
+        }
+        hash(&parts.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
     /// Whether dbt can build just this one.
     pub fn can_choose(&self, id: &str) -> bool {
         self.selectors.get(id).is_some_and(|all| !all.is_empty())
     }
 
-    /// These, on the command line.
+    /// These, on the command line. dbt goes through the whole project again for every one of them, and with a thousand models that
+    /// takes longer than building them. So where everything that's made from something is in the list, that goes without saying.
     fn point_at<'a>(&self, all: impl IntoIterator<Item = &'a String>) -> String {
-        let all = all.into_iter().filter_map(|id| self.selectors.get(id)).flatten();
-        all.map(|text| quoted(text)).collect::<Vec<_>>().join(" ")
+        let all: Vec<&(String, String)> = all.into_iter().filter_map(|id| self.selectors.get(id)).flatten().collect();
+        let mine: HashSet<&str> = all.iter().map(|(unique, _)| unique.as_str()).collect();
+        let after = |unique: &str| self.children.get(unique).into_iter().flatten().map(String::as_str);
+        // Something else is made from these as well.
+        let mut apart: HashSet<&str> = HashSet::new();
+        loop {
+            let other = |unique: &str| !mine.contains(unique) || apart.contains(unique);
+            let more: Vec<&str> = mine.iter().copied().filter(|unique| !apart.contains(unique) && after(unique).any(other)).collect();
+            if more.is_empty() {
+                break;
+            }
+            apart.extend(more);
+        }
+        let along: HashSet<&str> = mine.iter().copied().filter(|unique| !apart.contains(unique)).flat_map(after).collect();
+        let list = all.into_iter().filter(|(unique, _)| !along.contains(unique.as_str())).map(|(unique, text)| {
+            let whole = !apart.contains(unique.as_str()) && after(unique).next().is_some();
+            let parts = text.split(',').map(|part| if whole { format!("{part}+") } else { part.into() });
+            quoted(&parts.collect::<Vec<String>>().join(","))
+        });
+        list.collect::<Vec<_>>().join(" ")
     }
 
     /// The raw tables that something is made from, or that dbt checks.
@@ -1070,4 +1161,117 @@ fn in_order(parents: &BTreeMap<String, Vec<String>>) -> Vec<String> {
         }
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// "id: what's made from it", for every one of these.
+    fn known(all: &[&str]) -> Manifest {
+        let mut manifest = Manifest::default();
+        for line in all {
+            let (id, after) = line.split_once(": ").unwrap_or((line, ""));
+            let text = if id.starts_with("source.") { format!("source:{id}") } else { format!("fqn:{id},path:{id}.sql") };
+            manifest.selectors.insert(id.into(), vec![(id.into(), text)]);
+            manifest.children.insert(id.into(), after.split_whitespace().map(String::from).collect());
+        }
+        manifest
+    }
+
+    /// The sales are made from the orders, and from "inside" and "other" as well. A test compares them with "beside". What's inside
+    /// and beside is only SQL. The other one has to be built again too, but not the twin, which stands next to the sales.
+    #[test]
+    fn an_order_changes_with_what_dbt_does_for_it() {
+        let thing = |name: &str, kind: &str, how: &str, from: &[&str]| {
+            json!({
+                "resource_type": kind, "package_name": "shop", "source_name": "raw", "name": name, "identifier": name, "alias": name, "schema": "main",
+                "fqn": ["shop", name], "raw_code": name, "config": {"materialized": how}, "depends_on": {"nodes": from},
+            })
+        };
+        let changes = |edit: &dyn Fn(&mut Json)| {
+            let mut all = json!({
+                "metadata": {"project_name": "shop"},
+                "sources": {"orders": thing("orders", "source", "", &[])},
+                "nodes": {
+                    "inside": thing("inside", "model", "ephemeral", &[]),
+                    "beside": thing("beside", "model", "ephemeral", &[]),
+                    "other": thing("other", "model", "table", &[]),
+                    "sales": thing("sales", "model", "table", &["orders", "inside", "other"]),
+                    "twin": thing("twin", "model", "table", &["inside", "other"]),
+                    "sure": thing("sure", "test", "test", &["sales", "beside"]),
+                },
+            });
+            let only = ["orders", "other", "sales"].map(|name| format!("table.main.{name}"));
+            let order = Order { only: Some(only.into()), ..Order::default() };
+            let print = |all: &Json| Manifest::read(all, ("shop", Path::new("")), "", "dev", &|_| None).print(&order);
+            let before = print(&all);
+            edit(&mut all["nodes"]);
+            print(&all) != before
+        };
+        let edited = |name: &str| changes(&|nodes| nodes[name]["raw_code"] = "something else".into());
+        assert_eq!(["sales", "other", "inside", "beside", "sure", "twin"].map(edited), [true, true, true, true, true, false]);
+        let added = |from: &str| changes(&|nodes| nodes["new"] = thing("new", "model", "view", &[from]));
+        assert_eq!(["orders", "sales", "twin", "inside"].map(added), [true, true, false, false]);
+        assert!(changes(&|nodes| nodes["twin"]["depends_on"]["nodes"] = json!(["orders"])));
+    }
+
+    #[test]
+    fn everything_after_something_goes_without_saying() {
+        let all =
+            ["source.a: model.b model.c", "model.b: model.d", "model.c: model.d exposure.e", "model.d", "exposure.e", "source.z: model.c"];
+        let said = |all: &[&str], wanted: &str| {
+            let wanted: Vec<String> = wanted.split_whitespace().map(String::from).collect();
+            known(all).point_at(&wanted).replace(['\''], "")
+        };
+        assert_eq!(said(&all, "source.a model.b model.c model.d exposure.e"), "source:source.a+");
+        assert_eq!(said(&all, "model.c model.d exposure.e"), "fqn:model.c+,path:model.c.sql+");
+        // Nothing comes along that isn't in the list, not even further down.
+        assert_eq!(
+            said(&all, "source.a model.b model.c model.d"),
+            "source:source.a fqn:model.b+,path:model.b.sql+ fqn:model.c,path:model.c.sql"
+        );
+        assert_eq!(
+            said(&all, "source.a model.b model.c exposure.e"),
+            "source:source.a fqn:model.b,path:model.b.sql fqn:model.c,path:model.c.sql fqn:exposure.e,path:exposure.e.sql"
+        );
+        assert_eq!(said(&all, "model.b"), "fqn:model.b,path:model.b.sql");
+        assert_eq!(said(&all, "model.d exposure.e"), "fqn:model.d,path:model.d.sql fqn:exposure.e,path:exposure.e.sql");
+        // A function has no machine, so it's never in the list.
+        assert_eq!(said(&["model.b: function.f"], "model.b"), "fqn:model.b,path:model.b.sql");
+        assert_eq!(said(&all, ""), "");
+    }
+
+    /// Linux doesn't start a command that's longer than 128 kB.
+    #[test]
+    fn a_long_command_still_gets_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..3000).map(|n| format!("model.it's number {n} of a lot of them")).collect();
+        let mut manifest = known(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        // Otherwise dbt would only hear about the first one.
+        manifest.children.insert(ids[0].clone(), vec!["model.other".into()]);
+        let dbt = Dbt {
+            program: "printf '%s\n'".into(),
+            folder: folder.path().join("it's here"),
+            profile: Profile { target: "dev".into(), ..Profile::default() },
+            origin: Address::parse("postgres://localhost/x").unwrap(),
+            role: None,
+            database: "x".into(),
+            manifest: Arc::new(manifest),
+            print: String::new(),
+        };
+        let build = |some: &[String]| {
+            let order = Order { only: Some(some.iter().cloned().collect()), ..Order::default() };
+            let command = dbt.build("x", &order).unwrap();
+            let said = std::process::Command::new("sh").args(["-c", &command]).output().unwrap();
+            let said = String::from_utf8(said.stdout).unwrap();
+            (command, said.lines().filter(|line| line.starts_with("fqn:model.it's number ")).count())
+        };
+        let (command, heard) = build(&ids);
+        assert!(command.len() < 1000, "{command}");
+        assert_eq!(heard, ids.len());
+        assert_eq!(build(&ids[..10]).1, 10);
+    }
 }
