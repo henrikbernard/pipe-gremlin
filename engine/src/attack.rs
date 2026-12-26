@@ -305,401 +305,6 @@ pub fn digest(conn: &Connection, from: &str, restless: &BTreeSet<String>) -> Res
     Ok(Digest { rows, whole, links: tied, columns: columns.collect() })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::project::{Maker, Profile, blank};
-
-    fn changed(before: &str, now: &str, restless: &[&str]) -> Option<Vec<String>> {
-        let conn = Connection::open_in_memory().unwrap();
-        let restless = Difference { columns: restless.iter().map(|c| c.to_string()).collect(), ..Difference::default() };
-        let look = |rows: &str| digest(&conn, &format!("(FROM (VALUES {rows}) t(id, amount, share, stamp))"), &restless.columns).unwrap();
-        Difference::between(&look(before), &look(now)).without(Some(&restless)).map(|d| d.columns.into_iter().collect())
-    }
-
-    #[test]
-    fn values_that_swap_places_are_noticed() {
-        // The rows changed, and nobody can say which of the columns did it.
-        let rows = Some(Vec::new());
-        let good = "(1, 10, 0.25::DOUBLE, 1), (2, 20, 0.75::DOUBLE, 1)";
-        assert_eq!(changed(good, good, &[]), None);
-        assert_eq!(changed(good, "(2, 20, 0.75::DOUBLE, 1), (1, 10, 0.25::DOUBLE, 1)", &[]), None);
-        // The last digit of a sum depends on the order in which it was added up.
-        assert_eq!(changed(good, "(1, 10, 0.25000000000000006::DOUBLE, 1), (2, 20, 0.75::DOUBLE, 1)", &[]), None);
-        assert_eq!(changed(good, "(1, 10, 0.75::DOUBLE, 1), (2, 20, 0.25::DOUBLE, 1)", &[]), rows);
-        assert_eq!(changed(good, "(1, 20, 0.25::DOUBLE, 1), (2, 10, 0.75::DOUBLE, 1)", &[]), rows);
-        assert_eq!(changed(good, "(1, 10, 0.25::DOUBLE, 1), (2, 20, 0.5::DOUBLE, 1)", &[]), Some(vec!["share".into()]));
-        // Also next to a column that's different every time.
-        let later = "(1, 10, 0.25::DOUBLE, 8), (2, 20, 0.75::DOUBLE, 9)";
-        assert_eq!(changed(good, later, &["stamp"]), None);
-        assert_eq!(changed(good, "(1, 20, 0.25::DOUBLE, 8), (2, 10, 0.75::DOUBLE, 9)", &["stamp"]), rows);
-        assert_eq!(changed(good, "(1, 10, 0.75::DOUBLE, 8), (2, 20, 0.25::DOUBLE, 9)", &["stamp"]), rows);
-        // Nothing and zero both add nothing to a sum.
-        let zero = "(1, 1, 0::DOUBLE, 1), (2, 1, NULL::DOUBLE, 1)";
-        assert_eq!(changed(zero, "(1, 1, NULL::DOUBLE, 1), (2, 1, 0::DOUBLE, 1)", &[]), rows);
-        // Nothing but fractions, very small and very large.
-        let small = "(1e-9::DOUBLE, 1e300::DOUBLE, 3::DOUBLE, 1::DOUBLE), (2e-9::DOUBLE, 2e300::DOUBLE, 3::DOUBLE, 1::DOUBLE)";
-        let swapped = "(1e-9::DOUBLE, 2e300::DOUBLE, 3::DOUBLE, 1::DOUBLE), (2e-9::DOUBLE, 1e300::DOUBLE, 3::DOUBLE, 1::DOUBLE)";
-        let close =
-            "(1.0000000000000002e-9::DOUBLE, 1e300::DOUBLE, 3::DOUBLE, 1::DOUBLE), (2e-9::DOUBLE, 2e300::DOUBLE, 3::DOUBLE, 1::DOUBLE)";
-        assert_eq!((changed(small, small, &[]), changed(small, close, &[]), changed(small, swapped, &[])), (None, None, rows.clone()));
-        // With a column in between that's always the same.
-        let apart = "(1::DOUBLE, 0::DOUBLE, 10::DOUBLE, 5::DOUBLE), (2::DOUBLE, 0::DOUBLE, 20::DOUBLE, 5::DOUBLE)";
-        let swapped = "(1::DOUBLE, 0::DOUBLE, 20::DOUBLE, 5::DOUBLE), (2::DOUBLE, 0::DOUBLE, 10::DOUBLE, 5::DOUBLE)";
-        assert_eq!(changed(apart, swapped, &[]), rows);
-        // Adds up to infinity.
-        let huge = "(1::DOUBLE, 1e308::DOUBLE, 1::DOUBLE, 'inf'::DOUBLE), (2::DOUBLE, 1.5e308::DOUBLE, 2::DOUBLE, NULL::DOUBLE)";
-        assert_eq!(
-            (changed(huge, huge, &[]), changed(huge, &huge.replace("1.5e308", "1.6e308"), &[])),
-            (None, Some(vec!["amount".into()]))
-        );
-        // A zero that isn't quite zero.
-        let zero = "(1::DOUBLE, 0::DOUBLE, 10::DOUBLE, 5::DOUBLE), (2::DOUBLE, 1::DOUBLE, 20::DOUBLE, 5::DOUBLE)";
-        assert_eq!(changed(zero, &zero.replace("0::DOUBLE, 10", "1e-16::DOUBLE, 10"), &[]), None);
-    }
-
-    #[test]
-    fn what_only_works_now_and_then_is_left_out() {
-        let digest = || digest(&Connection::open_in_memory().unwrap(), "(SELECT 1 AS id)", &BTreeSet::new()).ok();
-        let round = |built: bool| Round {
-            looks: [("a".to_string(), Look { built, digest: digest().filter(|_| built), ..Look::default() })].into(),
-            ..Round::default()
-        };
-        let mut control = round(true);
-        assert!(!control.also(round(true)) && control.counts("a") && control.counts("elsewhere"));
-        assert!(control.also(round(false)) && !control.counts("a"));
-        assert!(!control.also(round(false)));
-    }
-
-    #[test]
-    fn bad_luck_only_says_something_about_who_had_it() {
-        let round = |failed: &[&str]| {
-            let steps = ["silver", "marts"];
-            let turns = steps.iter().take_while(|step| !failed.contains(step)).count();
-            let digest = || digest(&Connection::open_in_memory().unwrap(), "(SELECT 1 AS id)", &BTreeSet::new()).ok();
-            let look = |i: usize| Look { built: i < turns, digest: digest(), ..Look::default() };
-            let alarm = |step: &&str| Alarm { node: step.to_string(), step: Some(step.to_string()), stops: true, ..Alarm::default() };
-            Round {
-                looks: steps.iter().enumerate().map(|(i, step)| (step.to_string(), look(i))).collect(),
-                alarms: failed.iter().map(alarm).collect(),
-                done: steps[..turns].iter().map(|step| step.to_string()).collect(),
-                ..Round::default()
-            }
-        };
-        let (mut control, mut last) = (round(&[]), round(&["silver"]));
-        assert_eq!(last.bad_luck(&control).unwrap().node, "silver");
-        last.fill_in(&control);
-        assert!(control.also(last));
-        assert!(control.counts("silver") && control.counts("marts") && control.done == ["marts".to_string()].into());
-        let fluke = |failed: &[&str]| round(failed).fluke(&control).map(|alarm| alarm.node.clone());
-        assert_eq!(
-            [fluke(&["silver"]), fluke(&["marts"]), fluke(&["silver", "marts"]), fluke(&[])],
-            [Some("silver".into()), None, None, None]
-        );
-    }
-
-    /// What comes of an attack when these machines did this: the name, what it's made from, and what it did. What's before a dot in
-    /// the name is the step that makes it. After what it did comes how it would get broken data as well: from the load, from
-    /// another step, or in the next run. That's from everything that it's made from, unless it says from what. `stopped` has
-    /// whatever went off.
-    fn verdict(stopped: &str, machines: &[(&str, &str, &str)]) -> Verdict {
-        let step_of = |name: &str| name.split('.').next().unwrap_or_default().to_string();
-        let nodes = machines.iter().map(|(name, parents, _)| {
-            let parents: Vec<String> = parents.split_whitespace().map(str::to_string).collect();
-            let maker = Maker { step: step_of(name), run: String::new(), takes: parents.clone(), old: Vec::new() };
-            let kind = match *name {
-                "export" => Kind::Step,
-                "view" => Kind::View,
-                _ => Kind::Table,
-            };
-            Node { parents, makers: vec![maker], ..blank(name.to_string(), name.to_string(), kind) }
-        });
-        let project = Project {
-            name: String::new(),
-            target: String::new(),
-            nodes: nodes.collect(),
-            notices: Vec::new(),
-            obstacles: Vec::new(),
-            tests: String::new(),
-            profile: Profile::default(),
-        };
-        let print = |rows: &str| digest(&Connection::open_in_memory().unwrap(), &format!("(FROM (VALUES {rows}) t(id))"), &BTreeSet::new());
-        let look = |rows: &str| Look { built: true, digest: print(rows).ok(), ..Look::default() };
-        let (mut control, mut round, mut restless) = (Round::default(), Round::default(), Restless::default());
-        round.live.insert("view".into());
-        for (name, parents, did) in machines {
-            let has = |word: &str| did.split(", ").any(|part| part == word);
-            let now = match did.split(", ").next().unwrap() {
-                _ if has("held") || has("elsewhere") => Look { held: true, ..Look::default() },
-                "fine" => look("(1)"),
-                "broken" => look("(2)"),
-                "varies" => look("(1), (1)"),
-                "slow" | "unread" => Look { digest: None, ..look("(1)") },
-                "never" => Look::default(),
-                other => panic!("{other}?"),
-            };
-            if has("varies") {
-                restless.0.insert(name.to_string(), Difference { rows: true, ..Difference::default() });
-            }
-            // Nobody can say what's in these when the data is good.
-            if !has("slow") && !has("elsewhere") {
-                control.looks.insert(name.to_string(), if has("never") { Look::default() } else { look("(1)") });
-            }
-            // This one only took too long this time.
-            if !has("unread") {
-                round.looks.insert(name.to_string(), now);
-            }
-            for part in did.split(", ") {
-                let (word, from) = part.split_once(" from ").unwrap_or((part, parents));
-                let Some((_, when)) =
-                    [("load", When::Load), ("other", When::Run), ("next", When::Next)].into_iter().find(|(w, _)| *w == word)
-                else {
-                    continue;
-                };
-                let ways = from.split_whitespace().map(|from| Way { when, step: word.into(), from: from.into() });
-                round.ways.insert(name.to_string(), ways.collect());
-            }
-        }
-        for name in stopped.split(", ").filter(|name| !name.is_empty()) {
-            let (name, stops) = name.strip_suffix(" warns").map_or((name, true), |name| (name, false));
-            let step = name.strip_prefix("step ").map(str::to_string);
-            let mine = |id: &str| step.as_ref().is_some_and(|step| step_of(id) == *step);
-            let node = machines.iter().map(|(id, ..)| *id).find(|id| mine(id)).unwrap_or(name).to_string();
-            let changed = machines.iter().filter(|(id, _, did)| mine(id) && *did == "broken").map(|(id, ..)| id.to_string()).collect();
-            control.done.extend(step.clone());
-            let check = step.is_none().then(|| "check".to_string());
-            round.alarms.push(Alarm { node, check, step, stops, changed, ..Alarm::default() });
-        }
-        judge(&project, "raw", &control, &restless, &round)
-    }
-
-    fn judged(stopped: &str, machines: &[(&str, &str, &str)]) -> String {
-        let verdict = verdict(stopped, machines);
-        let doubt = verdict
-            .doubt
-            .unwrap_or_default()
-            .replace(", where nobody can tell what it did. The notes say why.", "")
-            .replace("a check on ", "");
-        let said = [format!("{:?}", verdict.outcome), verdict.reached.join(" "), doubt];
-        said.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": ")
-    }
-
-    #[test]
-    fn people_can_look_at_something_in_between_as_well() {
-        let far = |stopped: &str, machines: &[(&str, &str, &str)]| verdict(stopped, machines).far.join(" ");
-        let (raw, clean) = (("raw", "", "broken"), ("clean", "raw", "broken"));
-        // Such as a table that a log is made from.
-        let log = |sales, view, log| [raw, clean, ("sales", "clean", sales), ("view", "clean", view), ("log", "sales view", log)];
-        assert_eq!(far("", &log("broken", "broken", "fine")), "sales view");
-        assert_eq!(far("", &log("fine", "fine", "fine")), "clean");
-        assert_eq!(far("", &log("broken", "broken", "broken")), "", "it's at the end of the line");
-        // Whoever noticed something has seen that one.
-        assert_eq!(far("clean", &log("held", "broken", "held")), "view");
-        for stopped in ["view warns", "clean warns, view warns"] {
-            assert_eq!(far(stopped, &log("fine", "broken", "fine")), "", "{stopped}");
-        }
-        assert_eq!(far("clean", &log("held", "held", "held")), "");
-        // But a step can stop halfway.
-        let half = |two| [raw, ("silver.one", "raw", "broken"), ("silver.two", "raw", two), ("total", "silver.one silver.two", "held")];
-        assert_eq!([far("step silver", &half("held")), far("silver.two", &half("broken"))], ["silver.one", ""]);
-        let shown = [raw, ("silver.one", "raw", "broken"), ("silver.two", "raw", "broken"), ("view", "silver.two", "broken")];
-        let shown = [&shown[..], &[("total", "silver.one view", "held")]].concat();
-        assert_eq!(far("step silver", &shown), "silver.one view");
-    }
-
-    #[test]
-    fn a_result_is_only_clear_when_the_end_of_the_line_is() {
-        let (raw, clean) = (("raw", "", "broken"), ("clean", "raw", "broken"));
-        // Nobody knows what's in a table that takes too long to read, only whether a step got to it.
-        let huge = |did, sales| [raw, ("huge", "raw", did), ("sales", "raw", sales)];
-        assert_eq!(judged("", &huge("slow", "fine")), "Harmless: This can get to huge");
-        assert_eq!(judged("sales", &huge("slow", "held")), "Caught: sales noticed this, but it can also get to huge");
-        assert_eq!(judged("sales", &huge("slow, held", "held")), "Caught");
-        assert_eq!(judged("", &huge("unread", "fine")), "Harmless: This can get to huge");
-        // It can also be the raw table that takes too long. When Postgres refuses the rows, nothing changes.
-        let export = |raw, rest| [("raw", "", raw), ("export", "raw", rest), ("sales", "raw", rest)];
-        for raw in ["slow", "unread"] {
-            assert_eq!(judged("", &export(raw, "fine")), "Harmless: This can get to export", "{raw}");
-        }
-        assert_eq!(judged("raw", &export("slow, held", "held")), "Caught");
-        // A step that stops with an error is how people write checks of their own.
-        assert_eq!(judged("export", &[raw, ("export", "raw", "held"), ("sales", "raw", "fine")]), "Caught");
-
-        // In the middle, it doesn't matter.
-        let line = |total| [raw, clean, ("some", "clean", "varies"), ("huge", "some", "slow"), ("total", "huge", total)];
-        assert_eq!([judged("", &line("fine")), judged("", &line("broken"))], ["Harmless", "Missed: total"]);
-        assert_eq!(judged("total", &line("held")), "Caught");
-        // But the line can also end there.
-        assert_eq!(judged("", &line("fine")[..4]), "Missed: clean");
-        assert_eq!(judged("", &[raw, ("some", "raw", "varies"), ("huge", "some", "slow")]), "Harmless: This can get to huge");
-        // What never works stays the way it is.
-        assert_eq!(
-            [judged("", &[raw, clean, ("dead", "clean", "never")]), judged("clean", &[raw, clean, ("dead", "clean", "never")])],
-            ["Harmless", "Caught"]
-        );
-        // Whatever it is, it's fine when it didn't get its turn.
-        for last in ["held", "slow, held", "varies, held", "elsewhere"] {
-            assert_eq!(judged("clean", &[raw, clean, ("last", "clean", last)]), "Caught", "{last}");
-        }
-    }
-
-    /// Not every step runs in a trial. What the others make would get broken data in real life.
-    #[test]
-    fn what_is_not_in_the_trial_proves_nothing() {
-        let (raw, clean, forecast) = (("raw", "", "broken"), ("clean", "raw", "broken"), ("forecast", "clean", "elsewhere, other"));
-        assert_eq!(judged("", &[raw, clean, forecast]), "Missed: clean");
-        let direct = |sales| [raw, ("forecast", "raw", "elsewhere, other"), ("sales", "raw", sales)];
-        assert_eq!(judged("", &direct("fine")), "Harmless: This can get to forecast");
-        assert_eq!(judged("sales", &direct("held")), "Caught: sales noticed this, but it can also get to forecast");
-        // The attack doesn't get as far as the forecast.
-        assert_eq!(judged("", &[raw, ("clean", "raw", "fine"), forecast]), "Harmless");
-
-        // The same goes for what's made from it, also when that gets broken data in another way.
-        for parents in ["forecast", "clean forecast"] {
-            let total = |did| [raw, clean, ("sales", "clean", "fine"), forecast, ("total", parents, did), ("last", "total", did)];
-            assert_eq!(judged("", &total("fine")), "Harmless: This can get to last", "{parents}");
-            assert_eq!(judged("", &total("broken")), "Missed: last", "{parents}");
-            assert_eq!(judged("clean", &total("held")), "Caught", "{parents}");
-        }
-
-        // A view shows what's in its tables, also when nothing about it changes here.
-        for did in ["fine", "held"] {
-            let view = [raw, ("forecast", "raw", "elsewhere, other"), ("view", "forecast", did)];
-            assert_eq!(judged("", &view), "Harmless: This can get to view", "{did}");
-        }
-
-        // Two steps can work on one table, and only one of them is in the trial.
-        for did in ["fine", "held", "varies", "slow", "unread"] {
-            for way in ["load", "other", "next"] {
-                let both = &*format!("{did}, {way}");
-                assert_eq!(judged("", &[raw, clean, ("both", "raw", both)]), "Missed: clean", "{both}");
-                assert_eq!(judged("", &[raw, ("both", "raw", both)]), "Harmless: This can get to both", "{both}");
-                // Nobody can keep the load from what it does itself, and there's still time before the next run.
-                let sure = ["fine", "held"].contains(&did) && way != "other";
-                let wanted = if sure { "Caught" } else { "Caught: clean noticed this, but it can also get to both" };
-                assert_eq!(judged("clean", &[raw, clean, ("sales", "clean", "held"), ("both", "raw", both)]), wanted, "{both}");
-            }
-        }
-        assert_eq!(judged("", &[raw, ("both", "raw", "broken, other")]), "Missed: both");
-        // Nothing gets there from what stayed the same.
-        let same = ("same", "raw", "fine");
-        assert_eq!(judged("", &[raw, same, ("both", "same", "fine, other"), ("last", "both", "fine")]), "Harmless");
-        for (way, wanted) in [("other from same", "Harmless"), ("other from raw", "Harmless: This can get to both")] {
-            assert_eq!(judged("", &[raw, same, ("both", "raw same", &format!("fine, {way}"))]), wanted, "{way}");
-        }
-        // A step can also look up how far it got the last time, in a table that comes after it. That only matters in the next
-        // run, and only when this one left broken data there.
-        let far = |newest| [raw, ("sales", "raw", "fine, next from newest"), ("newest", "sales", newest), ("total", "sales", "fine")];
-        for (newest, wanted) in [("fine", "Harmless"), ("varies", "Harmless"), ("broken", "Missed: newest")] {
-            assert_eq!(judged("", &far(newest)), wanted, "{newest}");
-        }
-        let far = [raw, ("sales", "raw", "fine, next from newest"), ("newest", "raw", "broken"), ("total", "newest", "fine")];
-        assert_eq!(judged("", &far), "Harmless: This can get to sales");
-        // It takes one run more to get to what's older than that.
-        let older = [raw, ("oldest", "", "fine, next from older"), ("older", "", "fine, next from raw"), ("total", "raw", "fine")];
-        assert_eq!(judged("", &older), "Harmless: This can get to oldest, older");
-        assert_eq!(judged("total", &older), "Caught");
-        // Nobody can say what's in a table that comes after it.
-        let around = [raw, ("sales", "raw", "fine, other from newest"), ("newest", "sales", "fine")];
-        assert_eq!(judged("", &around), "Harmless: This can get to newest");
-    }
-
-    /// What the load makes itself is there before anything can notice. That's no reason to doubt who did.
-    #[test]
-    fn nobody_is_in_time_for_what_the_load_does_itself() {
-        let (raw, clean, log) = (("raw", "", "broken"), ("clean", "raw", "broken"), ("log", "raw", "elsewhere, load"));
-        // A view always shows what's in its tables, also when a step doesn't get its turn.
-        for (name, parents, quiet, stopped) in [
-            ("total", "log", "elsewhere, load", "elsewhere, load"),
-            ("total", "log", "fine", "held"),
-            ("view", "log", "elsewhere", "elsewhere"),
-            ("view", "log sales", "fine", "held"),
-        ] {
-            assert_eq!(judged("clean", &[raw, clean, ("sales", "clean", "held"), log, (name, parents, stopped)]), "Caught", "{parents}");
-            let found = judged("", &[raw, ("sales", "raw", "fine"), log, (name, parents, quiet)]);
-            assert_eq!(found, format!("Harmless: This can get to {name}"));
-        }
-        // But whatever works with that later could have waited.
-        let (sales, total) = (("sales", "raw", "fine"), ("total", "log", "fine"));
-        for more in [vec![total], vec![("export", "log", "fine")], vec![total, ("view", "log total", "fine")]] {
-            let last = more.last().unwrap().0;
-            let found = judged("sales warns", &[vec![raw, sales, log], more].concat());
-            assert_eq!(found, format!("Caught: sales noticed this, but it can also get to {last}"));
-        }
-        // So can another step that brings something in.
-        let forecast = ("forecast", "raw", "elsewhere, other");
-        let found = judged("sales", &[raw, sales, log, forecast, ("view", "log forecast", "elsewhere")]);
-        assert_eq!(found, "Caught: sales noticed this, but it can also get to view");
-    }
-
-    /// The load can also count its rows, for example. When less comes in, that count is lower too.
-    #[test]
-    fn an_alarm_about_something_else_than_real_life_proves_nothing() {
-        let (raw, count) = (("raw", "", "broken"), ("count", "raw", "elsewhere, load"));
-        let report = |did| [raw, count, ("clean", "raw", "broken"), ("report", "clean count", did)];
-        let doubt = "would be different in real life. The notes say why.";
-        assert_eq!(judged("step report", &report("held")), format!("Caught: The step report noticed this, but count {doubt}"));
-        // Then what it left behind proves nothing either, but it's no secret when it got through somewhere else.
-        assert_eq!(judged("step report", &report("broken")), format!("TooLate: report: The step report noticed this, but count {doubt}"));
-        let sales = [report("broken").to_vec(), vec![("sales", "clean", "broken")]].concat();
-        assert_eq!(judged("step report", &sales), "TooLate: report sales");
-        // A view shows what it had already changed by then.
-        let half = [raw, count, ("report.total", "raw", "broken"), ("report.ratio", "count", "held"), ("view", "report.total", "broken")];
-        assert_eq!(judged("step report", &half), format!("TooLate: view: The step report noticed this, but count {doubt}"));
-        // Someone else noticed it as well, or the step doesn't work with that.
-        assert_eq!(judged("clean, step report", &report("held")), "Caught");
-        assert_eq!(judged("step sales", &[raw, count, ("total", "count", "held"), ("sales", "raw", "held")]), "Caught");
-        // A check on something that's made from it.
-        let total = [raw, count, ("total", "raw count", "broken"), ("last", "total", "held")];
-        assert_eq!(judged("total", &total), format!("Caught: total noticed this, but total {doubt}"));
-    }
-
-    /// This once took all the memory there was.
-    #[test]
-    fn a_table_can_have_very_many_columns() {
-        let conn = Connection::open_in_memory().unwrap();
-        let list: Vec<String> = (0..150).map(|i| format!("(range * {i} / 7)::DOUBLE AS c{i}")).collect();
-        let found = digest(&conn, &format!("(SELECT {} FROM range(10))", list.join(", ")), &BTreeSet::new()).unwrap();
-        assert_eq!((found.rows, found.columns.len(), found.links.len()), (10, 150, 150));
-    }
-
-    /// The minute can turn just before the last look at the good data.
-    #[test]
-    fn a_late_surprise_blames_nobody_else() {
-        let conn = Connection::open_in_memory().unwrap();
-        let round = |stamp: i32| {
-            let from = format!("(SELECT range AS id, range / 7 AS share, {stamp} AS stamp FROM range(50))");
-            let look = Look { built: true, digest: Some(digest(&conn, &from, &BTreeSet::new()).unwrap()), ..Look::default() };
-            Round { looks: [("a".to_string(), look)].into(), ..Round::default() }
-        };
-        let mut restless = Restless::default();
-        assert!(restless.learn(&round(1), &round(1)).is_empty());
-        assert_eq!(restless.learn(&round(1), &round(2)), ["a".to_string()].into());
-        assert_eq!(restless.columns("a"), ["stamp".to_string()].into());
-    }
-
-    #[test]
-    fn evidence_that_no_longer_holds_is_taken_back() {
-        let fate = |columns: &[&str], state| Fate {
-            state,
-            before: Some(1),
-            rows: Some(1),
-            columns: columns.iter().map(|c| c.to_string()).collect(),
-            readable: true,
-        };
-        let verdict = |outcome, a, b| Verdict { outcome, nodes: [("a".to_string(), a), ("b".to_string(), b)].into(), ..Verdict::nothing() };
-        let empty = || Rows { columns: Vec::new(), rows: Vec::new(), more: false };
-        let change = |node: &str| Change { node: node.into(), before: empty(), now: empty() };
-        let mut details = Details { sample: None, changes: vec![change("a"), change("b")], advice: Some(Advice::default()) };
-        let before = verdict(Outcome::Missed, fate(&["x"], State::Broken), fate(&["y"], State::Broken));
-        details.revise(&before, &verdict(Outcome::Missed, fate(&["x"], State::Broken), fate(&[], State::Clean)), &BTreeSet::new());
-        assert_eq!(details.changes.iter().map(|c| c.node.as_str()).collect::<Vec<_>>(), ["a"]);
-        assert!(details.advice.is_some());
-        details.revise(&before, &verdict(Outcome::Harmless, fate(&[], State::Clean), fate(&[], State::Clean)), &BTreeSet::new());
-        assert!(details.changes.is_empty() && details.advice.is_none());
-    }
-}
-
 /// What is different between two versions of a table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Difference {
@@ -1605,4 +1210,399 @@ fn yaml(node: &Node, column: &str, quoted: bool, test: &str) -> String {
     lines.push(format!("{indent}    data_tests:"));
     lines.push(format!("{indent}      - {test}"));
     lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{Maker, Profile, blank};
+
+    fn changed(before: &str, now: &str, restless: &[&str]) -> Option<Vec<String>> {
+        let conn = Connection::open_in_memory().unwrap();
+        let restless = Difference { columns: restless.iter().map(|c| c.to_string()).collect(), ..Difference::default() };
+        let look = |rows: &str| digest(&conn, &format!("(FROM (VALUES {rows}) t(id, amount, share, stamp))"), &restless.columns).unwrap();
+        Difference::between(&look(before), &look(now)).without(Some(&restless)).map(|d| d.columns.into_iter().collect())
+    }
+
+    #[test]
+    fn values_that_swap_places_are_noticed() {
+        // The rows changed, and nobody can say which of the columns did it.
+        let rows = Some(Vec::new());
+        let good = "(1, 10, 0.25::DOUBLE, 1), (2, 20, 0.75::DOUBLE, 1)";
+        assert_eq!(changed(good, good, &[]), None);
+        assert_eq!(changed(good, "(2, 20, 0.75::DOUBLE, 1), (1, 10, 0.25::DOUBLE, 1)", &[]), None);
+        // The last digit of a sum depends on the order in which it was added up.
+        assert_eq!(changed(good, "(1, 10, 0.25000000000000006::DOUBLE, 1), (2, 20, 0.75::DOUBLE, 1)", &[]), None);
+        assert_eq!(changed(good, "(1, 10, 0.75::DOUBLE, 1), (2, 20, 0.25::DOUBLE, 1)", &[]), rows);
+        assert_eq!(changed(good, "(1, 20, 0.25::DOUBLE, 1), (2, 10, 0.75::DOUBLE, 1)", &[]), rows);
+        assert_eq!(changed(good, "(1, 10, 0.25::DOUBLE, 1), (2, 20, 0.5::DOUBLE, 1)", &[]), Some(vec!["share".into()]));
+        // Also next to a column that's different every time.
+        let later = "(1, 10, 0.25::DOUBLE, 8), (2, 20, 0.75::DOUBLE, 9)";
+        assert_eq!(changed(good, later, &["stamp"]), None);
+        assert_eq!(changed(good, "(1, 20, 0.25::DOUBLE, 8), (2, 10, 0.75::DOUBLE, 9)", &["stamp"]), rows);
+        assert_eq!(changed(good, "(1, 10, 0.75::DOUBLE, 8), (2, 20, 0.25::DOUBLE, 9)", &["stamp"]), rows);
+        // Nothing and zero both add nothing to a sum.
+        let zero = "(1, 1, 0::DOUBLE, 1), (2, 1, NULL::DOUBLE, 1)";
+        assert_eq!(changed(zero, "(1, 1, NULL::DOUBLE, 1), (2, 1, 0::DOUBLE, 1)", &[]), rows);
+        // Nothing but fractions, very small and very large.
+        let small = "(1e-9::DOUBLE, 1e300::DOUBLE, 3::DOUBLE, 1::DOUBLE), (2e-9::DOUBLE, 2e300::DOUBLE, 3::DOUBLE, 1::DOUBLE)";
+        let swapped = "(1e-9::DOUBLE, 2e300::DOUBLE, 3::DOUBLE, 1::DOUBLE), (2e-9::DOUBLE, 1e300::DOUBLE, 3::DOUBLE, 1::DOUBLE)";
+        let close =
+            "(1.0000000000000002e-9::DOUBLE, 1e300::DOUBLE, 3::DOUBLE, 1::DOUBLE), (2e-9::DOUBLE, 2e300::DOUBLE, 3::DOUBLE, 1::DOUBLE)";
+        assert_eq!((changed(small, small, &[]), changed(small, close, &[]), changed(small, swapped, &[])), (None, None, rows.clone()));
+        // With a column in between that's always the same.
+        let apart = "(1::DOUBLE, 0::DOUBLE, 10::DOUBLE, 5::DOUBLE), (2::DOUBLE, 0::DOUBLE, 20::DOUBLE, 5::DOUBLE)";
+        let swapped = "(1::DOUBLE, 0::DOUBLE, 20::DOUBLE, 5::DOUBLE), (2::DOUBLE, 0::DOUBLE, 10::DOUBLE, 5::DOUBLE)";
+        assert_eq!(changed(apart, swapped, &[]), rows);
+        // Adds up to infinity.
+        let huge = "(1::DOUBLE, 1e308::DOUBLE, 1::DOUBLE, 'inf'::DOUBLE), (2::DOUBLE, 1.5e308::DOUBLE, 2::DOUBLE, NULL::DOUBLE)";
+        assert_eq!(
+            (changed(huge, huge, &[]), changed(huge, &huge.replace("1.5e308", "1.6e308"), &[])),
+            (None, Some(vec!["amount".into()]))
+        );
+        // A zero that isn't quite zero.
+        let zero = "(1::DOUBLE, 0::DOUBLE, 10::DOUBLE, 5::DOUBLE), (2::DOUBLE, 1::DOUBLE, 20::DOUBLE, 5::DOUBLE)";
+        assert_eq!(changed(zero, &zero.replace("0::DOUBLE, 10", "1e-16::DOUBLE, 10"), &[]), None);
+    }
+
+    #[test]
+    fn what_only_works_now_and_then_is_left_out() {
+        let digest = || digest(&Connection::open_in_memory().unwrap(), "(SELECT 1 AS id)", &BTreeSet::new()).ok();
+        let round = |built: bool| Round {
+            looks: [("a".to_string(), Look { built, digest: digest().filter(|_| built), ..Look::default() })].into(),
+            ..Round::default()
+        };
+        let mut control = round(true);
+        assert!(!control.also(round(true)) && control.counts("a") && control.counts("elsewhere"));
+        assert!(control.also(round(false)) && !control.counts("a"));
+        assert!(!control.also(round(false)));
+    }
+
+    #[test]
+    fn bad_luck_only_says_something_about_who_had_it() {
+        let round = |failed: &[&str]| {
+            let steps = ["silver", "marts"];
+            let turns = steps.iter().take_while(|step| !failed.contains(step)).count();
+            let digest = || digest(&Connection::open_in_memory().unwrap(), "(SELECT 1 AS id)", &BTreeSet::new()).ok();
+            let look = |i: usize| Look { built: i < turns, digest: digest(), ..Look::default() };
+            let alarm = |step: &&str| Alarm { node: step.to_string(), step: Some(step.to_string()), stops: true, ..Alarm::default() };
+            Round {
+                looks: steps.iter().enumerate().map(|(i, step)| (step.to_string(), look(i))).collect(),
+                alarms: failed.iter().map(alarm).collect(),
+                done: steps[..turns].iter().map(|step| step.to_string()).collect(),
+                ..Round::default()
+            }
+        };
+        let (mut control, mut last) = (round(&[]), round(&["silver"]));
+        assert_eq!(last.bad_luck(&control).unwrap().node, "silver");
+        last.fill_in(&control);
+        assert!(control.also(last));
+        assert!(control.counts("silver") && control.counts("marts") && control.done == ["marts".to_string()].into());
+        let fluke = |failed: &[&str]| round(failed).fluke(&control).map(|alarm| alarm.node.clone());
+        assert_eq!(
+            [fluke(&["silver"]), fluke(&["marts"]), fluke(&["silver", "marts"]), fluke(&[])],
+            [Some("silver".into()), None, None, None]
+        );
+    }
+
+    /// What comes of an attack when these machines did this: the name, what it's made from, and what it did. What's before a dot in
+    /// the name is the step that makes it. After what it did comes how it would get broken data as well: from the load, from
+    /// another step, or in the next run. That's from everything that it's made from, unless it says from what. `stopped` has
+    /// whatever went off.
+    fn verdict(stopped: &str, machines: &[(&str, &str, &str)]) -> Verdict {
+        let step_of = |name: &str| name.split('.').next().unwrap_or_default().to_string();
+        let nodes = machines.iter().map(|(name, parents, _)| {
+            let parents: Vec<String> = parents.split_whitespace().map(str::to_string).collect();
+            let maker = Maker { step: step_of(name), run: String::new(), takes: parents.clone(), old: Vec::new() };
+            let kind = match *name {
+                "export" => Kind::Step,
+                "view" => Kind::View,
+                _ => Kind::Table,
+            };
+            Node { parents, makers: vec![maker], ..blank(name.to_string(), name.to_string(), kind) }
+        });
+        let project = Project {
+            name: String::new(),
+            target: String::new(),
+            nodes: nodes.collect(),
+            notices: Vec::new(),
+            obstacles: Vec::new(),
+            tests: String::new(),
+            profile: Profile::default(),
+        };
+        let print = |rows: &str| digest(&Connection::open_in_memory().unwrap(), &format!("(FROM (VALUES {rows}) t(id))"), &BTreeSet::new());
+        let look = |rows: &str| Look { built: true, digest: print(rows).ok(), ..Look::default() };
+        let (mut control, mut round, mut restless) = (Round::default(), Round::default(), Restless::default());
+        round.live.insert("view".into());
+        for (name, parents, did) in machines {
+            let has = |word: &str| did.split(", ").any(|part| part == word);
+            let now = match did.split(", ").next().unwrap() {
+                _ if has("held") || has("elsewhere") => Look { held: true, ..Look::default() },
+                "fine" => look("(1)"),
+                "broken" => look("(2)"),
+                "varies" => look("(1), (1)"),
+                "slow" | "unread" => Look { digest: None, ..look("(1)") },
+                "never" => Look::default(),
+                other => panic!("{other}?"),
+            };
+            if has("varies") {
+                restless.0.insert(name.to_string(), Difference { rows: true, ..Difference::default() });
+            }
+            // Nobody can say what's in these when the data is good.
+            if !has("slow") && !has("elsewhere") {
+                control.looks.insert(name.to_string(), if has("never") { Look::default() } else { look("(1)") });
+            }
+            // This one only took too long this time.
+            if !has("unread") {
+                round.looks.insert(name.to_string(), now);
+            }
+            for part in did.split(", ") {
+                let (word, from) = part.split_once(" from ").unwrap_or((part, parents));
+                let Some((_, when)) =
+                    [("load", When::Load), ("other", When::Run), ("next", When::Next)].into_iter().find(|(w, _)| *w == word)
+                else {
+                    continue;
+                };
+                let ways = from.split_whitespace().map(|from| Way { when, step: word.into(), from: from.into() });
+                round.ways.insert(name.to_string(), ways.collect());
+            }
+        }
+        for name in stopped.split(", ").filter(|name| !name.is_empty()) {
+            let (name, stops) = name.strip_suffix(" warns").map_or((name, true), |name| (name, false));
+            let step = name.strip_prefix("step ").map(str::to_string);
+            let mine = |id: &str| step.as_ref().is_some_and(|step| step_of(id) == *step);
+            let node = machines.iter().map(|(id, ..)| *id).find(|id| mine(id)).unwrap_or(name).to_string();
+            let changed = machines.iter().filter(|(id, _, did)| mine(id) && *did == "broken").map(|(id, ..)| id.to_string()).collect();
+            control.done.extend(step.clone());
+            let check = step.is_none().then(|| "check".to_string());
+            round.alarms.push(Alarm { node, check, step, stops, changed, ..Alarm::default() });
+        }
+        judge(&project, "raw", &control, &restless, &round)
+    }
+
+    fn judged(stopped: &str, machines: &[(&str, &str, &str)]) -> String {
+        let verdict = verdict(stopped, machines);
+        let doubt = verdict
+            .doubt
+            .unwrap_or_default()
+            .replace(", where nobody can tell what it did. The notes say why.", "")
+            .replace("a check on ", "");
+        let said = [format!("{:?}", verdict.outcome), verdict.reached.join(" "), doubt];
+        said.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": ")
+    }
+
+    #[test]
+    fn people_can_look_at_something_in_between_as_well() {
+        let far = |stopped: &str, machines: &[(&str, &str, &str)]| verdict(stopped, machines).far.join(" ");
+        let (raw, clean) = (("raw", "", "broken"), ("clean", "raw", "broken"));
+        // Such as a table that a log is made from.
+        let log = |sales, view, log| [raw, clean, ("sales", "clean", sales), ("view", "clean", view), ("log", "sales view", log)];
+        assert_eq!(far("", &log("broken", "broken", "fine")), "sales view");
+        assert_eq!(far("", &log("fine", "fine", "fine")), "clean");
+        assert_eq!(far("", &log("broken", "broken", "broken")), "", "it's at the end of the line");
+        // Whoever noticed something has seen that one.
+        assert_eq!(far("clean", &log("held", "broken", "held")), "view");
+        for stopped in ["view warns", "clean warns, view warns"] {
+            assert_eq!(far(stopped, &log("fine", "broken", "fine")), "", "{stopped}");
+        }
+        assert_eq!(far("clean", &log("held", "held", "held")), "");
+        // But a step can stop halfway.
+        let half = |two| [raw, ("silver.one", "raw", "broken"), ("silver.two", "raw", two), ("total", "silver.one silver.two", "held")];
+        assert_eq!([far("step silver", &half("held")), far("silver.two", &half("broken"))], ["silver.one", ""]);
+        let shown = [raw, ("silver.one", "raw", "broken"), ("silver.two", "raw", "broken"), ("view", "silver.two", "broken")];
+        let shown = [&shown[..], &[("total", "silver.one view", "held")]].concat();
+        assert_eq!(far("step silver", &shown), "silver.one view");
+    }
+
+    #[test]
+    fn a_result_is_only_clear_when_the_end_of_the_line_is() {
+        let (raw, clean) = (("raw", "", "broken"), ("clean", "raw", "broken"));
+        // Nobody knows what's in a table that takes too long to read, only whether a step got to it.
+        let huge = |did, sales| [raw, ("huge", "raw", did), ("sales", "raw", sales)];
+        assert_eq!(judged("", &huge("slow", "fine")), "Harmless: This can get to huge");
+        assert_eq!(judged("sales", &huge("slow", "held")), "Caught: sales noticed this, but it can also get to huge");
+        assert_eq!(judged("sales", &huge("slow, held", "held")), "Caught");
+        assert_eq!(judged("", &huge("unread", "fine")), "Harmless: This can get to huge");
+        // It can also be the raw table that takes too long. When Postgres refuses the rows, nothing changes.
+        let export = |raw, rest| [("raw", "", raw), ("export", "raw", rest), ("sales", "raw", rest)];
+        for raw in ["slow", "unread"] {
+            assert_eq!(judged("", &export(raw, "fine")), "Harmless: This can get to export", "{raw}");
+        }
+        assert_eq!(judged("raw", &export("slow, held", "held")), "Caught");
+        // A step that stops with an error is how people write checks of their own.
+        assert_eq!(judged("export", &[raw, ("export", "raw", "held"), ("sales", "raw", "fine")]), "Caught");
+
+        // In the middle, it doesn't matter.
+        let line = |total| [raw, clean, ("some", "clean", "varies"), ("huge", "some", "slow"), ("total", "huge", total)];
+        assert_eq!([judged("", &line("fine")), judged("", &line("broken"))], ["Harmless", "Missed: total"]);
+        assert_eq!(judged("total", &line("held")), "Caught");
+        // But the line can also end there.
+        assert_eq!(judged("", &line("fine")[..4]), "Missed: clean");
+        assert_eq!(judged("", &[raw, ("some", "raw", "varies"), ("huge", "some", "slow")]), "Harmless: This can get to huge");
+        // What never works stays the way it is.
+        assert_eq!(
+            [judged("", &[raw, clean, ("dead", "clean", "never")]), judged("clean", &[raw, clean, ("dead", "clean", "never")])],
+            ["Harmless", "Caught"]
+        );
+        // Whatever it is, it's fine when it didn't get its turn.
+        for last in ["held", "slow, held", "varies, held", "elsewhere"] {
+            assert_eq!(judged("clean", &[raw, clean, ("last", "clean", last)]), "Caught", "{last}");
+        }
+    }
+
+    /// Not every step runs in a trial. What the others make would get broken data in real life.
+    #[test]
+    fn what_is_not_in_the_trial_proves_nothing() {
+        let (raw, clean, forecast) = (("raw", "", "broken"), ("clean", "raw", "broken"), ("forecast", "clean", "elsewhere, other"));
+        assert_eq!(judged("", &[raw, clean, forecast]), "Missed: clean");
+        let direct = |sales| [raw, ("forecast", "raw", "elsewhere, other"), ("sales", "raw", sales)];
+        assert_eq!(judged("", &direct("fine")), "Harmless: This can get to forecast");
+        assert_eq!(judged("sales", &direct("held")), "Caught: sales noticed this, but it can also get to forecast");
+        // The attack doesn't get as far as the forecast.
+        assert_eq!(judged("", &[raw, ("clean", "raw", "fine"), forecast]), "Harmless");
+
+        // The same goes for what's made from it, also when that gets broken data in another way.
+        for parents in ["forecast", "clean forecast"] {
+            let total = |did| [raw, clean, ("sales", "clean", "fine"), forecast, ("total", parents, did), ("last", "total", did)];
+            assert_eq!(judged("", &total("fine")), "Harmless: This can get to last", "{parents}");
+            assert_eq!(judged("", &total("broken")), "Missed: last", "{parents}");
+            assert_eq!(judged("clean", &total("held")), "Caught", "{parents}");
+        }
+
+        // A view shows what's in its tables, also when nothing about it changes here.
+        for did in ["fine", "held"] {
+            let view = [raw, ("forecast", "raw", "elsewhere, other"), ("view", "forecast", did)];
+            assert_eq!(judged("", &view), "Harmless: This can get to view", "{did}");
+        }
+
+        // Two steps can work on one table, and only one of them is in the trial.
+        for did in ["fine", "held", "varies", "slow", "unread"] {
+            for way in ["load", "other", "next"] {
+                let both = &*format!("{did}, {way}");
+                assert_eq!(judged("", &[raw, clean, ("both", "raw", both)]), "Missed: clean", "{both}");
+                assert_eq!(judged("", &[raw, ("both", "raw", both)]), "Harmless: This can get to both", "{both}");
+                // Nobody can keep the load from what it does itself, and there's still time before the next run.
+                let sure = ["fine", "held"].contains(&did) && way != "other";
+                let wanted = if sure { "Caught" } else { "Caught: clean noticed this, but it can also get to both" };
+                assert_eq!(judged("clean", &[raw, clean, ("sales", "clean", "held"), ("both", "raw", both)]), wanted, "{both}");
+            }
+        }
+        assert_eq!(judged("", &[raw, ("both", "raw", "broken, other")]), "Missed: both");
+        // Nothing gets there from what stayed the same.
+        let same = ("same", "raw", "fine");
+        assert_eq!(judged("", &[raw, same, ("both", "same", "fine, other"), ("last", "both", "fine")]), "Harmless");
+        for (way, wanted) in [("other from same", "Harmless"), ("other from raw", "Harmless: This can get to both")] {
+            assert_eq!(judged("", &[raw, same, ("both", "raw same", &format!("fine, {way}"))]), wanted, "{way}");
+        }
+        // A step can also look up how far it got the last time, in a table that comes after it. That only matters in the next
+        // run, and only when this one left broken data there.
+        let far = |newest| [raw, ("sales", "raw", "fine, next from newest"), ("newest", "sales", newest), ("total", "sales", "fine")];
+        for (newest, wanted) in [("fine", "Harmless"), ("varies", "Harmless"), ("broken", "Missed: newest")] {
+            assert_eq!(judged("", &far(newest)), wanted, "{newest}");
+        }
+        let far = [raw, ("sales", "raw", "fine, next from newest"), ("newest", "raw", "broken"), ("total", "newest", "fine")];
+        assert_eq!(judged("", &far), "Harmless: This can get to sales");
+        // It takes one run more to get to what's older than that.
+        let older = [raw, ("oldest", "", "fine, next from older"), ("older", "", "fine, next from raw"), ("total", "raw", "fine")];
+        assert_eq!(judged("", &older), "Harmless: This can get to oldest, older");
+        assert_eq!(judged("total", &older), "Caught");
+        // Nobody can say what's in a table that comes after it.
+        let around = [raw, ("sales", "raw", "fine, other from newest"), ("newest", "sales", "fine")];
+        assert_eq!(judged("", &around), "Harmless: This can get to newest");
+    }
+
+    /// What the load makes itself is there before anything can notice. That's no reason to doubt who did.
+    #[test]
+    fn nobody_is_in_time_for_what_the_load_does_itself() {
+        let (raw, clean, log) = (("raw", "", "broken"), ("clean", "raw", "broken"), ("log", "raw", "elsewhere, load"));
+        // A view always shows what's in its tables, also when a step doesn't get its turn.
+        for (name, parents, quiet, stopped) in [
+            ("total", "log", "elsewhere, load", "elsewhere, load"),
+            ("total", "log", "fine", "held"),
+            ("view", "log", "elsewhere", "elsewhere"),
+            ("view", "log sales", "fine", "held"),
+        ] {
+            assert_eq!(judged("clean", &[raw, clean, ("sales", "clean", "held"), log, (name, parents, stopped)]), "Caught", "{parents}");
+            let found = judged("", &[raw, ("sales", "raw", "fine"), log, (name, parents, quiet)]);
+            assert_eq!(found, format!("Harmless: This can get to {name}"));
+        }
+        // But whatever works with that later could have waited.
+        let (sales, total) = (("sales", "raw", "fine"), ("total", "log", "fine"));
+        for more in [vec![total], vec![("export", "log", "fine")], vec![total, ("view", "log total", "fine")]] {
+            let last = more.last().unwrap().0;
+            let found = judged("sales warns", &[vec![raw, sales, log], more].concat());
+            assert_eq!(found, format!("Caught: sales noticed this, but it can also get to {last}"));
+        }
+        // So can another step that brings something in.
+        let forecast = ("forecast", "raw", "elsewhere, other");
+        let found = judged("sales", &[raw, sales, log, forecast, ("view", "log forecast", "elsewhere")]);
+        assert_eq!(found, "Caught: sales noticed this, but it can also get to view");
+    }
+
+    /// The load can also count its rows, for example. When less comes in, that count is lower too.
+    #[test]
+    fn an_alarm_about_something_else_than_real_life_proves_nothing() {
+        let (raw, count) = (("raw", "", "broken"), ("count", "raw", "elsewhere, load"));
+        let report = |did| [raw, count, ("clean", "raw", "broken"), ("report", "clean count", did)];
+        let doubt = "would be different in real life. The notes say why.";
+        assert_eq!(judged("step report", &report("held")), format!("Caught: The step report noticed this, but count {doubt}"));
+        // Then what it left behind proves nothing either, but it's no secret when it got through somewhere else.
+        assert_eq!(judged("step report", &report("broken")), format!("TooLate: report: The step report noticed this, but count {doubt}"));
+        let sales = [report("broken").to_vec(), vec![("sales", "clean", "broken")]].concat();
+        assert_eq!(judged("step report", &sales), "TooLate: report sales");
+        // A view shows what it had already changed by then.
+        let half = [raw, count, ("report.total", "raw", "broken"), ("report.ratio", "count", "held"), ("view", "report.total", "broken")];
+        assert_eq!(judged("step report", &half), format!("TooLate: view: The step report noticed this, but count {doubt}"));
+        // Someone else noticed it as well, or the step doesn't work with that.
+        assert_eq!(judged("clean, step report", &report("held")), "Caught");
+        assert_eq!(judged("step sales", &[raw, count, ("total", "count", "held"), ("sales", "raw", "held")]), "Caught");
+        // A check on something that's made from it.
+        let total = [raw, count, ("total", "raw count", "broken"), ("last", "total", "held")];
+        assert_eq!(judged("total", &total), format!("Caught: total noticed this, but total {doubt}"));
+    }
+
+    /// This once took all the memory there was.
+    #[test]
+    fn a_table_can_have_very_many_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        let list: Vec<String> = (0..150).map(|i| format!("(range * {i} / 7)::DOUBLE AS c{i}")).collect();
+        let found = digest(&conn, &format!("(SELECT {} FROM range(10))", list.join(", ")), &BTreeSet::new()).unwrap();
+        assert_eq!((found.rows, found.columns.len(), found.links.len()), (10, 150, 150));
+    }
+
+    /// The minute can turn just before the last look at the good data.
+    #[test]
+    fn a_late_surprise_blames_nobody_else() {
+        let conn = Connection::open_in_memory().unwrap();
+        let round = |stamp: i32| {
+            let from = format!("(SELECT range AS id, range / 7 AS share, {stamp} AS stamp FROM range(50))");
+            let look = Look { built: true, digest: Some(digest(&conn, &from, &BTreeSet::new()).unwrap()), ..Look::default() };
+            Round { looks: [("a".to_string(), look)].into(), ..Round::default() }
+        };
+        let mut restless = Restless::default();
+        assert!(restless.learn(&round(1), &round(1)).is_empty());
+        assert_eq!(restless.learn(&round(1), &round(2)), ["a".to_string()].into());
+        assert_eq!(restless.columns("a"), ["stamp".to_string()].into());
+    }
+
+    #[test]
+    fn evidence_that_no_longer_holds_is_taken_back() {
+        let fate = |columns: &[&str], state| Fate {
+            state,
+            before: Some(1),
+            rows: Some(1),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            readable: true,
+        };
+        let verdict = |outcome, a, b| Verdict { outcome, nodes: [("a".to_string(), a), ("b".to_string(), b)].into(), ..Verdict::nothing() };
+        let empty = || Rows { columns: Vec::new(), rows: Vec::new(), more: false };
+        let change = |node: &str| Change { node: node.into(), before: empty(), now: empty() };
+        let mut details = Details { sample: None, changes: vec![change("a"), change("b")], advice: Some(Advice::default()) };
+        let before = verdict(Outcome::Missed, fate(&["x"], State::Broken), fate(&["y"], State::Broken));
+        details.revise(&before, &verdict(Outcome::Missed, fate(&["x"], State::Broken), fate(&[], State::Clean)), &BTreeSet::new());
+        assert_eq!(details.changes.iter().map(|c| c.node.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(details.advice.is_some());
+        details.revise(&before, &verdict(Outcome::Harmless, fate(&[], State::Clean), fate(&[], State::Clean)), &BTreeSet::new());
+        assert!(details.changes.is_empty() && details.advice.is_none());
+    }
 }
