@@ -2,7 +2,7 @@
 import { api, type Entry, type Pad, type Project, type ProjectNode, type Release, type Run, type Target, type Wish } from "../api";
 import { count } from "../flow";
 import { isDbtOnPostgres, isOwnCode } from "../health";
-import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, STAGE_TEXT, summary, waitingText, working } from "../launch";
+import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, STAGE_TEXT, summary, targetRecipe, waitingText, working } from "../launch";
 import { cargoParts, examplesOf, type Examples } from "./cargo";
 import { h } from "./dom";
 import { note, recipe, swap } from "./parts";
@@ -238,7 +238,6 @@ export class LaunchPanel {
   private departures(): HTMLElement[] {
     const { project, busy } = this.view;
     if (typeof this.targets === "string") return [note(this.targets)];
-    if (project && isDbtOnPostgres(project)) return [note("Gremlin can't deploy a dbt project on Postgres yet.")];
     const others = this.targets.filter((target) => !target.usual);
     const parts: HTMLElement[] = [];
     if (this.targets.length) {
@@ -246,12 +245,11 @@ export class LaunchPanel {
         h("button", { class: "target", "aria-pressed": String(target.name === this.chosen), disabled: target.problem !== null, onclick: () => this.choose(target.name) },
           h("strong", {}, target.name), h("small", {}, target.problem ?? `${target.file}${target.usual ? ", the one you build in now" : ""}`)))));
     }
-    if (!others.length) {
-      const name = (project?.name ?? "my_project").replace(/[^A-Za-z0-9_]/g, "_");
+    if (!others.length && project) {
+      const { code, where } = targetRecipe(project);
       parts.push(
         note(`${this.targets.length ? "This project only has the target you build in now." : "This project has no target yet."} Production needs one of its own, so you can try things without anybody noticing.`),
-        this.ownCode ? recipe("targets:\n  prod: PROD_DB", "Add this to gremlin.yml, with the name of the setting that leads to production")
-          : recipe(`    prod:\n      type: duckdb\n      path: ${name}_prod.duckdb`, "Add this under \"outputs\" in profiles.yml, and come back"),
+        recipe(code, where),
       );
     }
     const target = this.targets.find((other) => other.name === this.chosen && !other.problem);
@@ -278,7 +276,8 @@ export class LaunchPanel {
           h("h3", {}, "New data, every day"),
           note(`This builds the version that's live with today's raw data. It puts that in ${target.name} if every check passes, and never asks anything.`),
           recipe(`gremlin refresh --target ${shellWord(target.name)}`, `Let a scheduler like cron run this in the project folder${target.name.includes("%") ? ". To cron, % means something else, so write \\% there" : ""}`),
-        ] : []));
+          project && isDbtOnPostgres(project) ? note("A scheduler doesn't know the virtual environment that dbt is in. Give it GREMLIN_DBT, with the whole path to dbt.") : null,
+        ].filter((part) => part !== null) : []));
     }
     return parts;
   }

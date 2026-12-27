@@ -209,6 +209,9 @@ pub struct Stage {
     /// The word in that database.
     pub word: String,
     pub memory: Memory,
+    /// What dbt just said about the project, because asking it again takes a while, and the settings that it said that with. None for
+    /// someone's own code.
+    pub pipeline: Option<(Pipeline, Settings)>,
 }
 
 /// A step that's about to run.
@@ -251,9 +254,15 @@ struct Act {
 }
 
 impl Runner {
+    /// The settings as they are at this moment. dbt only knows what Gremlin tells it, so a release of its project goes on with those that
+    /// it started with. Otherwise it could become another one than Gremlin looked at.
+    fn settings(&self, setup: &Setup) -> Settings {
+        if self.release && setup.pipeline.dbt.is_some() { setup.settings.clone() } else { setup.settings.again(&self.root) }
+    }
+
     /// The pipeline with the files and the settings as they are at this moment. What the steps are told to do stays the same.
     fn now(&self, setup: &Setup) -> Setup {
-        let (mut pipeline, settings) = (setup.pipeline.clone(), setup.settings.again(&self.root));
+        let (mut pipeline, settings) = (setup.pipeline.clone(), self.settings(setup));
         pipeline.look(&mut lock(&self.library));
         let notebook = lock(&self.notebook);
         pipeline.compare(&self.root, &notebook.traces, &notebook.files);
@@ -279,7 +288,7 @@ impl Runner {
                 Ok(wrong) => (None, None, wrong),
                 Err(why) => (Some(format!("{why:#}")), None, BTreeMap::new()),
             },
-            Work::Dbt => match now.build(&self.root, step, place, turn) {
+            Work::Dbt => match now.build(step, place, turn) {
                 Ok(outcomes) => (None, Some(outcomes), BTreeMap::new()),
                 Err(why) => (Some(format!("{why:#}")), None, BTreeMap::new()),
             },
@@ -292,7 +301,7 @@ impl Runner {
         if let Some(outcomes) = outcomes {
             // It read the project again, and someone can have saved a file since the last time.
             let around = now.pipeline.surroundings(step, &now.settings, place.0, place.1);
-            let read = now.pipeline.dbt.as_ref().context("This isn't a dbt project")?.after(&self.root, &own.name, &around)?;
+            let read = now.pipeline.dbt.as_ref().context("This isn't a dbt project")?.after(&own.name, &around)?;
             let chosen = |node: &Node| dbt::is_hook(node) || turn.order.only.as_ref().is_none_or(|only| only.contains(&node.id));
             report = Report::of(&read.manifest, &outcomes, chosen);
             now.pipeline.adopt(read);
@@ -347,10 +356,10 @@ impl Setup {
     }
 
     /// Lets dbt build. The answer has what came of everything.
-    fn build(&self, root: &Path, step: &Step, (server, database): (&Address, &str), turn: &Turn) -> Result<Vec<Outcome>> {
+    fn build(&self, step: &Step, (server, database): (&Address, &str), turn: &Turn) -> Result<Vec<Outcome>> {
         let dbt = self.pipeline.dbt.as_ref().context("This isn't a dbt project")?;
         let around = self.pipeline.surroundings(step, &self.settings, server, database);
-        dbt.run(root, around, (database, turn.order), (turn.output, turn.shift, turn.limit), turn.tell)
+        dbt.run(around, (database, turn.order), (turn.output, turn.shift, turn.limit), turn.tell)
     }
 
     /// Runs the command. The answer says what went wrong, if anything did.
@@ -628,10 +637,13 @@ impl Runner {
 
     /// Builds a pipeline next to production. The project is a copy, and so is what's in the database already.
     pub fn for_release(stage: Stage, shifts: Shifts, events: Events) -> Result<Self> {
-        let Stage { root, folder, own, word, memory } = stage;
+        let Stage { root, folder, own, word, memory, pipeline } = stage;
         let mut library = Library::new(&root);
-        let settings = Settings::read(&root);
-        let mut pipeline = Pipeline::read(&root, &settings, &mut library, None)?;
+        let read = || {
+            let settings = Settings::read(&root);
+            Ok((Pipeline::load(&root, &settings, &mut library)?, settings))
+        };
+        let (mut pipeline, settings) = pipeline.map_or_else(read, anyhow::Ok)?;
         pipeline.compare(&root, &memory.traces, &memory.files);
         let mut notebook = Notebook { word, files: memory.files, ..Notebook::default() };
         // What's done already doesn't run again. What the others did the last time says what they usually make.
@@ -677,15 +689,17 @@ impl Runner {
     }
 
     /// Every step of a release: also what brings data in, because that's what the next run does. With `only_once`, just the
-    /// ones that a new database starts with.
-    pub fn plan_in(&self, shift: Arc<Shift>, only_once: bool) -> Result<Plan> {
+    /// ones that a new database starts with. The raw data of a dbt project is production's own, so that's there already. `anew`
+    /// lets dbt build incremental tables from scratch.
+    pub fn plan_in(&self, shift: Arc<Shift>, only_once: bool, anew: bool) -> Result<Plan> {
         let setup = self.setup();
         let (steps, _) = {
             let notebook = lock(&self.notebook);
-            select(&setup.pipeline, &self.project(), &notebook.traces, (&RunRequest { load: true, ..RunRequest::default() }, false), true)?
+            let request = RunRequest { load: setup.pipeline.dbt.is_none(), ..RunRequest::default() };
+            select(&setup.pipeline, &self.project(), &notebook.traces, (&request, false), true)?
         };
         let steps = steps.into_iter().filter(|i| !only_once || setup.pipeline.steps[*i].once).collect();
-        let order = Order::default();
+        let order = Order { anew, ..Order::default() };
         Ok(Plan { setup, steps, fresh: false, whole: !only_once, order, before: self.states(), doubted: Mutex::default(), shift })
     }
 
@@ -704,6 +718,14 @@ impl Runner {
 
     fn setup(&self) -> Arc<Setup> {
         lock(&self.setup).clone()
+    }
+
+    /// The pipeline the way it's written now. A version that's being released stays where it is, and only the settings can change.
+    fn reread(&self, settings: &Settings, last: &Pipeline) -> Result<Pipeline> {
+        match &last.dbt {
+            Some(dbt) if self.release => Pipeline::of_dbt(dbt.seat.clone(), settings, Some(dbt)),
+            _ => Pipeline::read(&self.root, settings, &mut lock(&self.library), Some(last)),
+        }
     }
 
     /// Looks at the files again. Only while nothing is running.
@@ -873,6 +895,11 @@ impl Runner {
         let mut crew = Crew::new(own)?;
         // From a Gremlin that was cut short.
         own.evict(&mut crew.clients[0])?;
+        // Production's raw data is there before dbt begins.
+        let in_dbt = setup.pipeline.dbt.as_ref().filter(|_| self.release);
+        if in_dbt.is_some() {
+            self.settle(plan, &mut crew);
+        }
         let mut blocked: Option<String> = None;
         let mut todo = plan.steps.clone();
         if plan.whole {
@@ -920,7 +947,21 @@ impl Runner {
             // Nothing else is coming. Whatever these were waiting for isn't there.
             self.check(plan, &mut crew, &[], old, true);
         }
+        if let Some(dbt) = in_dbt.filter(|_| !plan.shift.cancelled()) {
+            self.miss(dbt);
+        }
         Ok(())
+    }
+
+    /// Says which raw tables of a dbt project production doesn't have. A hook could still have made them.
+    fn miss(&self, dbt: &Dbt) {
+        let (project, catalog) = (self.project(), lock(&self.catalog).clone());
+        for node in project.nodes.iter().filter(|node| node.kind == Kind::Source && node.error.is_none() && !node.makers.is_empty()) {
+            if let Some(name) = name_of(node).filter(|name| !catalog.contains_key(name)) {
+                let why = format!("There's no {name} in {}.", dbt.origin());
+                self.update(&node.id, |s| (s.status, s.message, s.tried) = (Status::Error, Some(why), node.fingerprint.clone()));
+            }
+        }
     }
 
     /// What no step touched is there as well, and it goes out with the rest. So it's checked like everything else.
@@ -1458,7 +1499,7 @@ impl Factory for Runner {
         let setup = self.setup();
         let files = setup.pipeline.steps.iter().flat_map(|step| &step.files).map(|file| self.root.join(&file.path));
         // dbt also reads who to be from somewhere else, and packages that someone installs aren't in the project.
-        let dbt = setup.pipeline.dbt.as_ref().map(|_| [profile_file(&self.root), Some(self.root.join("dbt_packages"))]);
+        let dbt = setup.pipeline.dbt.as_ref().map(|dbt| [profile_file(&self.root), Some(dbt.packages())]);
         files.chain([self.root.join(".env")]).chain(dbt.into_iter().flatten().flatten()).collect()
     }
 }

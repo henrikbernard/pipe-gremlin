@@ -3,12 +3,14 @@
 // Not every test file uses all of this.
 #![allow(dead_code)]
 
+pub mod dock;
+
 use std::{
     collections::BTreeMap,
     env, fs,
     path::Path,
     process::Command,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -61,6 +63,29 @@ fn server() -> Option<String> {
         eprintln!("Skipped: GREMLIN_TEST_DB isn't set. \"make check\" does that.");
     }
     server
+}
+
+/// The dbt for the tests, if there is one. It comes from GREMLIN_TEST_DBT, from engine/target/dbt or from the PATH.
+pub fn dbt() -> Option<&'static str> {
+    static FOUND: OnceLock<Option<String>> = OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let near = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/dbt/bin/dbt");
+        let near = near.exists().then(|| near.to_string_lossy().into_owned());
+        let program = env::var("GREMLIN_TEST_DBT").ok().or(near).unwrap_or_else(|| "dbt".into());
+        let works = Command::new(&program).arg("--version").output().is_ok_and(|out| {
+            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            out.status.success() && said.contains("postgres")
+        });
+        if !works {
+            assert!(env::var_os("CI").is_none(), "CI has to try the real dbt");
+            eprintln!("Skipped: there's no dbt with dbt-postgres. GREMLIN_TEST_DBT can say where it is.");
+            return None;
+        }
+        // Safety: every test here waits for this before it does anything else, so nothing else looks at the settings meanwhile.
+        unsafe { env::set_var("GREMLIN_DBT", &program) };
+        Some(program)
+    });
+    found.as_deref()
 }
 
 /// A project in a folder of its own, and the databases that belong to it.

@@ -138,14 +138,15 @@ Good to know:
 
 ### What it needs
 
-- A login for the target that owns the tables that change, and that may make schemas in that database. Gremlin says what's missing before you confirm, with the command that gives it.
+- A login for the target that owns the tables that change, can read what your steps read, and may make schemas in that database. Gremlin says what's missing before you confirm, with the command that gives it.
+- The right to read what's behind a view, but only when that matters. If someone else made a view on a table that the login can't read, the copy gets the rows of that view. Those rows don't follow what your steps do. So a release stops when they read the view and also change something that it shows. With a materialized view that's no problem, because its rows only change when someone refreshes it. If your own steps made a materialized view on such a table, it has no rows in the copy, because Postgres can only fill it from that table. So a release stops when something reads it or gives it another shape, such as an index. Otherwise it keeps its rows in production.
 - Postgres 15 or newer on both sides. The best rehearsal is on the same version as production.
 - Time and room. The copy has the rows of every table that your code mentions. Other tables are in it without rows. When it turns out that a step reads one of those, Gremlin starts over with it.
 
 ### What stops a release
 
 - A step or a check that fails. Every check runs, also on tables that no step changed that day.
-- **A view of someone else that would break.** Views that other people made on your tables keep working and keep their rights, also when a step drops the table with `CASCADE`. If one uses a column that goes away, the release stops and says which view that is. The same goes for anything else that hangs on a table that has to make way, such as a function that returns its rows.
+- **A view of someone else that would break.** Views that other people made on your tables keep working and keep their rights, also when a step drops the table with `CASCADE`. If one uses a column that goes away, the release stops and says which view that is. When a table gets another shape, such as a new column, the views on it have to be made again. Only whoever owns a view can do that, so Gremlin says it before you confirm when your login can't. The same goes for anything else that hangs on a table that has to make way, such as a function that returns its rows.
 - Something that Gremlin can't move exactly, when it changes: a table in partitions or with parents, one with rules for who sees which rows, or a type that gets other values. If your steps leave it alone, it's no problem.
 - A release that couldn't be undone. Gremlin tries the swap and the undo first, on a copy of production without rows.
 - Production changed between the rehearsal and the confirmation, or your files did. When another program has a table open that has to make way, Gremlin says which one and waits, for ten minutes at most.
@@ -159,12 +160,14 @@ It doesn't take back what a step with `only: release` did, a schema, type or fun
 ### Good to know
 
 - **Rights that your steps give or take away go along,** such as `GRANT SELECT`. Only when the Postgres in `build_on` doesn't know who someone is, Gremlin can't see that they lost something. `ALTER DEFAULT PRIVILEGES` doesn't go along. Tables that are made again keep the rights that people have in production. When a new table can't be read by someone who can read everything around it, Gremlin says so.
+- **Comments on tables, views, columns and functions go along,** also when nothing else about them changes. A comment on a schema that's already there, a key or an index doesn't.
 - **Files that your steps write,** such as a list of what was loaded, are written in a copy of the project. They get to the project itself when the release goes out. Hidden files and `.env` aren't copied: there, your steps work with the real ones. The same goes for files over 50 MB, and for what comes after the first gigabyte or 20,000 files, unless the disk can copy those in an instant, as Btrfs and XFS do. If a step writes in the real one, Gremlin says so. If it throws one away, that only happens when the release goes out. A folder with more than 200,000 files is always the real one, and Gremlin says that too. A file that your steps write is no part of a version, also when there's code in it.
 - **What belongs to a version** is every file that git knows and code that it doesn't know yet, or without git all the code. Gremlin keeps that for every deploy, without `.env`.
 - **A table that gets a new time in every row,** such as `_loaded_at`, changes as a whole every day. That takes longer, and the last three versions of all its rows stay in production for an undo.
 - **A materialized view of someone else** on a table that gets another shape is made again, with the rows that its query gives then. Gremlin says so before you confirm.
 - **Keys and indexes can keep their old name.** When only the name is different, the table stays as it is.
 - **What's gone after the rehearsal isn't always gone in production.** When a step makes a table or a schema again with `CASCADE`, whatever needs it or is in it goes along. Tables, views and functions that this pipeline didn't make stay in production, and Gremlin says which ones.
+- **Some hints need messages in English.** If the Postgres in `build_on` writes them in another language (`lc_messages`), a release stops just the same, but Gremlin can't always say which right or role is missing.
 - **A step with `once` that you change** doesn't run again in production. When it makes a table with more columns now, Gremlin says how to add them.
 
 ## How Gremlin knows what a step does

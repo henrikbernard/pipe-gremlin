@@ -1,4 +1,5 @@
-//! A release of a pipeline of someone's own code: its steps run on a copy of production, and what comes out goes there.
+//! A release of a pipeline on Postgres: its steps run on a copy of production, and what comes out goes there. That's someone's own
+//! code, or a dbt project. `dbt.rs` has what's different about that one.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,12 +15,16 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    After, Cargo, Cast, Change, DETAILS, Line, NO_TARGETS, Pad, Release, Room, Stage, State, Wish, commit_of, files, files::Bench,
+    After, Cargo, Cast, Change, DETAILS, Line, NO_TARGETS, Pad, Release, Room, Stage, State, Wish, commit_of,
+    dbt::{self, Ways},
+    files,
+    files::Bench,
     findings, new_id, now, shell_word, some,
 };
 use crate::{
     attack::{self, postgres::digest},
     blueprint::{self, Blueprint, Count, Guarded, HASHES, Item, Leaning, Link, Print, Right, Routine, Table, View, make_all, plainly},
+    dbt::{Dbt, SOURCES, Seat},
     files::{Library, is_code},
     floor::{RaidRequest, Shift, Status},
     jinja::quote_ident,
@@ -30,7 +35,7 @@ use crate::{
         postgres::{Goal, Load, Seen, Source, Swap, change, journal, place, record, trusted, undo, undo_in},
         standing,
     },
-    project::{Kind, Node, Output, Project},
+    project::{Kind, Node, Output, Project, Site},
     runner::{Memory, Runner, Stage as Floor, base_name},
     warehouse::{Column, Rows, lock},
 };
@@ -44,6 +49,9 @@ struct Local {
     /// The files that the steps write themselves.
     written: BTreeSet<String>,
     memory: Memory,
+    /// For a dbt project: how it went about its work.
+    #[serde(default)]
+    ways: Option<Ways>,
 }
 
 const LOCAL: &str = "release.json";
@@ -69,7 +77,7 @@ impl Drop for Places {
     }
 }
 
-/// What a release of someone's own code needs, besides what every release has.
+/// What a release of a pipeline on Postgres needs, besides what every release has.
 pub(super) struct Rehearsal {
     pub runner: Arc<Runner>,
     pipeline: Pipeline,
@@ -79,6 +87,8 @@ pub(super) struct Rehearsal {
     /// The files of this version, and what stands for them.
     code: OnceLock<(BTreeSet<PathBuf>, String)>,
     plan: OnceLock<Plan>,
+    /// How dbt goes about its work. None for someone's own code.
+    ways: Option<Ways>,
     // The last one, because everything else has to let go first.
     _places: Places,
 }
@@ -113,6 +123,8 @@ struct Order {
     earlier: Option<Entry>,
     memory: Memory,
     git_commit: Option<String>,
+    /// For a refresh: what's known about the last time that this version went out.
+    before: Option<Local>,
 }
 
 /// Everything there is in production, as it was at one moment.
@@ -125,6 +137,18 @@ struct There {
     habits: Habits,
     version: i32,
     login: String,
+}
+
+impl There {
+    /// Everything that the query of this view looks at, also through other views. It ends at one that has rows of its own.
+    fn behind<'a>(&'a self, view: &'a Name, has_rows: impl Fn(&Name) -> bool) -> BTreeSet<&'a Name> {
+        let (mut all, mut left) = (BTreeSet::new(), vec![view]);
+        while let Some(of) = left.pop() {
+            let new = self.shows.get(of).into_iter().flatten().filter(|name| all.insert(*name));
+            left.extend(new.filter(|name| !has_rows(name)));
+        }
+        all
+    }
 }
 
 fn version_of(client: &mut Client) -> Result<i32> {
@@ -144,17 +168,29 @@ fn pick(pipeline: &Pipeline, settings: &Settings, target: &str) -> Result<Addres
 }
 
 fn read_pipeline(folder: &Path, settings: &Settings) -> Result<Pipeline> {
-    if !folder.join(pipeline::FILE).is_file() {
-        bail!("Gremlin can't deploy a dbt project on Postgres yet. \"gremlin run\" and the world do work.");
-    }
     Pipeline::load(folder, settings, &mut Library::new(folder))
 }
 
-pub(super) fn targets(root: &Path) -> Result<Vec<Output>> {
-    if !root.join(pipeline::FILE).is_file() {
-        return Project::outputs(root);
+/// What the version of the project in `files` is called, and where this target leads from there.
+fn lead(root: &Path, files: &Path, settings: &Settings, target: &str) -> Result<(String, Address)> {
+    if dbt::is_it(files) {
+        return Ok((Project::name(files)?, dbt::pick(root, files, settings, target)?));
     }
+    let pipeline = read_pipeline(files, settings)?;
+    let address = pick(&pipeline, settings, target)?;
+    Ok((pipeline.name, address))
+}
+
+/// Who does the work, in a sentence: "The steps throw", or "dbt throws".
+fn does(in_dbt: bool, what: &str) -> String {
+    if in_dbt { format!("dbt {what}s") } else { format!("The steps {what}") }
+}
+
+pub(super) fn targets(root: &Path) -> Result<Vec<Output>> {
     let settings = Settings::read(root);
+    if dbt::is_it(root) {
+        return dbt::targets(root, root, &settings);
+    }
     let pipeline = read_pipeline(root, &settings)?;
     let outputs = pipeline.targets.iter().map(|(name, slot)| {
         let (file, problem) = match slot.address(&settings) {
@@ -176,23 +212,21 @@ struct Known {
 
 /// The project that was last released to this target from here, and everything production knows about that. The files on
 /// disk may be in the middle of an edit, so those only count when there's no release yet.
-fn known(root: &Path, target: &str) -> Result<Known> {
-    let (settings, releases) = (Settings::read(root), root.join(".gremlin/releases"));
-    let folders = fs::read_dir(&releases).into_iter().flatten().flatten().map(|entry| entry.path());
+fn known(root: &Path, settings: &Settings, target: &str) -> Result<Known> {
+    let folders = fs::read_dir(root.join(".gremlin/releases")).into_iter().flatten().flatten().map(|entry| entry.path());
     let mut locals: Vec<(Local, PathBuf)> = folders.filter_map(|folder| Some((Local::read(&folder).ok()?, folder))).collect();
     locals.retain(|(local, folder)| local.entry.target == target && folder.join("project").is_dir());
     locals.sort_by_key(|(local, _)| std::cmp::Reverse((local.entry.released_at, local.entry.number)));
     let mut trouble = None;
     let mut seen: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     for (local, folder) in &locals {
-        let found =
-            read_pipeline(&folder.join("project"), &settings).and_then(|pipeline| pick(&pipeline, &settings, target)).and_then(|address| {
-                let key = place(&address);
-                if !seen.contains_key(&key) {
-                    seen.insert(key.clone(), journal(&mut address.connect(None)?)?);
-                }
-                Ok((address, seen[&key].clone()))
-            });
+        let found = lead(root, &folder.join("project"), settings, target).and_then(|(_, address)| {
+            let key = place(&address);
+            if !seen.contains_key(&key) {
+                seen.insert(key.clone(), journal(&mut address.connect(None)?)?);
+            }
+            Ok((address, seen[&key].clone()))
+        });
         match found {
             Ok((target, entries)) if entries.iter().any(|entry| entry.id == local.entry.id) => {
                 return Ok(Known { project: local.entry.project.clone(), target, entries });
@@ -202,32 +236,39 @@ fn known(root: &Path, target: &str) -> Result<Known> {
         }
     }
     // Someone who never released anything from here can still look at what's live.
-    let here = read_pipeline(root, &settings).and_then(|pipeline| {
-        let address = pick(&pipeline, &settings, target)?;
-        let entries = journal(&mut address.connect(None)?)?;
-        Ok(Known { project: pipeline.name, target: address, entries })
+    let here = lead(root, root, settings, target).and_then(|(project, target)| {
+        let entries = journal(&mut target.connect(None)?)?;
+        Ok(Known { project, target, entries })
     });
     here.map_err(|why| trouble.unwrap_or(why))
 }
 
 impl Order {
     /// The files as they are now.
-    fn new(root: &Path, wish: &Wish) -> Result<Self> {
-        let settings = Settings::read(root);
-        let target = pick(&read_pipeline(root, &settings)?, &settings, &wish.target)?;
+    fn new(root: &Path, settings: &Settings, wish: &Wish) -> Result<Self> {
+        let (from, unreleased, earlier, before) = (root.to_path_buf(), BTreeSet::new(), None, None);
+        if dbt::is_it(root) {
+            let (target, code) = (dbt::pick(root, root, settings, &wish.target)?, dbt::files(root, settings)?);
+            let git_commit = dbt::commit(root, &code, settings);
+            // What the workshop remembers is about other tables, because every target has its own.
+            let memory = last_local(root, &wish.target, |_| true).map(|local| local.memory).unwrap_or_default();
+            return Ok(Self { target, from, code, unreleased, earlier, memory, git_commit, before });
+        }
+        let (_, target) = lead(root, root, settings, &wish.target)?;
         let memory = Runner::remembered(root);
         let mut written = memory.files.written();
         // Another computer can have learned more about that than this one.
         written.extend(last_local(root, &wish.target, |_| true).map(|local| local.written).unwrap_or_default());
         let code = files::code(root, &written)?;
         let git_commit = commit_of(root, root, &code.iter().cloned().collect::<Vec<_>>(), &|path| code.contains(Path::new(path)));
-        Ok(Self { target, from: root.into(), code, unreleased: BTreeSet::new(), earlier: None, memory, git_commit })
+        Ok(Self { target, from, code, unreleased, earlier, memory, git_commit, before })
     }
 
     /// The version with this number again. Without a number, it's the one that's live.
-    fn again(root: &Path, wish: &Wish) -> Result<Self> {
-        let Known { project, target, entries } = known(root, &wish.target)?;
-        let live = standing(&entries, &project, &wish.target).last().copied();
+    fn again(root: &Path, settings: &Settings, wish: &Wish) -> Result<Self> {
+        let Known { project, target, entries } = known(root, settings, &wish.target)?;
+        let stands = standing(&entries, &project, &wish.target);
+        let live = stands.last().copied();
         let entry = match wish.from {
             None => live.with_context(|| {
                 format!(
@@ -242,7 +283,8 @@ impl Order {
                 .with_context(|| format!("There is no release {number} of {project} in {}.", wish.target))?,
         };
         let deploy = entries.iter().find(|other| other.number == entry.version).unwrap_or(entry).clone();
-        let folder = production::folder_of(&root.join(".gremlin/releases"), &deploy)?;
+        let releases = root.join(".gremlin/releases");
+        let folder = production::folder_of(&releases, &deploy)?;
         let from = folder.join("project");
         if !from.is_dir() {
             bail!("{}", production::made_elsewhere(&deploy));
@@ -257,25 +299,37 @@ impl Order {
             );
         }
         let local = Local::read(&folder)?;
-        // Nobody looks at a refresh before it goes out, so it can only do the same again.
-        if wish.from.is_none() && local.place != place(&target) {
-            bail!(
-                "This would now go to {} instead of {}, because a setting is different than in release {}. \
-                 Deploy the project again, so you can see what that does.",
-                place(&target),
-                local.place,
-                deploy.number
-            );
+        // Nobody looks at a refresh before it goes out, so it can only do the same again. The same as the last time, because someone can
+        // have confirmed this version once more with other settings than at first.
+        let mut before = None;
+        if wish.from.is_none() {
+            let known = |entry: &&Entry| Local::read(&production::folder_of(&releases, entry).ok()?).ok();
+            let last = stands.iter().rev().filter(|other| other.version == deploy.number).find_map(known);
+            let last = last.unwrap_or_else(|| local.clone());
+            if last.place != place(&target) {
+                bail!(
+                    "This would now go to {} instead of {}, because a setting is different than in release {}. \
+                     Deploy the project again, so you can see what that does.",
+                    place(&target),
+                    last.place,
+                    last.entry.number
+                );
+            }
+            if dbt::is_it(&from) && last.ways.is_none() {
+                bail!("Gremlin doesn't know any more how release {} went about its work. Deploy the project again.", last.entry.number);
+            }
+            before = Some(last);
         }
         let mut memory = last_local(root, &wish.target, |_| true).map_or_else(|| local.memory.clone(), |last| last.memory);
         // What the steps make once is written down with the version that did it.
         for (step, trace) in local.memory.traces {
             memory.traces.entry(step).or_insert(trace);
         }
-        let mut unreleased = files::code(root, &local.written)?;
+        // dbt only gets the files of this version, so there's nothing to keep from it.
+        let mut unreleased = if dbt::is_it(&from) { BTreeSet::new() } else { files::code(root, &local.written)? };
         unreleased.retain(|file| !code.contains(file));
         let git_commit = deploy.git_commit.clone();
-        Ok(Self { target, from, code, unreleased, earlier: Some(deploy), memory, git_commit })
+        Ok(Self { target, from, code, unreleased, earlier: Some(deploy), memory, git_commit, before })
     }
 }
 
@@ -289,10 +343,12 @@ fn last_local(root: &Path, target: &str, counts: impl Fn(&Entry) -> bool) -> Opt
 
 /// Builds the release and finds out what it would change.
 pub(super) fn prepare(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What) -> Result<Stage> {
-    let order = if what == What::Deploy && wish.from.is_none() { Order::new(&pad.root, wish)? } else { Order::again(&pad.root, wish)? };
+    // .env can change meanwhile, and then this still ends the way it began.
+    let settings = Settings::read(&pad.root);
+    let order = if what == What::Deploy && wish.from.is_none() { Order::new } else { Order::again }(&pad.root, &settings, wish)?;
     let mut extra = Extra::default();
     for _ in 0..8 {
-        match attempt(pad, shift, wish, what, &order, &extra)? {
+        match attempt(pad, shift, wish, what, &settings, &order, &extra)? {
             Ok(stage) => return Ok(stage),
             Err(more) => {
                 let had = (extra.filled.len(), extra.views.len());
@@ -305,7 +361,8 @@ pub(super) fn prepare(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What) ->
             }
         }
     }
-    bail!("The steps look at something else in production every time, so Gremlin can't tell what they need")
+    let who = does(dbt::is_it(&order.from), "look");
+    bail!("{who} at something else in production every time, so Gremlin can't tell what has to be there")
 }
 
 /// Names that a pipeline has something to do with, going by its own words.
@@ -317,20 +374,58 @@ struct Words<'a> {
 
 impl Words<'_> {
     fn has(&self, name: &Name) -> bool {
-        self.known.contains(name)
-            || self.pipeline.steps.iter().any(|step| step.mentions(name))
-            || self.checks.iter().any(|sql| sql.contains(&name.name))
+        // dbt says itself what it's about. Its command only looks like it does, when there's a table called "build".
+        let says = || self.pipeline.steps.iter().any(|step| step.mentions(name)) || self.checks.iter().any(|sql| sql.contains(&name.name));
+        self.known.contains(name) || self.pipeline.dbt.is_none() && says()
     }
 }
 
-fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order, extra: &Extra) -> Result<Result<Stage, Extra>> {
-    let room = Room::new(&pad.root)?;
-    let settings = Settings::read(&pad.root);
-    let bench = Bench::new(&pad.root, &order.from, &order.code, &order.unreleased, &room.path)?;
-    let mut pipeline = read_pipeline(&bench.folder, &settings)?;
-    pipeline.compare(&bench.folder, &order.memory.traces, &order.memory.files);
-    let server = pipeline.server(&settings)?;
-    let base = base_name(&pad.root, &pipeline.name);
+fn attempt(
+    pad: &Pad,
+    shift: &Arc<Shift>,
+    wish: &Wish,
+    what: What,
+    settings: &Settings,
+    order: &Order,
+    extra: &Extra,
+) -> Result<Result<Stage, Extra>> {
+    let (room, target) = (Room::new(&pad.root)?, &order.target);
+    // Nobody has to wait for dbt first to hear that this doesn't work.
+    let mut real = target.connect(None).with_context(|| format!("Can't get into {}, where {} is", place(target), wish.target))?;
+    shift.on_stop(vec![postgres::halt(target, std::slice::from_ref(&real))]);
+    let before = order.before.as_ref().and_then(|before| Some((before.ways.as_ref()?, before.entry.number)));
+    let (bench, pipeline, base, folders) = if dbt::is_it(&order.from) {
+        let bench = Bench::alone(&pad.root, &order.from, &order.code, &room.path)?;
+        // A setting can lead dbt to another folder, and what's in there is no part of this version.
+        let folders = Project::folders(&bench.folder, settings)?;
+        if let Some(why) = before.and_then(|(then, number)| then.elsewhere(&folders, number)) {
+            bail!(why);
+        }
+        let base = base_name(&pad.root, &Project::name(&bench.folder)?);
+        let site = Site { root: pad.root.clone(), files: bench.folder.clone(), target: Some(wish.target.clone()), home: None };
+        let seat = Seat { site, folder: room.path.join("dbt"), database: format!("{base}_r{}", &room.id[..8]) };
+        (bench, Pipeline::of_dbt(seat, settings, None)?, base, folders)
+    } else {
+        let bench = Bench::new(&pad.root, &order.from, &order.code, &order.unreleased, &room.path)?;
+        let mut pipeline = read_pipeline(&bench.folder, settings)?;
+        pipeline.compare(&bench.folder, &order.memory.traces, &order.memory.files);
+        let base = base_name(&pad.root, &pipeline.name);
+        (bench, pipeline, base, BTreeSet::new())
+    };
+    shift.unless_stopped(Ok(()))?;
+    let in_dbt = pipeline.dbt.as_deref();
+    let hides = || pipeline.hides(dbt::asks(&bench.folder, &order.code), settings);
+    let ways = in_dbt.map(|dbt| anyhow::Ok(Ways::of(dbt, folders, hides()?))).transpose()?;
+    let mut notes: Vec<String> = ways.as_ref().filter(|_| what == What::Deploy).and_then(Ways::misses).into_iter().collect();
+    if let Some(((then, number), ways)) = before.zip(ways.as_ref()) {
+        if let Some(why) = then.unlike(ways, number) {
+            bail!(why);
+        }
+        notes.extend(then.other_dbt(ways, number));
+    }
+    // With someone's own code, starting from scratch takes an empty database. dbt knows a better way.
+    let from_nothing = wish.full_refresh && in_dbt.is_none();
+    let server = pipeline.server(settings)?;
     let rooms = pad.root.join(".gremlin/rehearsals");
     let living = |rest: &str| {
         fs::read_dir(&rooms)
@@ -346,9 +441,6 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
     let places = Places { word: room.id.clone(), all: vec![own.clone(), draft.clone(), blank.clone()] };
 
     // Everything that's read from production is from the same moment.
-    let target = &order.target;
-    let mut real = target.connect(None).with_context(|| format!("Can't get into {}, where {} is", place(target), wish.target))?;
-    shift.on_stop(vec![postgres::halt(target, std::slice::from_ref(&real))]);
     let mut out =
         real.build_transaction().read_only(true).isolation_level(::postgres::IsolationLevel::RepeatableRead).start().map_err(refused)?;
     let habits = Habits::of(&mut out)?;
@@ -383,33 +475,65 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
     };
 
     // Which of it belongs to this pipeline, or is something that it looks at.
-    let traces = || order.memory.traces.values();
-    let made: BTreeSet<Name> = traces().flat_map(|trace| &trace.writes).cloned().chain(was_made).collect();
-    let known: BTreeSet<Name> = traces().flat_map(|trace| &trace.reads).chain(&made).cloned().collect();
-    let words = Words { pipeline: &pipeline, checks: pipeline.queries(), known };
-    let mut views: BTreeSet<Name> = there.all.views.keys().filter(|name| words.has(name) || extra.views.contains(name)).cloned().collect();
-    loop {
-        let more = views.iter().filter_map(|view| there.shows.get(view)).flatten();
-        let more: Vec<Name> = more.filter(|name| there.all.views.contains_key(*name) && !views.contains(*name)).cloned().collect();
-        if more.is_empty() {
-            break;
-        }
-        views.extend(more);
+    let traces = &order.memory.traces;
+    let mut made: BTreeSet<Name> = written(traces, in_dbt.is_some()).chain(was_made).collect();
+    let mut known: BTreeSet<Name> = traces.values().flat_map(|trace| &trace.reads).cloned().collect();
+    if let Some(dbt) = in_dbt {
+        made.extend(dbt.manifest.own());
+        known.extend(dbt.manifest.raw().into_iter().map(|(_, name)| name));
+        // This misses what a macro puts together itself. If that turns out to be there, everything starts over.
+        let named = dbt::named(&bench.folder, &order.code, &dbt.profile.schema);
+        let all = there.all.tables.keys().chain(there.all.views.keys());
+        known.extend(all.filter(|name| named.contains(&name.to_string().to_lowercase())).cloned());
     }
-    let shown: BTreeSet<&Name> = views.iter().filter_map(|view| there.shows.get(view)).flatten().collect();
-    let wanted = |name: &&Name| words.has(name) || shown.contains(name) || extra.filled.contains(*name);
+    known.extend(made.iter().cloned());
+    let words = Words { pipeline: &pipeline, checks: pipeline.queries(), known };
+    let (closed, dark) = closed(&mut out, &there)?;
+    let mut views: BTreeSet<Name> = there.all.views.keys().filter(|name| words.has(name) || extra.views.contains(name)).cloned().collect();
+    // What someone lets this login see of something that it can't read itself. In the copy that's a plain table, with the same rows.
+    let mut flat: BTreeSet<Name> = BTreeSet::new();
+    let mut ahead: Vec<Name> = views.iter().cloned().collect();
+    while let Some(view) = ahead.pop() {
+        if dark.contains(&view) && !made.contains(&view) && (closed.contains_key(&view) || opens(&mut out, &view)?) {
+            flat.insert(view);
+            continue;
+        }
+        for name in there.shows.get(&view).into_iter().flatten().filter(|name| there.all.views.contains_key(*name)) {
+            if views.insert(name.clone()) {
+                ahead.push(name.clone());
+            }
+        }
+    }
+    for name in &flat {
+        there.all.odd.insert(name.clone(), format!("it shows something that the login {} can't read itself", there.login));
+    }
+    // The rows of a materialized view can't come along, and its query wouldn't find any in what's closed. So that one stays empty in the
+    // copy. Then Postgres doesn't let anyone read it.
+    let mut hollow: BTreeMap<Name, BTreeSet<Name>> = BTreeMap::new();
+    for view in views.iter().filter(|view| there.all.keeps_rows(view) && !flat.contains(*view)) {
+        let behind = there.behind(view, |name| flat.contains(name)).into_iter();
+        let shut: BTreeSet<Name> = behind.filter(|name| closed.contains_key(*name)).cloned().collect();
+        if !shut.is_empty() {
+            hollow.insert(view.clone(), shut);
+        }
+    }
+    let shown: BTreeSet<&Name> =
+        views.iter().filter(|view| !flat.contains(*view)).filter_map(|view| there.shows.get(view)).flatten().collect();
+    // A comment can talk about what's closed as well. So that only matters when something turns out to need it.
+    let is_open = |name: &&Name| !closed.contains_key(*name);
+    let to_closed = |about: &str| closed.keys().find(|to| about.starts_with("the link from ") && about.ends_with(&format!(" to {to}")));
+    let wanted = |name: &&Name| is_open(name) && (words.has(name) || shown.contains(name) || extra.filled.contains(*name));
     let mut filled: BTreeSet<Name> = there.all.tables.keys().filter(wanted).cloned().collect();
     // Rows only fit when what they link to is there.
-    let mut ahead: Vec<Name> = if wish.full_refresh { Vec::new() } else { filled.iter().cloned().collect() };
+    let mut ahead: Vec<Name> = if from_nothing { Vec::new() } else { filled.iter().cloned().collect() };
     while let Some(name) = ahead.pop() {
         for link in there.all.tables.get(&name).iter().flat_map(|table| &table.links) {
-            if there.all.tables.contains_key(&link.to) && filled.insert(link.to.clone()) {
+            if there.all.tables.contains_key(&link.to) && is_open(&&link.to) && filled.insert(link.to.clone()) {
                 ahead.push(link.to.clone());
             }
         }
     }
 
-    let mut notes = Vec::new();
     if !draft.make_like(&room.id, &there.habits)? {
         notes.push(format!(
             "The server in {} can't sort and compare text the way {} does, so an order can be different there.",
@@ -439,18 +563,20 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
     let unknown = done.len() < once.len();
     let absent = |done: &BTreeMap<String, BTreeSet<Name>>| done.values().flatten().any(|name| !there.all.has(name));
     let stage = |own: &Arc<Own>, done: BTreeMap<String, BTreeSet<Name>>| Floor {
-        root: bench.folder.clone(),
+        // dbt starts in the project itself, and hears where its files are.
+        root: if in_dbt.is_some() { pad.root.clone() } else { bench.folder.clone() },
         folder: room.path.clone(),
         own: own.clone(),
         word: room.id.clone(),
         memory: Memory { done, ..order.memory.clone() },
+        pipeline: in_dbt.map(|_| (pipeline.clone(), settings.clone())),
     };
     let mut made_once = None;
-    if !once.is_empty() && !wish.full_refresh && (unknown || absent(&done)) {
+    if !once.is_empty() && !from_nothing && (unknown || absent(&done)) {
         // Production has to have what these make, and nobody runs them there. So they run in an empty database.
         blank.make_like(&room.id, &there.habits)?;
         let runner = Runner::for_release(stage(&blank, BTreeMap::new()), pad.shifts.clone(), quiet())?;
-        shift.unless_stopped(runner.execute(runner.plan_in(shift.clone(), true)?))?;
+        shift.unless_stopped(runner.execute(runner.plan_in(shift.clone(), true, false)?))?;
         if let Some(why) = runner.states().values().find(|state| state.status == Status::Error).and_then(|state| state.message.clone()) {
             pad.tell(|state| state.problems = vec![format!("A step that only runs once didn't get to the end. {why}")]);
             return Ok(Ok(Stage::Blocked));
@@ -471,10 +597,15 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
     // Materialized views that have other rows in production than their query gives now.
     let mut stale: BTreeSet<Name> = BTreeSet::new();
     shift.on_stop(vec![postgres::halt(target, &[]), postgres::halt(&server, std::slice::from_ref(&copy))]);
-    if !wish.full_refresh {
+    if !from_nothing {
         let mut part = there.all.clone();
         // Other people's things only get in the way of the steps. They come back into it when the release is tried out.
         part.views.retain(|name, _| views.contains(name));
+        for name in &flat {
+            let table = part.views.remove(name).map(|view| view.flat()).unwrap_or_default();
+            part.tables.insert(name.clone(), table);
+        }
+        part.views.iter_mut().filter(|(name, _)| hollow.contains_key(*name)).for_each(|(_, view)| view.empty = true);
         for table in part.tables.iter_mut().filter(|(name, _)| !filled.contains(*name)).map(|(_, table)| table) {
             table.links.clear();
             table.triggers.clear();
@@ -491,13 +622,28 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
                         blueprint::pour(&mut out, name, t, name, &columns).with_context(|| format!("Can't copy {name}"))?;
                     }
                 }
+                for name in flat.iter().filter(is_open) {
+                    shift.unless_stopped(Ok(()))?;
+                    // It isn't there when this server doesn't know one of its types.
+                    if t.query_one("SELECT to_regclass($1) IS NOT NULL", &[&name.sql()]).map_err(refused)?.get(0) {
+                        let columns = part.tables[name].every();
+                        blueprint::pour(&mut out, name, t, name, &columns).with_context(|| format!("Can't copy {name}"))?;
+                    }
+                }
                 Ok(())
             })?;
             let known: BTreeSet<String> = missing.iter().map(|(about, _)| about.clone()).collect();
-            missing.extend(in_words(left).filter(|(about, _)| !known.contains(about)));
+            missing.extend(in_words(left).filter(|(about, _)| !known.contains(about)).map(|(about, why)| match to_closed(&about) {
+                // Postgres only says that the rows don't fit.
+                Some(to) => {
+                    let grants = grants(&[to], &closed, &there.login);
+                    (about, format!("the login {} isn't allowed to read {to}. To allow it: {grants}", there.login))
+                }
+                None => (about, why),
+            }));
             share(t, &part)?;
             let made = Blueprint::read(t)?;
-            for name in views.iter().filter(|name| there.all.keeps_rows(name)) {
+            for name in views.iter().filter(|name| there.all.keeps_rows(name) && !flat.contains(*name)).filter(is_open) {
                 let real = blueprint::print(&mut out, name)?;
                 if made.keeps_rows(name) && blueprint::print(t, name)? != real {
                     stale.insert(name.clone());
@@ -521,7 +667,13 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
     drop(copy);
     shift.unless_stopped(Ok(()))?;
 
-    let done = if all_new || wish.full_refresh { BTreeMap::new() } else { done };
+    let done = match in_dbt {
+        // The copy has production's own.
+        Some(dbt) => BTreeMap::from([(SOURCES.to_string(), dbt.manifest.raw().into_iter().map(|(_, name)| name).collect())]),
+        None if all_new || from_nothing => BTreeMap::new(),
+        None => done,
+    };
+    let runs: Vec<&pipeline::Step> = pipeline.steps.iter().filter(|step| !step.only_release && !done.contains_key(&step.name)).collect();
     let begin = own.with(|client| plainly(client, true, |t| Blueprint::read(t)))?;
     let start = own.with(|client| own.catalog(client))?;
     let runner = Arc::new(Runner::for_release(stage(&own, done), pad.shifts.clone(), pad.events.clone())?);
@@ -542,6 +694,7 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
             bench: Mutex::new(bench),
             code: OnceLock::new(),
             plan: OnceLock::new(),
+            ways,
             _places: places,
         })),
         room,
@@ -556,14 +709,14 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
     });
     runner.publish(runner.snapshot());
 
-    shift.unless_stopped(runner.execute(runner.plan_in(shift.clone(), false)?))?;
+    shift.unless_stopped(runner.execute(runner.plan_in(shift.clone(), false, wish.full_refresh)?))?;
     let after = own.with(|client| own.catalog(client))?;
     let end = own.with(|client| plainly(client, true, |t| Blueprint::read(t)))?;
     let later: Vec<&str> = pipeline.steps.iter().filter(|step| step.only_release).map(|step| step.name.as_str()).collect();
     let project = runner.project();
     // Those have nothing to show yet, and that's how it should be.
     let is_later = |node: &&Node| !node.makers.is_empty() && node.makers.iter().all(|maker| later.contains(&maker.step.as_str()));
-    let (problems, mut more) = findings(project.nodes.iter().filter(|node| !is_later(node)), &runner.states());
+    let (mut problems, mut more) = findings(project.nodes.iter().filter(|node| !is_later(node)), &runner.states());
     if !later.is_empty() && what == What::Deploy {
         more.push(format!(
             "Once this is in production, {} will run there: {}.",
@@ -578,39 +731,99 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
         }
         (before, _) => before.is_some(),
     };
-    let empty: BTreeSet<Name> =
-        there.all.tables.keys().filter(|name| !wish.full_refresh && !filled.contains(*name)).filter(touched).cloned().collect();
+    let empty = there.all.tables.keys().filter(|name| !filled.contains(*name)).chain(views.iter().filter(|name| !is_open(name)));
+    let empty: BTreeSet<Name> = empty.filter(|_| !from_nothing).filter(touched).cloned().collect();
     let says = |name: &&Name| problems.iter().any(|problem| problem.contains(&name.name));
-    let left_out = there.all.views.keys().filter(|name| !wish.full_refresh && !views.contains(*name));
+    let left_out = there.all.views.keys().filter(|name| !from_nothing && !views.contains(*name));
     // Also when a step made one without noticing that production has it already.
     let left_out: BTreeSet<Name> = left_out.filter(|name| after.contains_key(*name) || says(name)).cloned().collect();
+    let (shut, empty): (BTreeSet<Name>, BTreeSet<Name>) = empty.into_iter().partition(|name| closed.contains_key(name));
     if !empty.is_empty() || !left_out.is_empty() {
         return Ok(Err(Extra { filled: empty, views: left_out }));
     }
-    if wish.full_refresh {
+    let same = |name: &&Name| start.get(*name).map(|thing| &thing.version) == after.get(*name).map(|thing| &thing.version);
+    let is_read = |name: &&Name| start.get(*name).zip(after.get(*name)).is_some_and(|(then, now)| then.scans < now.scans);
+    let (mut read, written): (Vec<&Name>, Vec<&Name>) = shut.iter().partition(same);
+    for name in &written {
+        // Whoever owns it gets to change it, but what's in there also has to come along.
+        if owns(&mut real, name, &there)? {
+            read.push(name);
+        }
+    }
+    // Postgres doesn't always say which view it means. And one that gets another shape would lose its rows in production.
+    let unread = |view: &Name| {
+        let named = format!("\"{}\" has not been populated", view.name);
+        problems.iter().any(|problem| problem.contains(&named) || hollow.len() == 1 && problem.contains("view is not populated"))
+    };
+    let is_empty = |view: &Name| end.views.get(view).is_some_and(|view| view.empty);
+    let lost = |view: &Name| is_empty(view) && (!same(&view) || reshaped(&begin, &end, view, true));
+    read.extend(hollow.iter().filter(|(view, _)| unread(view) || lost(view)).flat_map(|(_, shut)| shut));
+    read.sort();
+    read.dedup();
+    problems.extend(may_read(&read, &closed, &there.login));
+    problems.extend(not_theirs(&mut real, &written, &there, false)?);
+    // The copy of a view keeps the rows that it had at the start, and the view itself would show what the steps did before, or in the same
+    // go. A materialized one also keeps them.
+    let traces = runner.memory().traces;
+    for view in flat.iter().filter(|view| !there.all.keeps_rows(view)).filter(is_open).filter(is_read) {
+        let (behind, mut moved) = (there.behind(view, |name| there.all.keeps_rows(name)), BTreeSet::new());
+        for trace in runs.iter().filter_map(|step| traces.get(&step.name)) {
+            moved.extend(trace.writes.iter().filter(|name| behind.contains(name) && !same(name)));
+            if trace.reads.contains(view) && !moved.is_empty() {
+                problems.push(falls_behind(view, &moved, &behind, (&closed, &there.login), in_dbt.is_some()));
+                break;
+            }
+        }
+    }
+    if from_nothing {
         // The steps can have made something that Gremlin didn't expect. Nobody else may change that before the release goes out.
-        for name in after.keys().filter(|name| there.all.keeps_rows(name)) {
+        for name in after.keys().filter(|name| there.all.keeps_rows(name)).filter(is_open) {
             if !there.prints.contains_key(name) {
                 there.prints.insert(name.clone(), plainly(&mut real, true, |t| blueprint::print(t, name))?);
             }
         }
     }
-    let as_it_was = |name: &&Name| start.get(*name).zip(after.get(*name)).is_some_and(|(a, b)| a.version == b.version && a.scans < b.scans);
-    let old: Vec<String> = stale.iter().filter(as_it_was).map(Name::to_string).collect();
+    let old: Vec<String> = stale.iter().filter(|name| same(name) && is_read(name)).map(Name::to_string).collect();
     if !old.is_empty() {
         let old: Vec<&str> = old.iter().map(String::as_str).collect();
         more.push(format!(
-            "The steps read {}, which has other rows in production than its query gives now. The rehearsal made that again, so it used the new ones.",
+            "{} read {}, which has other rows in production than its query gives now. The rehearsal made that again, so it used the new ones.",
+            if in_dbt.is_some() { "dbt" } else { "The steps" },
             some(&old)
         ));
     }
     let blocked = !problems.is_empty();
     notes.extend(more);
+    let roles: BTreeSet<&str> = problems.iter().filter_map(|problem| unknown_role(problem)).collect();
+    for role in roles {
+        if real.query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&role]).map_err(refused)?.is_some() {
+            notes.push(format!(
+                "Production has the role {role}, and the server in {} doesn't. The rehearsal only needs its name there: CREATE ROLE {}.",
+                pipeline.build_on,
+                quote_ident(role)
+            ));
+        }
+    }
     if blocked {
         let named = |(about, _): &&(String, String)| {
-            problems.iter().any(|problem| problem.contains(about.rsplit(['.', ' ']).next().unwrap_or(about)))
+            let name = about.rsplit(['.', ' ']).next().unwrap_or(about);
+            to_closed(about).is_none() && problems.iter().any(|problem| problem.contains(name))
         };
-        notes.extend(missing.iter().filter(named).map(|(about, why)| format!("Gremlin couldn't copy {about} from production. {why}")));
+        notes.extend(
+            missing.iter().filter(named).map(|(about, why)| format!("Gremlin couldn't copy {about} from production. {}", sentence(why))),
+        );
+        // Otherwise a step hears that this isn't a view, and nobody knows why.
+        let named = |name: &&Name| problems.iter().any(|problem| problem.contains(&format!("\"{}\" is not a", name.name)));
+        notes.extend(
+            flat.iter()
+                .filter(named)
+                .map(|name| format!("In the rehearsal, {name} is a plain table with the same rows, because {}.", there.all.odd[name])),
+        );
+        // The same goes for a view without rows.
+        let named = |name: &&Name| problems.iter().any(|problem| problem.contains(&name.name) || problem.contains("CONCURRENTLY"));
+        notes.extend(hollow.keys().filter(named).map(|name| {
+            format!("In the rehearsal, {name} has no rows, because it shows something that the login {} can't read itself.", there.login)
+        }));
     }
     pad.tell(|state| (state.problems, state.notes) = (problems, notes));
     if blocked {
@@ -651,6 +864,7 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
             Some(deploy) => {
                 (order.code.iter().filter(|file| !is_written(file)).cloned().collect(), deploy.files_hash.clone().unwrap_or_default())
             }
+            None if in_dbt.is_some() => (order.code.clone(), files::hash(&bench.folder, &order.code)?),
             None => {
                 // What the steps could have written, but didn't, belongs to this version after all.
                 let mut code = files::code(&pad.root, &written)?;
@@ -661,8 +875,9 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
         };
         let _ = cast.code.set((code, print));
     }
-    let scope = |name: &Name| !wish.full_refresh && (there.all.tables.contains_key(name) || views.contains(name));
+    let scope = |name: &Name| !from_nothing && (there.all.tables.contains_key(name) || views.contains(name));
     let diff = Comparison {
+        in_dbt,
         there: &there,
         before: &before,
         scope: &scope,
@@ -671,7 +886,7 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
         after: &after,
         made: &made,
         missing: &missing,
-        empty: wish.full_refresh,
+        empty: from_nothing,
     }
     .make(cast, &runner, end)?;
     let project = runner.project();
@@ -681,6 +896,10 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
     pad.tell(|state| {
         state.cargo = cargo;
         state.also = diff.others.clone();
+        if let Some(dbt) = in_dbt {
+            let ours = |name: &Name| diff.changes.contains_key(name) || diff.makes.contains(&name.to_string());
+            state.others = dbt::others(dbt, there.all.tables.keys().chain(there.all.views.keys()), &made, &ours);
+        }
         if !state.changes() && !diff.load.words.is_empty() {
             state.also.push("Only something small changes, like a comment.".into());
         }
@@ -690,7 +909,8 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
             let stay: Vec<&str> = diff.stay.iter().map(String::as_str).collect();
             let (needs, it, stays) = if stay.len() == 1 { ("needs", "it", "It stays") } else { ("need", "them", "They stay") };
             state.notes.push(format!(
-                "The steps make again what {} {needs}, and that throws {it} away. {stays} in production, because this can be someone else's.",
+                "{} again what {} {needs}, and that throws {it} away. {stays} in production, because this can be someone else's.",
+                does(in_dbt.is_some(), "make"),
                 some(&stay)
             ));
         }
@@ -701,25 +921,29 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
     let same_version = version_of(&mut trial)? / 10_000 == there.version / 10_000;
     let calls = diff.load.routines.keys().map(|call| (call.clone(), there.all.routines.get(call).cloned())).collect();
     let plan = Plan { load: diff.load, was: diff.was, calls, exact: same_version, makes: diff.makes };
-    match plan.try_out(&server, &draft, &before, shift) {
-        Ok((stay, anew)) => pad.tell(|state| {
-            for name in anew {
-                state.notes.push(format!(
-                    "{name} keeps rows of its own, and something that it shows gets another shape. So it's made again, with the rows that its query gives then."
-                ));
-            }
-            for call in stay {
-                state.also.retain(|line| *line != goes_away(&call));
-                state.notes.push(format!("The steps throw away the function {call}, but it stays: something else in production needs it."));
-            }
-        }),
+    let around = match plan.try_out(&server, &draft, &before, shift) {
+        Ok((stay, around)) => {
+            pad.tell(|state| {
+                for name in around.iter().filter(|name| before.keeps_rows(name)) {
+                    state.notes.push(format!(
+                        "{name} keeps rows of its own, and something that it shows gets another shape. So it's made again, with the rows that its query gives then."
+                    ));
+                }
+                for call in stay {
+                    state.also.retain(|line| *line != goes_away(&call));
+                    let who = does(in_dbt.is_some(), "throw");
+                    state.notes.push(format!("{who} away the function {call}, but it stays: something else in production needs it."));
+                }
+            });
+            around
+        }
         Err(why) => {
             shift.unless_stopped(Ok(()))?;
             pad.tell(|state| state.problems.push(sentence(&format!("{why:#}"))));
             return Ok(Ok(Stage::Blocked));
         }
-    }
-    let problems = may_change(&mut real, &plan, &there)?;
+    };
+    let problems = may_change(&mut real, &plan, &diff.said, &around, &there)?;
     let mut news = who_misses(&mut real, &plan, &there)?;
     news.extend(whose_index(&mut real, &plan, &there)?);
     let _ = cast.plan.set(plan);
@@ -746,6 +970,17 @@ fn attempt(pad: &Pad, shift: &Arc<Shift>, wish: &Wish, what: What, order: &Order
         lock(&cast.bench).restore()?;
     }
     Ok(Ok(Stage::Ready))
+}
+
+/// Everything that the steps wrote, going by what's known about them. The raw data of a dbt project was there already.
+fn written(traces: &Traces, in_dbt: bool) -> impl Iterator<Item = Name> {
+    traces.iter().filter(move |(step, _)| !in_dbt || *step != SOURCES).flat_map(|(_, trace)| trace.writes.clone())
+}
+
+/// The role that a step gives rights to, when the server that it works on has never heard of it.
+fn unknown_role(problem: &str) -> Option<&str> {
+    let (before, _) = problem.split_once("\" does not exist")?;
+    before.rsplit_once("role \"").map(|(_, role)| role).filter(|role| !role.contains(['"', '\n']))
 }
 
 fn goes_away(call: &str) -> String {
@@ -844,13 +1079,15 @@ fn afterwards(begin: &Blueprint, end: &Blueprint, name: &Name, ours: bool) -> Op
     Some(now)
 }
 
-/// Whether a table got another shape: an index, for example. Postgres doesn't count that as a change to the table.
+/// Whether something with rows got another shape: an index, for example. Postgres doesn't count that as a change to the table.
 fn reshaped(begin: &Blueprint, end: &Blueprint, name: &Name, ours: bool) -> bool {
-    begin.tables.get(name).zip(afterwards(begin, end, name, ours)).is_some_and(|(then, now)| !now.is_like(then))
+    let view = begin.views.get(name).zip(end.views.get(name)).is_some_and(|(then, now)| now.stored && !now.is_like(then));
+    view || begin.tables.get(name).zip(afterwards(begin, end, name, ours)).is_some_and(|(then, now)| !now.is_like(then))
 }
 
 /// Two versions of everything: how it was in production, and how it is after the steps.
 struct Comparison<'a> {
+    in_dbt: Option<&'a Dbt>,
     there: &'a There,
     /// Production's side, in the words of the server that the steps ran on.
     before: &'a Blueprint,
@@ -876,6 +1113,8 @@ struct Found {
     now: Blueprint,
     /// What changes besides tables and views, in words.
     others: Vec<String>,
+    /// What only says something else about itself, or that as well.
+    said: BTreeSet<Name>,
     problems: Vec<String>,
     notes: Vec<String>,
     /// Views and functions that went away in the rehearsal, but not in production.
@@ -906,7 +1145,9 @@ impl Comparison<'_> {
         let mut found = Found::default();
         let mut client = cast.own.connect()?;
         let (there, before) = (&self.there.all, self.before);
-        let made: BTreeSet<Name> = runner.memory().traces.values().flat_map(|trace| trace.writes.clone()).collect();
+        let mut made: BTreeSet<Name> = written(&runner.memory().traces, self.in_dbt.is_some()).collect();
+        // An incremental table without any new rows belongs to it as well.
+        made.extend(self.in_dbt.map(|dbt| dbt.manifest.own()).unwrap_or_default());
         found.makes = made.iter().filter(|name| now.has(name)).map(Name::to_string).collect();
 
         let mut names: BTreeSet<Name> = now.numbers.keys().cloned().collect();
@@ -923,6 +1164,13 @@ impl Comparison<'_> {
             let moved = reshaped || self.start.get(&name).map(|thing| &thing.version) != self.after.get(&name).map(|thing| &thing.version);
             let of_view = new.as_ref().is_some_and(|new| new.view.as_ref().is_some_and(|view| !view.stored));
             if (self.scope)(&name) && !moved && !of_view {
+                // For Postgres, a comment is no change to what it's about.
+                let then = Seen::of(self.begin, &name);
+                if let (Some(old), Some(new), Some(then)) = (&old, &new, then)
+                    && !new.comments(&name, &then).is_empty()
+                {
+                    found.say(&name, new.comments(&name, old), old.comments(&name, new));
+                }
                 continue;
             }
             let print = if now.keeps_rows(&name) { Some(plainly(&mut client, true, |t| blueprint::print(t, &name))?) } else { None };
@@ -955,8 +1203,7 @@ impl Comparison<'_> {
                 }
                 (old, Some(Seen { view: Some(view), .. })) => match old.as_ref().and_then(|old| old.view.as_ref()) {
                     Some(last) if view.is_like(last) && (!view.stored || same_rows) => {
-                        found.load.words.extend(view.comments(&name, last));
-                        found.load.back.extend(last.comments(&name, view));
+                        found.say(&name, view.comments(&name, last), last.comments(&name, view));
                         continue;
                     }
                     last => {
@@ -977,7 +1224,7 @@ impl Comparison<'_> {
                     || text.starts_with(&format!("the link from {name} to "))
             };
             let why = self.missing.iter().filter(|(text, _)| about(text));
-            let why: Vec<String> = why.map(|(text, why)| format!(" It can't have {text}: {why}.")).collect();
+            let why: Vec<String> = why.map(|(text, why)| format!(" It can't have {text}: {}", sentence(why))).collect();
             let whole = || {
                 let Some(last) = before.tables.get(&name) else { return false };
                 self.empty || self.begin.tables.get(&name).is_some_and(|then| then.is_like(last))
@@ -1008,8 +1255,7 @@ impl Comparison<'_> {
 
     /// The same table with the same or other rows can still say something else about itself.
     fn small_things(&self, found: &mut Found, name: &Name, table: &Table, last: &Table) {
-        found.load.words.extend(table.comments(name, last));
-        found.load.back.extend(last.comments(name, table));
+        found.say(name, table.comments(name, last), last.comments(name, table));
         // In production, a sequence can be called something else.
         let real = self.there.all.tables.get(name).unwrap_or(last);
         for count in table.moved_on(real) {
@@ -1021,7 +1267,8 @@ impl Comparison<'_> {
     fn count(&self, load: &mut Load, problems: &mut Vec<String>, count: Count) {
         if count.from.hidden {
             problems.push(format!(
-                "The steps use the sequence {}, and the login {} isn't allowed to see how far that is in production. To allow it: GRANT SELECT ON SEQUENCE {} TO {}.",
+                "{} the sequence {}, and the login {} isn't allowed to see how far that is in production. To allow it: GRANT SELECT ON SEQUENCE {} TO {}.",
+                does(self.in_dbt.is_some(), "use"),
                 count.name,
                 self.there.login,
                 count.name.sql(),
@@ -1126,7 +1373,8 @@ impl Comparison<'_> {
             if !left.is_empty() {
                 let left: Vec<&str> = left.iter().map(String::as_str).collect();
                 found.notes.push(format!(
-                    "The steps throw away {}, but that stays in production. Gremlin only removes tables, views and functions.",
+                    "{} away {}, but that stays in production. Gremlin only removes tables, views and functions.",
+                    does(self.in_dbt.is_some(), "throw"),
                     some(&left)
                 ));
             }
@@ -1169,21 +1417,35 @@ impl Comparison<'_> {
             }
         }
         if now.promises {
+            let who = if self.in_dbt.is_some() { "A hook or a macro" } else { "A step" };
             found
                 .notes
-                .push("A step uses ALTER DEFAULT PRIVILEGES. That only counts in the rehearsal, so run it in production yourself.".into());
+                .push(format!("{who} uses ALTER DEFAULT PRIVILEGES. That only counts in the rehearsal, so run it in production yourself."));
         }
     }
 }
 
 impl Found {
+    /// Takes along what something says about itself now, and what it said before.
+    fn say(&mut self, name: &Name, now: Vec<String>, before: Vec<String>) {
+        if !now.is_empty() {
+            self.said.insert(name.clone());
+        }
+        self.load.words.extend(now);
+        self.load.back.extend(before);
+    }
+
     /// What this means for whoever reads it: one line for everything that the pipeline makes, and for whatever else changes.
     fn cargo(&self, cast: &Rehearsal, nodes: &[Node], there: &There, before: &Blueprint, limit: Duration) -> Result<Vec<Cargo>> {
         let start = Instant::now();
         let left = || limit.checked_sub(start.elapsed()).filter(|left| !left.is_zero());
         let (mut real, mut own) = (cast.target.connect(None)?, cast.own.connect()?);
         let reads = postgres::Reads::default();
-        let mut names: Vec<Name> = nodes.iter().filter_map(|node| node.relation.as_ref()).map(|r| Name::new(&r.schema, &r.name)).collect();
+        // Raw tables only belong in here when something changes them.
+        let made = nodes.iter().filter(|node| node.kind != Kind::Source);
+        let made: Vec<(Name, Kind)> =
+            made.filter_map(|n| n.relation.as_ref().map(|at| (Name::new(&at.schema, &at.name), n.kind))).collect();
+        let mut names: Vec<Name> = made.iter().map(|(name, _)| name.clone()).collect();
         names.extend(self.changes.keys().filter(|name| !names.contains(name)).cloned().collect::<Vec<_>>());
         let mut cargo = Vec::new();
         for name in names {
@@ -1199,7 +1461,11 @@ impl Found {
             let mut item = Cargo {
                 node: table_id(&name),
                 name: name.to_string(),
-                kind: if is_view { Kind::View } else { Kind::Table },
+                kind: match made.iter().find(|(own, _)| *own == name) {
+                    _ if is_view => Kind::View,
+                    Some((_, kind @ (Kind::Seed | Kind::Incremental | Kind::Snapshot))) => *kind,
+                    _ => Kind::Table,
+                },
                 change,
                 before: was,
                 after: print.as_ref().map(|print| print.rows).or(was.filter(|_| change == Change::Same)),
@@ -1281,8 +1547,8 @@ fn turnover(before: &mut Client, now: &mut Client, name: &Name, limit: Duration)
 
 impl Plan {
     /// Carries it out in a copy of production without any rows, and undoes it again. What can't be done there can't be done in
-    /// production either. Returns the functions that can't go, because something else needs them, and the views that keep their
-    /// own rows and have to be made again, although nobody asked for that.
+    /// production either. Returns the functions that can't go, because something else needs them, and the views that have to be made
+    /// again, although nobody asked for that.
     fn try_out(&self, server: &Address, draft: &Own, before: &Blueprint, shift: &Shift) -> Result<(Vec<String>, Vec<Name>)> {
         if self.load.is_empty() {
             return Ok(Default::default());
@@ -1313,23 +1579,31 @@ impl Plan {
             let text = format!("{error:#}");
             anyhow::anyhow!(text.strip_prefix(&format!("{UNTOUCHED}: ")).unwrap_or(&text).to_string())
         };
+        // What a view shows can be about something else from then on, while it stays the same view.
+        let views = || -> Result<BTreeMap<Name, String>> {
+            let all = draft.with(|client| draft.catalog(client))?;
+            Ok(all.into_iter().filter(|(_, thing)| !thing.has_rows()).map(|(name, thing)| (name, thing.version)).collect())
+        };
+        let then = views()?;
         let entry = Entry { id: new_id()?, project: "draft".into(), target: "draft".into(), ..Entry::default() };
         let entries = change(&swap, entry, |_| Ok(())).map_err(plain)?;
         let entry = entries.last().context("The list of releases is empty")?;
         let now = plainly(&mut draft.connect()?, true, |t| Blueprint::read(t))?;
         let gone = self.load.routines.iter().filter(|(_, routine)| routine.is_none()).map(|(call, _)| call);
         let stay = gone.filter(|call| now.routines.contains_key(*call)).cloned().collect();
-        let anew = before.views.keys().filter(|name| before.keeps_rows(name) && !self.load.things.contains_key(*name));
-        let anew = anew.filter(|name| before.numbers.get(*name) != now.numbers.get(*name)).cloned().collect();
+        let after = views()?;
+        let other = |name: &&Name| before.numbers.get(*name) != now.numbers.get(*name) || then.get(*name) != after.get(*name);
+        let around = before.views.keys().filter(|name| !self.load.things.contains_key(*name)).filter(other).cloned().collect();
         undo_in(server, Some(&draft.name), entry, new_id()?, shift, &|_| false)
             .map_err(plain)
             .context("This release couldn't be undone")
-            .map(|_| (stay, anew))
+            .map(|_| (stay, around))
     }
 }
 
-/// What this login isn't allowed to do in production, with what would help.
-fn may_change(real: &mut Client, plan: &Plan, there: &There) -> Result<Vec<String>> {
+/// What this login isn't allowed to do in production, with what would help. `said` is what gets another comment, and `around` are views
+/// that have to be made again as well.
+fn may_change(real: &mut Client, plan: &Plan, said: &BTreeSet<Name>, around: &[Name], there: &There) -> Result<Vec<String>> {
     let mut problems = Vec::new();
     if plan.load.is_empty() {
         return Ok(problems);
@@ -1356,39 +1630,43 @@ fn may_change(real: &mut Client, plan: &Plan, there: &There) -> Result<Vec<Strin
     if let Err(why) = trusted(real) {
         problems.push(sentence(&format!("{why:#}")));
     }
-    let owns = |real: &mut Client, owner: &str| -> Result<bool> {
-        Ok(real.query_one("SELECT pg_has_role(current_user, $1::text::name, 'USAGE')", &[&owner]).map_err(refused)?.get(0))
-    };
-    let mut others: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for name in plan.load.things.keys().filter(|name| there.all.has(name)) {
-        let owner = &there.all.hands[name].owner;
-        if !owns(real, owner)? {
-            others.entry(owner.clone()).or_default().push(name.to_string());
+    let there_now: BTreeSet<&Name> = plan.load.things.keys().chain(said).filter(|name| there.all.has(name)).collect();
+    problems.extend(not_theirs(real, &there_now.into_iter().collect::<Vec<_>>(), there, false)?);
+    problems.extend(not_theirs(real, &around.iter().collect::<Vec<_>>(), there, true)?);
+    for (name, goal) in &plan.load.things {
+        let (Goal::Rows(table, ..) | Goal::Table(table, ..)) = goal else { continue };
+        for link in table.links.iter().filter(|link| !plan.load.things.contains_key(&link.to)) {
+            let to = &link.to;
+            let Some(number) = there.all.numbers.get(to) else { continue };
+            // For the whole table, or for every column that it links to.
+            let sql = "SELECT has_schema_privilege(c.relnamespace, 'USAGE'), has_table_privilege(c.oid, 'REFERENCES') OR coalesce(
+                (SELECT bool_and(has_column_privilege(c.oid, a.attnum, 'REFERENCES')) FROM pg_attribute a
+                 WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND quote_ident(a.attname) = ANY ($2)), false)
+                FROM pg_class c WHERE c.oid = $1";
+            let Some(row) = real.query_opt(sql, &[number, &link.columns()]).map_err(refused)? else { continue };
+            let (inside, can): (bool, bool) = (row.get(0), row.get(1));
+            if !inside || !can {
+                let who = quote_ident(login);
+                let inside = if inside { String::new() } else { format!("GRANT USAGE ON SCHEMA {} TO {who}; ", quote_ident(&to.schema)) };
+                let problem = format!(
+                    "The login {login} isn't allowed to link {name} to {to}. To allow it: {inside}GRANT REFERENCES ON {} TO {who}.",
+                    to.sql()
+                );
+                // There can be two links to the same table.
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+            }
         }
     }
-    for (owner, names) in others {
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let sql = "SELECT rolsuper FROM pg_roles WHERE rolname = $1";
-        if real.query_opt(sql, &[&owner]).map_err(refused)?.is_some_and(|row| row.get(0)) {
-            // That one may do everything, so nobody else should become a part of it.
-            let give: Vec<String> =
-                names.iter().map(|name| format!("ALTER TABLE {} OWNER TO {}", Name::read(name).sql(), quote_ident(login))).collect();
-            problems.push(format!(
-                "The login {login} can't change {}, because {owner} owns that. To allow it: {}.",
-                some(&names),
-                give.join("; ")
-            ));
-            continue;
-        }
-        problems.push(format!(
-            "The login {login} can't change {}, because {owner} owns that. To allow it: GRANT {} TO {}.",
-            some(&names),
-            quote_ident(&owner),
-            quote_ident(login)
-        ));
-    }
-    let schemas: BTreeSet<&str> =
-        plan.load.things.keys().map(|name| name.schema.as_str()).filter(|name| there.all.schemas.contains_key(*name)).collect();
+    let schemas: BTreeSet<&str> = plan
+        .load
+        .things
+        .keys()
+        .chain(around)
+        .map(|name| name.schema.as_str())
+        .filter(|name| there.all.schemas.contains_key(*name))
+        .collect();
     for schema in schemas {
         let can: bool = real.query_one("SELECT has_schema_privilege($1, 'CREATE')", &[&schema]).map_err(refused)?.get(0);
         if !can {
@@ -1398,6 +1676,131 @@ fn may_change(real: &mut Client, plan: &Plan, there: &There) -> Result<Vec<Strin
                 quote_ident(login)
             ));
         }
+    }
+    Ok(problems)
+}
+
+/// The tables and views that this login can't read in production, and whether it can get into their schema. And with those, whatever
+/// it can't see all of itself, and every view that shows something of that.
+fn closed(out: &mut ::postgres::Transaction, there: &There) -> Result<(BTreeMap<Name, bool>, BTreeSet<Name>)> {
+    let sql = "SELECT * FROM (SELECT n.nspname::text, c.relname::text, has_schema_privilege(n.oid, 'USAGE') AS inside,
+            has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT') AS open, row_security_active(c.oid) AS partly
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')) AS all_of_it
+        WHERE partly OR NOT open";
+    let rows = out.query(sql, &[]).map_err(refused)?;
+    let name = |row: &::postgres::Row| Name::new(row.get(0), row.get(1));
+    let mut dark: BTreeSet<Name> = rows.iter().map(name).collect();
+    let mut left: Vec<Name> = dark.iter().cloned().collect();
+    while let Some(of) = left.pop() {
+        for (view, _) in there.shows.iter().filter(|(_, shown)| shown.contains(&of)) {
+            // One that keeps its rows is like a table for whoever looks at it.
+            if dark.insert(view.clone()) && !there.all.keeps_rows(view) {
+                left.push(view.clone());
+            }
+        }
+    }
+    Ok((rows.iter().filter(|row| !row.get::<_, bool>("open")).map(|row| (name(row), row.get("inside"))).collect(), dark))
+}
+
+/// Whether this login can read a view. The rights to what's behind it are those of whoever made it, most of the time.
+fn opens(out: &mut ::postgres::Transaction, view: &Name) -> Result<bool> {
+    let mut t = out.transaction().map_err(refused)?;
+    let opens = t.batch_execute(&format!("SELECT FROM {} LIMIT 0", view.sql())).is_ok();
+    t.rollback().map_err(refused)?;
+    Ok(opens)
+}
+
+/// What gives this login the right to read these.
+fn grants(names: &[&Name], closed: &BTreeMap<Name, bool>, login: &str) -> String {
+    let who = quote_ident(login);
+    let schemas: BTreeSet<&str> = names.iter().filter(|name| closed.get(**name) == Some(&false)).map(|name| name.schema.as_str()).collect();
+    let schemas = schemas.into_iter().map(|schema| format!("GRANT USAGE ON SCHEMA {} TO {who}; ", quote_ident(schema)));
+    let names: Vec<String> = names.iter().map(|name| name.sql()).collect();
+    format!("{}GRANT SELECT ON {} TO {who}", schemas.collect::<String>(), names.join(", "))
+}
+
+/// What helps when a release needs something that this login can't read.
+fn may_read(names: &[&Name], closed: &BTreeMap<Name, bool>, login: &str) -> Option<String> {
+    let texts: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "The login {login} isn't allowed to read {} in production, and this release needs that. To allow it: {}.",
+            some(&texts.iter().map(String::as_str).collect::<Vec<_>>()),
+            grants(names, closed, login)
+        )
+    })
+}
+
+/// What helps when the steps read a view and change something that this shows, while the copy of it stays the way it was.
+fn falls_behind(
+    view: &Name,
+    moved: &BTreeSet<&Name>,
+    behind: &BTreeSet<&Name>,
+    (closed, login): (&BTreeMap<Name, bool>, &str),
+    in_dbt: bool,
+) -> String {
+    let listed = |names: &[&Name]| {
+        some(&names.iter().map(|name| name.to_string()).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let shut: Vec<&Name> = behind.iter().copied().filter(|name| closed.contains_key(*name)).collect();
+    let (why, help) = if shut.is_empty() {
+        ("something that has rules about who sees which rows".to_string(), String::new())
+    } else {
+        (
+            format!("{}, and the login {login} isn't allowed to read that", listed(&shut)),
+            format!(" To allow it: {}.", grants(&shut, closed, login)),
+        )
+    };
+    format!(
+        "{} {}, and {} {view}, which shows that. In the rehearsal, that view is a copy that can't follow, because it also shows {why}.{help}",
+        does(in_dbt, "change"),
+        listed(&moved.iter().copied().collect::<Vec<_>>()),
+        if in_dbt { "it reads" } else { "they read" }
+    )
+}
+
+/// Whether this login may do with it what its owner may.
+fn owns(real: &mut Client, name: &Name, there: &There) -> Result<bool> {
+    let owner = &there.all.hands[name].owner;
+    Ok(real.query_one("SELECT pg_has_role(current_user, $1::text::name, 'USAGE')", &[owner]).map_err(refused)?.get(0))
+}
+
+/// The ones that belong to someone else, so this login can't change them. With what would help. `around` says that they only have to be
+/// made again because of something else.
+fn not_theirs(real: &mut Client, names: &[&Name], there: &There, around: bool) -> Result<Vec<String>> {
+    let (mut problems, login) = (Vec::new(), &there.login);
+    let mut others: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in names {
+        if !owns(real, name, there)? {
+            others.entry(there.all.hands[*name].owner.clone()).or_default().push(name.to_string());
+        }
+    }
+    for (owner, names) in others {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let why = match (around, names.len()) {
+            (false, _) => String::new(),
+            (true, 1) => format!("{} shows something that gets another shape, so it has to be made again. ", names[0]),
+            (true, _) => format!("{} show something that gets another shape, so they have to be made again. ", some(&names)),
+        };
+        let sql = "SELECT rolsuper OR pg_has_role(oid, current_user, 'MEMBER') FROM pg_roles WHERE rolname = $1";
+        if real.query_opt(sql, &[&owner]).map_err(refused)?.is_some_and(|row| row.get(0)) {
+            // Either that one may do everything, so nobody else should become a part of it. Or it's a part of this one already, and
+            // Postgres doesn't let that go in a circle.
+            let give: Vec<String> =
+                names.iter().map(|name| format!("ALTER TABLE {} OWNER TO {}", Name::read(name).sql(), quote_ident(login))).collect();
+            problems.push(format!(
+                "{why}The login {login} can't change {}, because {owner} owns that. To allow it: {}.",
+                some(&names),
+                give.join("; ")
+            ));
+            continue;
+        }
+        problems.push(format!(
+            "{why}The login {login} can't change {}, because {owner} owns that. To allow it: GRANT {} TO {}.",
+            some(&names),
+            quote_ident(&owner),
+            quote_ident(login)
+        ));
     }
     Ok(problems)
 }
@@ -1474,7 +1877,10 @@ impl Rehearsal {
     /// Whether the files of the project are still those of this version.
     pub fn unchanged(&self, root: &Path) -> Result<bool> {
         let Some((code, hash)) = self.code.get() else { return Ok(true) };
-        let now = files::code(root, &lock(&self.bench).written())?;
+        let now = match self.pipeline.dbt {
+            Some(_) => dbt::files(root, &Settings::read(root))?,
+            None => files::code(root, &lock(&self.bench).written())?,
+        };
         Ok(now == *code && files::hash(root, &now)? == *hash)
     }
 
@@ -1538,7 +1944,8 @@ impl Rehearsal {
         };
         let entries = change(&swap, entry, |entry| {
             let entry = Entry { released_at: now(), ..entry.clone() };
-            let local = Local { entry, place: place(&self.target), written: written.clone(), memory: self.runner.memory() };
+            let (place, written, memory, ways) = (place(&self.target), written.clone(), self.runner.memory(), self.ways.clone());
+            let local = Local { entry, place, written, memory, ways };
             fs::write(kept.join(LOCAL), serde_json::to_vec_pretty(&local)?)?;
             fs::create_dir_all(&releases)?;
             let place = releases.join(&release.id);
@@ -1592,7 +1999,7 @@ fn forget(releases: &Path, entries: &[Entry], last: &Entry) {
 }
 
 pub(super) fn history(root: &Path, target: &str) -> Result<Vec<Line>> {
-    let Known { project, target: address, entries } = known(root, target)?;
+    let Known { project, target: address, entries } = known(root, &Settings::read(root), target)?;
     let standing: Vec<u64> = standing(&entries, &project, target).iter().map(|entry| entry.number).collect();
     let mut client = address.connect(None)?;
     let last = entries.iter().find(|entry| Some(&entry.number) == standing.last());
@@ -1607,7 +2014,7 @@ pub(super) fn history(root: &Path, target: &str) -> Result<Vec<Line>> {
 
 /// The last release, as long as it can be undone.
 fn last(root: &Path, target: &str) -> Result<(Address, Entry)> {
-    let Known { project, target: address, entries } = known(root, target)?;
+    let Known { project, target: address, entries } = known(root, &Settings::read(root), target)?;
     let entry = standing(&entries, &project, target).last().copied().cloned();
     let entry = entry.with_context(|| format!("There is no release of {project} in {target} to undo."))?;
     if record(&mut address.connect(None)?, &entry)?.is_none() {

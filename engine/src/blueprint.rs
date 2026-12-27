@@ -179,6 +179,18 @@ pub struct Link {
 }
 
 impl Link {
+    /// The columns that it leads to, the way they're written in SQL.
+    pub fn columns(&self) -> Vec<String> {
+        let mut quoted = false;
+        // Between quotes, anything can belong to a name.
+        let mut is_sign = |letter: char| {
+            quoted ^= letter == '"';
+            !quoted
+        };
+        let inside: String = self.tail.chars().skip(1).take_while(|letter| !(is_sign(*letter) && *letter == ')')).collect();
+        inside.split(|letter| is_sign(letter) && letter == ',').map(|name| name.trim_start().to_string()).collect()
+    }
+
     pub fn add(&self, from: &Name, to: &Name) -> String {
         let (name, from) = (quote_ident(&self.name), from.sql());
         let comment = self.comment.is_some().then(|| format!("; {}", say(&format!("CONSTRAINT {name} ON {from}"), &self.comment)));
@@ -503,6 +515,17 @@ impl View {
 
     pub fn keeps_rows(&self) -> bool {
         self.stored && !self.empty
+    }
+
+    /// A plain table with the same columns, for whoever only reads it.
+    pub fn flat(&self) -> Table {
+        let field = |field: &Field| Field {
+            name: field.name.clone(),
+            kind: field.kind.clone(),
+            collation: field.collation.clone(),
+            ..Field::default()
+        };
+        Table { fields: self.fields.iter().map(field).collect(), ..Table::default() }
     }
 
     fn query(&self) -> &str {
@@ -1134,7 +1157,7 @@ impl Blueprint {
         all.map(|(on, about, hands)| (on.clone(), Guarded { about, number: self.marks.get(&on).copied(), hands })).collect()
     }
 
-    /// The tables and views that a view shows something of, also by way of other views.
+    /// The columns of a table or a view.
     pub fn columns(&self, name: &Name) -> Option<Vec<Column>> {
         self.tables.get(name).map(Table::columns).or_else(|| self.views.get(name).map(View::columns))
     }
@@ -1467,4 +1490,23 @@ pub fn plainly<T>(client: &mut Client, read_only: bool, work: impl FnOnce(&mut p
     let result = work(&mut t)?;
     t.commit().map_err(refused)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_knows_where_it_leads() {
+        let columns = |tail: &str| {
+            Link {
+                tail: tail.into(),
+                ..serde_json::from_value(serde_json::json!({"name": "a", "to": {"schema": "b", "name": "c"}, "head": "", "tail": ""}))
+                    .unwrap()
+            }
+            .columns()
+        };
+        assert_eq!(columns("(id) ON DELETE CASCADE"), ["id"]);
+        assert_eq!(columns("(id, \"a, (b)\", \"say \"\"hi\"\"\")"), ["id", "\"a, (b)\"", "\"say \"\"hi\"\"\""]);
+    }
 }

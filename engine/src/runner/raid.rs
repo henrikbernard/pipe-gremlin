@@ -569,10 +569,10 @@ impl Runner {
     /// Fails when someone changed a step since the raid began, also in gremlin.yml. The answer is whether someone saved a file
     /// of a dbt project since the last time, even if nothing comes out in another way.
     fn unless_edited(&self, raid: &Raid) -> Result<bool> {
-        let settings = raid.setup.settings.again(&self.root);
+        let settings = self.settings(&raid.setup);
         let mut seen = lock(&raid.seen);
         let last = seen.as_ref().unwrap_or(&raid.setup.pipeline);
-        let loaded = Pipeline::read(&self.root, &settings, &mut lock(&self.library), Some(last));
+        let loaded = self.reread(&settings, last);
         let now = match loaded {
             Ok(mut now) => {
                 let notebook = lock(&self.notebook);

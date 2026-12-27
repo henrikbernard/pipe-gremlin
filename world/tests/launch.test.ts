@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Cargo, Column, Entry, Pad, Run, Stage } from "../src/api";
-import { changed, differences, EMPTY, LAUNCH_PAD, namesText, padRemark, platesOf, progressText, rocketOn, rowsOf, shellWord, summary, waitingText, working } from "../src/launch";
+import type { Cargo, Column, Entry, Pad, Project, Run, Stage } from "../src/api";
+import { changed, differences, EMPTY, LAUNCH_PAD, namesText, padRemark, platesOf, progressText, rocketOn, rowsOf, shellWord, summary, targetRecipe, waitingText, working } from "../src/launch";
 
 const column = (name: string): Column => ({ name, type: "INTEGER" });
 const cargo = (node: string, change: Cargo["change"], more: Partial<Cargo> = {}): Cargo => ({
@@ -49,6 +49,15 @@ describe("what a release changes", () => {
     expect(["prod", "prod-eu.west", "productie_ü"].map(shellWord)).toEqual(["prod", "prod-eu.west", "productie_ü"]);
     expect(shellWord("prod west")).toBe("'prod west'");
     expect(shellWord("it's; rm -rf ~")).toBe("'it'\\''s; rm -rf ~'");
+  });
+  it("shows what a target for production looks like", () => {
+    const project = (way: Project["way"]): Project => ({ name: "my shop", target: "dev", way, notices: [], nodes: [] });
+    expect(targetRecipe(project("dbt")).code).toBe("    prod:\n      type: duckdb\n      path: my_shop_prod.duckdb");
+    expect(targetRecipe(project("own")).code).toBe("targets:\n  prod: PROD_DB");
+    const { code, where } = targetRecipe(project("dbt-on-postgres"));
+    expect(code.split("\n").slice(0, 3)).toEqual(["    prod:", "      type: postgres", "      host: \"{{ env_var('PROD_HOST') }}\""]);
+    expect(code).toContain("dbname: my_shop\n");
+    expect(where).toContain("profiles.yml");
   });
   it("sums it up", () => {
     const items = [cargo("a", "new"), cargo("b", "changed"), cargo("c", "shuffled"), cargo("d", "same")];

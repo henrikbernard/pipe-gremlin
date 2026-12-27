@@ -8,7 +8,7 @@ Gremlin turns it around. It builds and checks everything next to production firs
 rehearse  →  attack  →  look and confirm  →  swap  →  undo, if you want
 ```
 
-This guide is about dbt projects on DuckDB files. dbt on Postgres [can't be released yet](postgres.md#dbt-on-postgres). [Your own code on Postgres](custom-code.md#releases) goes the same way, with the same commands and the same launch pad. That guide says what's different there.
+This guide is about dbt projects on DuckDB files. [dbt on Postgres](postgres.md#releases) and [your own code on Postgres](custom-code.md#releases) go the same way, with the same commands and the same launch pad. Those guides say what's different there.
 
 ## How a deploy goes
 
@@ -84,7 +84,7 @@ With DuckDB 2.0.1 on Linux:
 
 ## What it can't do yet
 
-- Other warehouses than DuckDB files, sending alerts, and deciding who may deploy.
+- Other warehouses than DuckDB files and Postgres, sending alerts, and deciding who may deploy.
 - While Gremlin builds and compares a release, other programs can read production but not write to it. During the attacks they get a turn after every raw table.
 - Every rehearsal copies incremental tables as a whole. For very large ones that takes time and disk space.
 - Undo doesn't bring back a view that already gave nothing but an error before the release.

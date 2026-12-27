@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsString,
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
@@ -13,7 +14,8 @@ use serde_json::{Map, Value as Json};
 use walkdir::WalkDir;
 
 use crate::{
-    jinja::{Jinja, NOT_YET, Relation, Seen, Target, quote_ident, quote_text, render_profile_text},
+    jinja::{Jinja, NOT_YET, Relation, Seen, Target, asked_by, only_settings, quote_ident, quote_text, render_profile_text},
+    pipeline::Settings,
     postgres::Address,
     yaml,
 };
@@ -240,21 +242,28 @@ impl Project {
 
     /// What profiles.yml says about the target.
     pub fn profile(site: &Site) -> Result<Profile> {
-        let (yml, name) = read_project(&site.files)?;
-        let profile = text(&yml["profile"]).unwrap_or(name);
-        read_profile(&site.root, &profile, site.target.as_deref(), &mut Notices::default())
+        Self::profile_with(site, &Settings::read(&site.root))
     }
 
-    /// Where the database of a project on Postgres is, and who to be there if that's someone else than who logs in.
-    pub fn postgres(root: &Path) -> Result<(Address, Option<String>)> {
-        let (yml, name) = read_project(root)?;
+    /// The same for whoever already knows what's in .env.
+    pub fn profile_with(site: &Site, file: &Settings) -> Result<Profile> {
+        let (yml, name) = read_project(&site.files)?;
+        let profile = text(&yml["profile"]).unwrap_or(name);
+        read_profile(&site.root, &profile, site.target.as_deref(), file, &mut Notices::default())
+    }
+
+    /// Where the database of a project on Postgres is, for this target.
+    pub fn postgres(site: &Site, file: &Settings) -> Result<Address> {
+        let (yml, name) = read_project(&site.files)?;
         let name = text(&yml["profile"]).unwrap_or(name);
-        let target = read_profile(root, &name, None, &mut Notices::default())?.target;
-        let output = find_profile(root, &name)?.unwrap_or_default()["outputs"][&target].take();
-        let get = |keys: &[&str]| -> Result<Option<String>> {
-            let written = keys.iter().find_map(|key| text(&output[key]));
-            written.map(|t| render_profile_text(&t)).transpose().map_err(|why| anyhow::anyhow!("profiles.yml: {why}"))
-        };
+        let Profile { target, engine, .. } = read_profile(&site.root, &name, site.target.as_deref(), file, &mut Notices::default())?;
+        if engine != "postgres" {
+            let engine = if engine.is_empty() { "nothing that Gremlin knows" } else { &engine };
+            bail!("This project builds on Postgres, and '{target}' is on {engine}. A release can't go from one to the other.");
+        }
+        let output = find_profile(&site.root, &name)?.unwrap_or_default()["outputs"][&target].take();
+        let get =
+            |keys: &[&str]| filled_in(keys.iter().map(|key| &output[key]).find(|value| text(value).is_some()).unwrap_or(&Json::Null), file);
         let mut parts = Vec::new();
         for (key, names) in [
             ("host", &["host"][..]),
@@ -274,12 +283,21 @@ impl Project {
         if address.setting("dbname").is_none() {
             bail!("profiles.yml: the output {target} doesn't say which database it is (dbname)");
         }
-        Ok((address, get(&["role"])?.filter(|role| !role.is_empty())))
+        Ok(address.acting_as(get(&["role"])?.as_deref()))
     }
 
-    /// The variables in dbt_project.yml, as they're written there.
+    /// The settings that anything in profiles.yml takes this from. That can also be there for another project.
+    pub fn asked_for(root: &Path, file: &Settings, keys: &[&str]) -> Result<BTreeSet<String>> {
+        let all = profile_file(root).map(|path| read_yaml(&path)).transpose()?.unwrap_or_default();
+        let inside = |value: &Json| value.as_object().into_iter().flatten().map(|(_, value)| value.clone()).collect::<Vec<_>>();
+        let outputs = inside(&all).into_iter().flat_map(|profile| inside(&profile["outputs"]));
+        let values = outputs.flat_map(|output| keys.iter().filter_map(|key| text(&output[key])).collect::<Vec<_>>());
+        Ok(values.flat_map(|value| asked_by(&value, file)).collect())
+    }
+
+    /// The variables of a project on Postgres, as they're written there. dbt also takes them from a file of their own.
     pub fn vars(root: &Path) -> Result<String> {
-        Ok(read_project(root)?.0["vars"].to_string())
+        Ok(read_project(root)?.0["vars"].to_string() + &fs::read_to_string(root.join("vars.yml")).unwrap_or_default())
     }
 
     /// The folder for hand-written checks.
@@ -288,28 +306,37 @@ impl Project {
         Ok(folders.first().map_or("tests".into(), |folder| folder.to_string_lossy().into_owned()))
     }
 
-    /// Every output in profiles.yml.
-    pub fn outputs(root: &Path) -> Result<Vec<Output>> {
-        let (yml, name) = read_project(root)?;
+    /// Every output in profiles.yml, with where `place` says that it leads. `files` has the version of the project that this is about, and
+    /// `file` what's in .env.
+    pub fn outputs(root: &Path, files: &Path, file: &Settings, place: impl Fn(&Site) -> Result<String>) -> Result<Vec<Output>> {
+        let (yml, name) = read_project(files)?;
         let profile = text(&yml["profile"]).unwrap_or(name);
         let Some(all) = find_profile(root, &profile)? else { return Ok(Vec::new()) };
-        let usual = text(&all["target"]).and_then(|t| render_profile_text(&t).ok()).unwrap_or_else(|| "default".into());
+        let usual = chosen(&all, None, file).map_or_else(|_| "default".into(), |(target, _)| target);
         let names = all["outputs"].as_object().into_iter().flatten().map(|(name, _)| name.clone());
         let outputs = names.map(|name| {
-            let place = read_profile(root, &profile, Some(&name), &mut Notices::default()).and_then(|p| {
-                if name.trim().is_empty() {
-                    bail!("Give this target a name, so you can type it to confirm a release.");
-                }
-                p.place().map(Path::to_path_buf)
-            });
-            let shown = |path: PathBuf| path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+            let place = if name.trim().is_empty() {
+                Err(anyhow::anyhow!("Give this target a name, so you can type it to confirm a release."))
+            } else {
+                place(&Site { root: root.into(), files: files.into(), target: Some(name.clone()), home: None })
+            };
             let (file, problem) = match place {
-                Ok(path) => (Some(shown(path)), None),
+                Ok(place) => (Some(place), None),
                 Err(why) => (None, Some(format!("{why:#}"))),
             };
             Output { usual: name == usual, name, file, problem }
         });
         Ok(outputs.collect())
+    }
+
+    /// The same for a project on DuckDB, where every one of them is a file.
+    pub fn databases(root: &Path) -> Result<Vec<Output>> {
+        let file = Settings::read(root);
+        Self::outputs(root, root, &file, |site| {
+            let profile = Self::profile_with(site, &file)?;
+            let path = profile.place()?;
+            Ok(path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned())
+        })
     }
 
     /// Every file that dbt reads for this project, seen from its folder. Never the profile, because that
@@ -319,24 +346,51 @@ impl Project {
         let mut found = BTreeSet::new();
         for (key, default) in FOLDERS {
             for folder in folders(&yml, key, default) {
-                let inside = folder.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-                if !inside {
-                    bail!(
-                        "dbt_project.yml has {key} outside the project ({}), so Gremlin can't keep a copy of this version.",
-                        folder.display()
-                    );
-                }
+                stays_inside(key, &folder)?;
                 let files = walk(&root.join(folder), &["sql", "yml", "yaml", "csv", "py", "md"])?;
                 found.extend(files.iter().filter_map(|path| Some(path.strip_prefix(root).ok()?.to_path_buf())));
             }
         }
         let own = ["dbt_project.yml", "packages.yml", "dependencies.yml", "package-lock.yml", "selectors.yml"].map(PathBuf::from);
         found.extend(own.into_iter().filter(|name| root.join(name).is_file()));
-        // However it gets there: through another folder, or a link.
-        let profile = profile_file(root).and_then(|file| file.canonicalize().ok());
-        let secret = |path: &Path| profile.is_some() && root.join(path).canonicalize().ok() == profile;
-        found.retain(|path| path != Path::new("profiles.yml") && !secret(path));
-        Ok(found.into_iter().collect())
+        Ok(without_profile(root, found).into_iter().collect())
+    }
+
+    /// The folder for the packages of a project on Postgres, seen from the project. `file` has what's in .env.
+    pub fn packages(root: &Path, file: &Settings) -> Result<PathBuf> {
+        Ok(direct(&text(&with_places(root, file)?["packages-install-path"]).unwrap_or_else(|| "dbt_packages".into())))
+    }
+
+    /// Every file of a project on Postgres that dbt itself reads, seen from its folder. That's more than what Gremlin's own engine
+    /// takes. Packages aren't in here.
+    pub fn read_by_dbt(root: &Path, file: &Settings) -> Result<BTreeSet<PathBuf>> {
+        Ok(without_profile(root, read_by_dbt(root, file, "")?))
+    }
+
+    /// The same for the packages that someone installed. git doesn't have those, so a version that's kept needs its own.
+    pub fn read_in_packages(root: &Path, file: &Settings) -> Result<BTreeSet<PathBuf>> {
+        let mut found = BTreeSet::new();
+        for (package, whose) in installed(root, file)? {
+            found.extend(read_by_dbt(&root.join(&package), file, &whose)?.into_iter().map(|file| package.join(file)));
+        }
+        Ok(without_profile(root, found))
+    }
+
+    /// The folders of a project on Postgres that an environment variable decides about, also in its packages. With what asks for them.
+    pub fn folders(root: &Path, file: &Settings) -> Result<BTreeSet<(String, String)>> {
+        let mut all = BTreeSet::new();
+        let own = (PathBuf::new(), String::new());
+        for (package, whose) in installed(root, file)?.into_iter().chain([own]) {
+            let folder = root.join(&package);
+            places(&folder, file, &whose)?;
+            let (written, filled) = (read_project(&folder)?.0, with_places(&folder, file)?);
+            for (key, value) in filled.as_object().into_iter().flatten().filter(|(key, value)| written[key.as_str()] != **value) {
+                let values = if let Json::Array(values) = value { values.clone() } else { vec![value.clone()] };
+                let seen = values.iter().filter_map(text).map(|value| package.join(direct(&value)).display().to_string());
+                all.extend(seen.map(|folder| (format!("{key}{whose}"), folder)));
+            }
+        }
+        Ok(all)
     }
 
     /// The same project, but with one raw table swapped for a copy that can be broken, and with
@@ -424,7 +478,7 @@ impl Loader {
         let (yml, name) = read_project(&site.files)?;
         let mut notices = Notices::default();
         let profile_name = text(&yml["profile"]).unwrap_or_else(|| name.clone());
-        let profile = read_profile(&site.root, &profile_name, site.target.as_deref(), &mut notices)?;
+        let profile = read_profile(&site.root, &profile_name, site.target.as_deref(), &Settings::read(&site.root), &mut notices)?;
         let home = match site.home {
             Some(home) => home.to_string(),
             None => profile.place().map(|_| profile.main.clone().unwrap_or_default())?,
@@ -1460,6 +1514,8 @@ fn read_project(folder: &Path) -> Result<(Json, String)> {
     Ok((yml, name))
 }
 
+/// The setting for folders with descriptions of what the data means.
+const OSI: &str = "osi-paths";
 /// The folders in which dbt looks for files, and what they're called when nobody says.
 const FOLDERS: [(&str, &str); 7] = [
     ("model-paths", "models"),
@@ -1472,8 +1528,106 @@ const FOLDERS: [(&str, &str); 7] = [
 ];
 
 fn folders(yml: &Json, key: &str, default: &str) -> Vec<PathBuf> {
-    let listed = yml[key].as_array().map(|a| a.iter().filter_map(text).map(PathBuf::from).collect());
-    listed.unwrap_or_else(|| vec![default.into()])
+    listed(yml, key).unwrap_or_else(|| vec![default.into()])
+}
+
+fn listed(yml: &Json, key: &str) -> Option<Vec<PathBuf>> {
+    Some(yml[key].as_array()?.iter().filter_map(text).map(|folder| direct(&folder)).collect())
+}
+
+/// A path without anything that doesn't lead anywhere, such as "./". So there's only one way to write it.
+fn direct(path: &str) -> PathBuf {
+    Path::new(path).components().filter(|part| *part != Component::CurDir).collect()
+}
+
+/// Whether a copy of the project can have this folder in it.
+fn stays_inside(key: &str, folder: &Path) -> Result<()> {
+    // dbt can also fill in other things than settings, such as the name of the target.
+    if ["{{", "{%"].iter().any(|sign| folder.to_string_lossy().contains(sign)) {
+        bail!("dbt_project.yml has {key} that Gremlin can't fill in ({}), so it can't keep a copy of this version.", folder.display());
+    }
+    if !folder.components().all(|part| matches!(part, Component::Normal(_))) {
+        bail!("dbt_project.yml has {key} outside the project ({}), so Gremlin can't keep a copy of this version.", folder.display());
+    }
+    Ok(())
+}
+
+/// Leaves out the profile, because that can have passwords in it. However it gets in there: through another folder, or a link.
+fn without_profile(root: &Path, mut files: BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let profile = profile_file(root).and_then(|file| file.canonicalize().ok());
+    let secret = |path: &Path| profile.is_some() && root.join(path).canonicalize().ok() == profile;
+    files.retain(|path| path != Path::new("profiles.yml") && !secret(path));
+    files
+}
+
+/// The packages that someone installed, seen from the project, and how to talk about their settings.
+fn installed(root: &Path, file: &Settings) -> Result<Vec<(PathBuf, String)>> {
+    let packages = Project::packages(root, file)?;
+    stays_inside("packages-install-path", &packages)?;
+    let names = fs::read_dir(root.join(&packages)).into_iter().flatten().flatten().map(|package| package.file_name());
+    // One that starts like this isn't a package, and without this file, dbt refuses to go on by itself.
+    let counts =
+        |name: &OsString| !name.to_string_lossy().starts_with("__") && root.join(&packages).join(name).join("dbt_project.yml").is_file();
+    Ok(names.filter(counts).map(|name| (packages.join(&name), format!(" of the package {}", name.to_string_lossy()))).collect())
+}
+
+/// What's in dbt_project.yml, with the names of all folders filled in. dbt does that as well.
+fn with_places(root: &Path, file: &Settings) -> Result<Json> {
+    let (mut yml, _) = read_project(root)?;
+    let places = yml.as_object_mut().into_iter().flatten().filter(|(key, _)| key.ends_with("-paths") || key.ends_with("-path"));
+    for value in places.flat_map(|(_, value)| if let Json::Array(all) = value { all.iter_mut().collect() } else { vec![value] }) {
+        // What Gremlin can't fill in is a question for dbt itself.
+        if let Some(Ok(Some(place))) = text(value).filter(|text| only_settings(text)).map(|_| filled_in(value, file)) {
+            *value = place.into();
+        }
+    }
+    Ok(yml)
+}
+
+/// The folders where dbt looks for the files of a project or a package, seen from there. `whose` says which one it is.
+fn places(root: &Path, file: &Settings, whose: &str) -> Result<Vec<(String, PathBuf)>> {
+    let yml = with_places(root, file)?;
+    let mut all: Vec<(&str, PathBuf)> = Vec::new();
+    for (key, default) in FOLDERS {
+        all.extend(folders(&yml, key, default).into_iter().map(|folder| (key, folder)));
+    }
+    // Descriptions are in the same folders, unless someone says otherwise.
+    for (key, usual) in [("docs-paths", &[][..]), (OSI, &["osi", "OSI"])] {
+        let own = listed(&yml, key).unwrap_or_else(|| usual.iter().map(PathBuf::from).collect());
+        all.extend(own.into_iter().map(|folder| (key, folder)));
+    }
+    let all: Vec<(String, PathBuf)> = all.into_iter().map(|(key, folder)| (format!("{key}{whose}"), folder)).collect();
+    all.iter().try_for_each(|(key, folder)| stays_inside(key, folder))?;
+    Ok(all)
+}
+
+/// Everything that dbt itself looks at in the folder of a project or a package, seen from there.
+fn read_by_dbt(root: &Path, file: &Settings, whose: &str) -> Result<BTreeSet<PathBuf>> {
+    let mut found = BTreeSet::new();
+    for (key, folder) in places(root, file, whose)? {
+        let kinds = ["sql", "yml", "yaml", "csv", "py", "js", "md", "jinja", "jinja2", "j2"];
+        let files = walk(&root.join(folder), if key.starts_with(OSI) { &["json"] } else { &kinds })?;
+        found.extend(files.iter().filter_map(|path| Some(path.strip_prefix(root).ok()?.to_path_buf())));
+    }
+    let own = [
+        "dbt_project.yml",
+        "packages.yml",
+        "dependencies.yml",
+        "package-lock.yml",
+        "selectors.yml",
+        "vars.yml",
+        "catalogs.yml",
+        ".dbtignore",
+    ];
+    found.extend(own.into_iter().map(PathBuf::from).filter(|name| root.join(name).is_file()));
+    // This one is about passwords instead of models, also when it's from a package that's in one of these folders. The same goes for
+    // whatever leads to the same file.
+    let real = |file: &Path| root.join(file).canonicalize().ok();
+    let is_profile = |file: &Path| file.ends_with("profiles.yml") && root.join(file).with_file_name("dbt_project.yml").is_file();
+    let own = PathBuf::from("profiles.yml");
+    let secret: BTreeSet<PathBuf> = found.iter().chain([&own]).filter(|file| is_profile(file)).filter_map(|file| real(file)).collect();
+    found.retain(|file| !is_profile(file) && real(file).is_none_or(|file| !secret.contains(&file)));
+    Ok(found)
 }
 
 fn skipped(what: &str) -> String {
@@ -1510,7 +1664,7 @@ impl Profile {
     /// The file that dbt builds in, if a release can go there.
     pub fn place(&self) -> Result<&Path> {
         if self.engine != "duckdb" {
-            bail!("Gremlin can only deploy to DuckDB files so far, and '{}' isn't one.", self.target);
+            bail!("From a project on DuckDB, Gremlin can only deploy to DuckDB files, and '{}' isn't one.", self.target);
         }
         let main = self.databases.iter().find(|(alias, _)| self.main.as_ref() == Some(alias));
         let main = main.with_context(|| format!("'{}' has no DuckDB file of its own, so there's nothing to deploy to.", self.target))?;
@@ -1532,7 +1686,30 @@ const HARMLESS: [&str; 10] = [
     "enable_progress_bar",
 ];
 
-fn read_profile(root: &Path, name: &str, wanted: Option<&str>, notices: &mut Notices) -> Result<Profile> {
+/// What a value in profiles.yml comes down to.
+fn filled_in(value: &Json, file: &Settings) -> Result<Option<String>> {
+    // It counts the lines in this value, and nobody else does.
+    let told = |why: String| anyhow::anyhow!("profiles.yml: {}", why.strip_prefix("Line 1: ").unwrap_or(&why));
+    text(value).map(|t| render_profile_text(&t, file)).transpose().map_err(told)
+}
+
+/// The output that someone means, and the settings that it can ask for besides those in the terminal. dbt also takes them from .env,
+/// and `file` has those. Gremlin's own engine, for DuckDB, doesn't do that anywhere, so there it doesn't count here either.
+fn chosen(profile: &Json, wanted: Option<&str>, file: &Settings) -> Result<(String, Settings)> {
+    let target = |file: &Settings| match wanted {
+        Some(target) => Ok(target.to_string()),
+        None => filled_in(&profile["target"], file).map(|target| target.unwrap_or_else(|| "default".into())),
+    };
+    let (plain, found) = (target(&Settings::default()), target(file));
+    let kind = |target: &Result<String>| text(&profile["outputs"][target.as_ref().ok()?]["type"]);
+    match (kind(&plain).as_deref(), kind(&found).as_deref()) {
+        // What .env says can also be about something else.
+        (_, Some("duckdb")) | (Some("duckdb"), None) => Ok((plain?, Settings::default())),
+        _ => Ok((found?, file.clone())),
+    }
+}
+
+fn read_profile(root: &Path, name: &str, wanted: Option<&str>, file: &Settings, notices: &mut Notices) -> Result<Profile> {
     let blank = Profile { name: name.into(), threads: 1, path: ":memory:".into(), ..Profile::default() };
     let nothing = Profile { target: "dev".into(), schema: "main".into(), ..blank.clone() };
     let profile = match (find_profile(root, name)?, wanted) {
@@ -1546,13 +1723,8 @@ fn read_profile(root: &Path, name: &str, wanted: Option<&str>, notices: &mut Not
             return Ok(nothing);
         }
     };
-    let show = |value: &Json| -> Result<Option<String>> {
-        text(value).map(|t| render_profile_text(&t)).transpose().map_err(|e| anyhow::anyhow!("profiles.yml: {e}"))
-    };
-    let target = match wanted {
-        Some(target) => target.to_string(),
-        None => show(&profile["target"])?.unwrap_or_else(|| "default".into()),
-    };
+    let (target, file) = chosen(&profile, wanted, file)?;
+    let show = |value: &Json| filled_in(value, &file);
     let output = &profile["outputs"][&target];
     if output.is_null() {
         bail!("profiles.yml: '{name}' has no output called '{target}'");
@@ -1708,4 +1880,114 @@ pub fn hash(parts: &[&str]) -> String {
         }
     }
     format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_version_has_everything_that_dbt_reads() {
+        let project = "name: shop\nmodel-paths: [\"{{ env_var('GREMLIN_TEST_MODELS') }}\"]\npackages-install-path: ./deps";
+        let dir = folder(&[
+            ("dbt_project.yml", project),
+            (".env", "GREMLIN_TEST_MODELS=sql\n"),
+            ("vars.yml", "vars: {a: 1}"),
+            ("sql/a.sql", ""),
+            ("sql/a.txt", ""),
+            ("sql/profiles.yml", "This is about models."),
+            ("models/old.sql", ""),
+            ("macros/cents.sql", ""),
+            ("profiles.yml", "This has a password."),
+            ("target/compiled.sql", ""),
+            ("deps/one/dbt_project.yml", "name: one"),
+            ("deps/one/models/b.sql", ""),
+            ("deps/one/profiles.yml", ""),
+            ("deps/one/ci/c.sql", ""),
+            ("deps/all/dbt_project.yml", "name: all\nmacro-paths: [./]"),
+            ("deps/all/e.sql", ""),
+            ("deps/all/profiles.yml", "This has a password as well."),
+            ("deps/two/models/d.sql", ""),
+            ("deps/__three/dbt_project.yml", "name: three"),
+        ]);
+        #[cfg(unix)]
+        for (from, to) in [("secrets.txt", "profiles.yml"), ("profiles.yml", "vars.yml")] {
+            // One leads to the other, and that one leads on to where the password really is.
+            fs::write(dir.path().join("deps/one/secrets.txt"), "This has a password too.").unwrap();
+            let _ = fs::remove_file(dir.path().join("deps/one").join(to));
+            std::os::unix::fs::symlink(from, dir.path().join("deps/one").join(to)).unwrap();
+        }
+        let settings = Settings::read(dir.path());
+        assert_eq!(Project::folders(dir.path(), &settings).unwrap(), BTreeSet::from([("model-paths".into(), "sql".into())]));
+        let names = |files: Result<BTreeSet<PathBuf>>| files.unwrap().iter().map(|file| file.display().to_string()).collect::<Vec<_>>();
+        let own = ["dbt_project.yml", "macros/cents.sql", "sql/a.sql", "sql/profiles.yml", "vars.yml"];
+        assert_eq!(names(Project::read_by_dbt(dir.path(), &settings)), own);
+        let packages = ["deps/all/dbt_project.yml", "deps/all/e.sql", "deps/one/dbt_project.yml", "deps/one/models/b.sql"];
+        assert_eq!(names(Project::read_in_packages(dir.path(), &settings)), packages);
+
+        // A copy of this version wouldn't have these.
+        for (key, problem) in [
+            ("macro-paths: [../macros]", "has macro-paths outside the project (../macros)"),
+            ("packages-install-path: /opt/deps", "has packages-install-path outside the project (/opt/deps)"),
+            ("test-paths: ['checks/{{ target.name }}']", "has test-paths that Gremlin can't fill in (checks/{{ target.name }})"),
+            ("test-paths: [\"{{ 'a' if target is defined else 'b' }}\"]", "has test-paths that Gremlin can't fill in"),
+        ] {
+            fs::write(dir.path().join("dbt_project.yml"), format!("name: shop\n{key}")).unwrap();
+            let all = Project::read_by_dbt(dir.path(), &settings).and_then(|_| Project::read_in_packages(dir.path(), &settings));
+            let why = all.unwrap_err().to_string();
+            assert!(why.contains(problem), "{why}");
+            assert_eq!(Project::folders(dir.path(), &settings).unwrap_err().to_string(), why);
+        }
+
+        // The packages can also be in one of the other folders.
+        fs::write(dir.path().join("dbt_project.yml"), "name: shop\ndocs-paths: [deps]\npackages-install-path: deps").unwrap();
+        let all = names(Project::read_by_dbt(dir.path(), &settings));
+        assert!(all.contains(&"deps/one/ci/c.sql".into()) && !all.iter().any(|file| file.contains("profiles")), "{all:?}");
+    }
+
+    /// dbt reads .env, and Gremlin's own engine doesn't.
+    #[test]
+    fn a_profile_can_ask_for_what_is_in_env() {
+        let profile = "shop:
+  target: \"{{ env_var('GREMLIN_TEST_TARGET', 'file') }}\"
+  outputs:
+    file: {type: duckdb, path: \"{{ env_var('GREMLIN_TEST_PLACE', 'usual') }}.duckdb\"}
+    server: {type: postgres, host: \"{{ env_var('GREMLIN_TEST_PLACE') }}\", user: me, dbname: shop, schema: main, role: Owner}
+";
+        let env = "GREMLIN_TEST_PLACE=db.example\n";
+        let dir = folder(&[("dbt_project.yml", "name: shop"), ("profiles.yml", profile), (".env", env)]);
+        let site = |target: Option<&str>| Site { target: target.map(String::from), home: None, ..Site::workshop(dir.path()) };
+        let settings = || Settings::read(dir.path());
+        let address = Project::postgres(&site(Some("server")), &settings()).unwrap();
+        assert_eq!((address.host().as_str(), address.role()), ("db.example", Some("owner")));
+        assert!(Project::profile(&site(Some("file"))).unwrap().path.ends_with("usual.duckdb"));
+        assert_eq!(Project::profile(&site(None)).unwrap().target, "file");
+        let why = Project::postgres(&site(Some("file")), &settings()).unwrap_err().to_string();
+        assert!(why.contains("'file' is on duckdb"), "{why}");
+        let before = settings();
+        fs::write(dir.path().join(".env"), "").unwrap();
+        assert_eq!(Project::postgres(&site(Some("server")), &before).unwrap().host(), "db.example");
+        let why = Project::postgres(&site(Some("server")), &settings()).unwrap_err().to_string();
+        assert_eq!(why, "profiles.yml: environment variable GREMLIN_TEST_PLACE isn't set");
+        for (target, found) in [("server", "server"), ("something_else", "file")] {
+            fs::write(dir.path().join(".env"), format!("{env}GREMLIN_TEST_TARGET={target}\n")).unwrap();
+            assert_eq!(Project::profile(&site(None)).unwrap().target, found);
+        }
+
+        // Also what another project asks for, or what only turns out to be a name once it's put together.
+        let more = "bills:\n  outputs: {live: {type: postgres, host: \"{{ env_var('GREMLIN_TEST_' ~ 'FAR') }}\"}}\nconfig: {send: no}\n";
+        fs::write(dir.path().join("profiles.yml"), format!("{profile}{more}")).unwrap();
+        let asked = Project::asked_for(dir.path(), &settings(), &["host", "path"]).unwrap();
+        assert!(["GREMLIN_TEST_PLACE", "GREMLIN_TEST_FAR"].iter().all(|name| asked.contains(*name)), "{asked:?}");
+    }
 }

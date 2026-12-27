@@ -13,7 +13,7 @@ use minijinja::{
 };
 use serde_json::{Map, Value as Json};
 
-use crate::project::Profile;
+use crate::{pipeline::Settings, project::Profile};
 
 /// Enough for very large generated models, but an endless loop still stops.
 const FUEL: u64 = 20_000_000;
@@ -175,6 +175,11 @@ fn default_of(rest: &[Value], named: &Kwargs) -> Result<Option<Value>, Error> {
     }
 }
 
+/// What env_var() is about: a setting, and what it is when nobody set it. Both can also have their name in front.
+fn setting_of(name: Option<String>, rest: &[Value], named: &Kwargs) -> Result<(String, Option<Value>), Error> {
+    Ok((name.map_or_else(|| named.get("var"), Ok)?, default_of(rest, named)?))
+}
+
 /// Objects that exist in dbt but need a live warehouse session.
 #[derive(Debug)]
 struct Unsupported(&'static str, Shared);
@@ -325,12 +330,13 @@ impl Jinja {
             Some(value) => Ok(from_json(value)),
             None => default_of(&rest, &named)?.ok_or_else(|| fail(format!("var '{name}' has no value in dbt_project.yml"))),
         });
-        env.add_function("env_var", |name: String, rest: Rest<Value>, named: Kwargs| {
+        env.add_function("env_var", |name: Option<String>, rest: Rest<Value>, named: Kwargs| {
+            let (name, default) = setting_of(name, &rest, &named)?;
             // Rendered SQL is shown on screen, so secrets stay in the profile, as in dbt.
             if name.starts_with("DBT_ENV_SECRET") {
                 return Err(fail(format!("{name} is a secret and can only be used in profiles.yml")));
             }
-            read_env(&name, default_of(&rest, &named)?)
+            read_env(&name, default)
         });
 
         let s = scope.clone();
@@ -488,18 +494,66 @@ pub fn read_env(name: &str, default: Option<Value>) -> Result<Value, Error> {
     std::env::var(name).ok().map(Value::from).or(default).ok_or_else(|| fail(format!("environment variable {name} isn't set")))
 }
 
-/// Renders profiles.yml values, where secrets are allowed.
-pub fn render_profile_text(text: &str) -> Result<String, String> {
+/// Renders profiles.yml values, where secrets are allowed. `file` has what's set in the project itself, for when the terminal
+/// doesn't say.
+pub fn render_profile_text(text: &str, file: &Settings) -> Result<String, String> {
+    let file = file.clone();
+    fill_in(text, move |name, default| match file.get(name) {
+        Some(value) => Ok(value.into()),
+        None => read_env(name, default),
+    })
+}
+
+/// The settings that a value in profiles.yml asks for, also when it puts the name together itself.
+pub fn asked_by(text: &str, file: &Settings) -> BTreeSet<String> {
+    let (found, file) = (Arc::new(Mutex::new(asked(text))), file.clone());
+    let all = found.clone();
+    // One that isn't set doesn't stop this, because the next one can be.
+    let look = move |name: &str, default: Option<Value>| {
+        all.lock().unwrap_or_else(|e| e.into_inner()).insert(name.into());
+        Ok(file.get(name).map(Value::from).or(default).unwrap_or_else(|| "".into()))
+    };
+    // What doesn't work out has still asked for something.
+    let _ = fill_in(text, look);
+    std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Whether a value needs nothing but settings. Whatever else dbt knows, such as the target, nobody knows here.
+pub fn only_settings(text: &str) -> bool {
+    let env = Environment::new();
+    env.template_from_str(text).is_ok_and(|template| template.undeclared_variables(false).iter().all(|name| name == "env_var"))
+}
+
+/// Renders text that needs nothing but settings. `look` gets the name of each, and what it is when nobody set it.
+fn fill_in(text: &str, look: impl Fn(&str, Option<Value>) -> Result<Value, Error> + Send + Sync + 'static) -> Result<String, String> {
     if !text.contains("{{") && !text.contains("{%") {
         return Ok(text.into());
     }
     let mut env = Environment::new();
-    env.add_function("env_var", |name: String, rest: Rest<Value>, named: Kwargs| read_env(&name, default_of(&rest, &named)?));
+    env.add_function("env_var", move |name: Option<String>, rest: Rest<Value>, named: Kwargs| {
+        let (name, default) = setting_of(name, &rest, &named)?;
+        look(&name, default)
+    });
     // These say what kind of value it is. Here, everything is text.
     for name in ["as_number", "as_bool", "as_native", "as_text"] {
         env.add_filter(name, |value: Value| value);
     }
     env.render_str(text, ()).map_err(|e| explain(&e))
+}
+
+/// The settings that this code asks for by name.
+pub fn asked(code: &str) -> BTreeSet<String> {
+    let name = |rest: &str| {
+        let rest = rest.trim_start();
+        let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let (name, rest) = rest[1..].split_once(quote)?;
+        // With anything else behind it, it's only a part of the name.
+        rest.trim_start().starts_with([',', ')']).then(|| name.to_string())
+    };
+    let first = code.split("env_var").skip(1).filter_map(|rest| name(rest.trim_start().strip_prefix('(')?));
+    // It can also be env_var(default="…", var="…").
+    let named = code.split("var").skip(1).filter_map(|rest| name(rest.trim_start().strip_prefix('=')?));
+    first.chain(named).collect()
 }
 
 /// One readable line instead of a stack of template frames.
@@ -731,7 +785,23 @@ mod tests {
         assert_eq!(show("{{ env_var('GREMLIN_TEST_GONE', 'a') }}{{ env_var('GREMLIN_TEST_GONE', default='b') }}").unwrap(), "ab");
         assert_eq!(show("{{ config.get('gone', default='c') }}").unwrap(), "c");
         assert!(show("{{ var('gone') }}").unwrap_err().contains("no value"));
-        assert_eq!(render_profile_text("{% if env_var('GREMLIN_TEST_GONE', '') %}a{% else %}b{% endif %}").unwrap(), "b");
+        assert_eq!(
+            render_profile_text("{% if env_var('GREMLIN_TEST_GONE', '') %}a{% else %}b{% endif %}", &Settings::default()).unwrap(),
+            "b"
+        );
+    }
+
+    #[test]
+    fn finds_the_settings_that_code_asks_for() {
+        let names = |code: &str| asked_by(code, &Settings::default()).into_iter().collect::<Vec<_>>();
+        assert_eq!(names("{{ env_var('A') if env_var( \"B\", '') else env_var(var='C') }}"), ["A", "B", "C"]);
+        assert_eq!(names("{{ env_var(default='(a, b)', var = \"D\") }}"), ["D"]);
+        // Only the whole name counts, and one that isn't set doesn't keep the others out of sight.
+        assert_eq!(names("{{ env_var('A') }}.{{ env_var('D_' ~ 'E') }}{{ env_var(var='F_' ~ 'G') }}"), ["A", "D_E", "F_G"]);
+        assert!(names("env_var").is_empty() && names("{{ var('F') }}").is_empty() && asked("env_var('D_' ~ 'E')").is_empty());
+        assert_eq!(asked("env_var(default=env_var('A', '('), var='B')"), BTreeSet::from(["A".into(), "B".into()]));
+        assert!(only_settings("a") && only_settings("{{ env_var('A', 'b') | lower }}"));
+        assert!(!only_settings("{{ 'a' if target is defined else 'b' }}") && !only_settings("{{ var('A') }}") && !only_settings("{{ a"));
     }
 
     #[test]

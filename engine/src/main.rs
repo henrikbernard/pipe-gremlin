@@ -424,7 +424,9 @@ impl Lines {
         let (mark, line) = match state["status"].as_str() {
             Some("built") => {
                 let rows = state["rows"].as_u64().map(|r| format!("{} rows", group(r))).unwrap_or_default();
-                ("✓", format!("{rows:>16}  {:>6} ms", state["ms"].as_u64().unwrap_or(0)))
+                // What was there already took no time.
+                let time = state["ms"].as_u64().map(|ms| format!("  {ms:>6} ms")).unwrap_or_default();
+                ("✓", format!("{rows:>16}{time}"))
             }
             Some("skipped") => ("-", state["message"].as_str().unwrap_or_default().into()),
             Some("error") => ("✗", state["message"].as_str().unwrap_or_default().to_string()),

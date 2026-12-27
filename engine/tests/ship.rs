@@ -14,19 +14,14 @@ use std::{
 };
 
 use gremlin::{
-    production::{Entry, What},
-    release::{Change, Pad, Stage, State, Wish},
+    production::What,
+    release::{Change, Pad, Stage, Wish},
 };
-use lab::{Lab, PSQL, Shelf, lab, ready, shop};
-
-/// A project, and the production that it's released to.
-struct Dock {
-    lab: Lab,
-    pad: Pad,
-    real: postgres::Client,
-    // The last one, so nobody is connected any more.
-    _shelf: Shelf,
-}
+use lab::{
+    Lab, PSQL, Shelf,
+    dock::{Dock, Logins, cargo, lines, to_prod},
+    lab, ready, shop,
+};
 
 fn dock(lab: Option<Lab>, before: &str) -> Option<Dock> {
     let lab = lab?;
@@ -36,82 +31,7 @@ fn dock(lab: Option<Lab>, before: &str) -> Option<Dock> {
     let (server, _) = shelf.server.rsplit_once('/').unwrap();
     lab.write(".env", &format!("BUILD_DB={}\nPROD_DB={server}/{}\n", shelf.server, shelf.made[0]));
     let pad = Pad::alone(lab.dir.path()).unwrap();
-    Some(Dock { lab, pad, real, _shelf: shelf })
-}
-
-fn to_prod() -> Wish {
-    Wish { target: "prod".into(), no_attacks: true, ..Wish::default() }
-}
-
-impl Dock {
-    fn rehearse(&self, wish: &Wish) -> State {
-        self.pad.rehearse(self.pad.start().unwrap(), wish, What::Deploy).unwrap()
-    }
-
-    fn launch(&self) -> Entry {
-        let state = self.pad.state();
-        assert_eq!(state.stage, Stage::Ready, "{state:#?}");
-        self.pad.launch(self.pad.start().unwrap(), &state.id, "prod").unwrap()
-    }
-
-    fn deploy(&self) -> (State, Entry) {
-        let state = self.rehearse(&to_prod());
-        (state, self.launch())
-    }
-
-    fn refresh(&self) -> (State, Option<Entry>) {
-        self.pad.refresh(self.pad.start().unwrap(), "prod").unwrap()
-    }
-
-    fn undo(&self) -> Result<Entry, String> {
-        let line = self.pad.undoable(&self.pad.start().unwrap(), "prod").map_err(|why| format!("{why:#}"))?;
-        self.pad.undo(self.pad.start().unwrap(), "prod", &line.entry.id, "prod").map_err(|why| format!("{why:#}"))
-    }
-
-    /// One value from production.
-    fn ask(&mut self, sql: &str) -> String {
-        let row = self.real.query_one(&format!("SELECT ({sql})::text"), &[]).unwrap();
-        row.get::<_, Option<String>>(0).unwrap_or_default()
-    }
-
-    /// Everything in production, in words. Without what Gremlin keeps for itself.
-    fn all(&mut self) -> String {
-        let sql = r"SELECT string_agg(line, chr(10) ORDER BY line) FROM (
-            SELECT format('%s %s.%s %s owner %s %s', c.relkind, n.nspname, c.relname,
-                (SELECT string_agg(format('%s %s %s', attname, format_type(atttypid, atttypmod), attnotnull), ',' ORDER BY attnum)
-                 FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped),
-                c.relowner::regrole, c.relacl) ||
-                CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid)
-                     WHEN c.relkind = 'i' THEN pg_get_indexdef(c.oid)
-                     WHEN c.relkind = 'r' THEN (xpath('/row/n/text()', query_to_xml(format(
-                        'SELECT count(*) || '':'' || coalesce(sum(hashtext(x::text)::bigint), 0) AS n FROM %s x', c.oid::regclass), false, true, '')))[1]::text
-                     ELSE '' END AS line
-            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema' AND n.nspname !~ '^gremlin' AND c.relkind IN ('r', 'v', 'm', 'i', 'S')
-            UNION ALL
-            SELECT format('constraint %s %s %s', conrelid::regclass, conname, pg_get_constraintdef(oid)) FROM pg_constraint WHERE conrelid <> 0
-                AND connamespace::regnamespace::text !~ '^(pg_|gremlin|information)'
-            UNION ALL
-            SELECT format('function %s %s %s', pg_get_functiondef(oid), proowner::regrole,
-                (SELECT string_agg(a::text, ',' ORDER BY a::text) FROM unnest(coalesce(proacl, acldefault('f', proowner))) a)) FROM pg_proc WHERE pronamespace::regnamespace::text !~ '^(pg_|gremlin|information)' AND prokind <> 'a'
-        ) AS lines";
-        self.real.query_one(sql, &[]).unwrap().get::<_, Option<String>>(0).unwrap_or_default()
-    }
-}
-
-/// "changed 100 > 60 -40 +0", for everything that isn't the same.
-fn cargo(state: &State) -> BTreeMap<String, String> {
-    let count = |rows: Option<u64>| rows.map_or("?".into(), |rows| rows.to_string());
-    let changed = state.cargo.iter().filter(|item| item.change != Change::Same);
-    let line = |item: &gremlin::release::Cargo| {
-        let turn = item.leaving.zip(item.arriving).map(|(out, new)| format!(" -{out} +{new}")).unwrap_or_default();
-        format!("{:?} {} > {}{turn}", item.change, count(item.before), count(item.after))
-    };
-    changed.map(|item| (item.name.clone(), line(item))).collect()
-}
-
-fn lines(state: &State) -> Vec<String> {
-    cargo(state).into_iter().map(|(name, line)| format!("{name}: {line}")).collect()
+    Some(Dock { lab, pad, real, shelf })
 }
 
 #[test]
@@ -524,10 +444,24 @@ fn an_earlier_version_can_go_out_again() {
     let (_, entry) = dock.refresh();
     assert_eq!(entry.unwrap().version, 1);
 
+    // The same database, but nobody could tell from what it's called now.
+    let env = dock.lab.text(".env");
+    let real = env.lines().find(|line| line.starts_with("PROD_DB=")).unwrap();
+    let [host, other] = if real.contains("127.0.0.1") { ["127.0.0.1", "localhost"] } else { ["localhost", "127.0.0.1"] };
+    dock.lab.write(".env", &env.replace(real, &real.replace(host, other)));
+    let refusal = |dock: &Dock| dock.pad.refresh(dock.pad.start().unwrap(), "prod").unwrap_err().to_string();
+    let why = refusal(&dock);
+    assert!(why.contains(&format!("This would now go to {other}")) && why.contains("different than in release 4"), "{why}");
+    dock.rehearse(&Wish { from: Some(1), ..to_prod() });
+    dock.launch();
+    assert_eq!(dock.refresh().1.map(|entry| (entry.number, entry.version)), Some((6, 1)));
+    dock.lab.write(".env", &env);
+    assert!(refusal(&dock).contains(&format!("This would now go to {host}")));
+
     let folder = dock.lab.dir.path().join(".gremlin/releases");
     let first = dock.pad.history("prod").unwrap().pop().unwrap().entry;
     fs::write(folder.join(&first.id).join("project/silver.sql"), "DROP TABLE silver.visits").unwrap();
-    let why = dock.pad.refresh(dock.pad.start().unwrap(), "prod").unwrap_err().to_string();
+    let why = refusal(&dock);
     assert!(why.contains("Something changed the files"), "{why}");
 }
 
@@ -542,23 +476,6 @@ fn everything_can_be_made_again() {
     assert_eq!(lines(&state), ["silver.visits: Changed 10 > 5 -5 +0"], "{state:#?}");
     dock.launch();
     assert_eq!((dock.ask("SELECT count(*) FROM silver.visits"), dock.ask("SELECT count(*) FROM silver.mine")), ("5".into(), "1".into()));
-}
-
-/// Logins that a test made. A server keeps those, also when the test stops halfway.
-struct Logins {
-    real: postgres::Client,
-    names: Vec<String>,
-}
-
-impl Drop for Logins {
-    fn drop(&mut self) {
-        for name in &self.names {
-            let _ = self.real.batch_execute(&format!("DROP OWNED BY {name} CASCADE"));
-        }
-        for name in &self.names {
-            let _ = self.real.batch_execute(&format!("DROP ROLE {name}"));
-        }
-    }
 }
 
 impl Dock {
@@ -1068,6 +985,274 @@ fn a_login_with_just_enough_rights_can_release() {
 }
 
 #[test]
+fn what_a_login_cannot_read_only_matters_when_a_step_needs_it() {
+    let Some(mut dock) = more(
+        "CREATE SCHEMA hr; CREATE TABLE hr.people (id int PRIMARY KEY, name text); INSERT INTO hr.people VALUES (1, 'Kim'), (2, 'Robin');
+         CREATE VIEW hr.names AS SELECT name FROM hr.people;
+         CREATE SCHEMA core; CREATE TABLE core.shifts (id int, who int REFERENCES hr.people (id)); INSERT INTO core.shifts VALUES (1, 2);
+         CREATE VIEW core.crew AS SELECT id FROM hr.people; CREATE VIEW core.half AS SELECT id FROM core.crew WHERE id > 1;
+         CREATE VIEW core.own WITH (security_invoker) AS SELECT id FROM hr.people;
+         CREATE MATERIALIZED VIEW core.sizes AS SELECT count(*) AS people FROM hr.people; INSERT INTO hr.people VALUES (3, 'Sam');
+         CREATE TABLE core.pay AS SELECT generate_series(1, 4) AS id; ALTER TABLE core.pay ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY few ON core.pay USING (id < 2); CREATE VIEW core.paid AS SELECT id FROM core.pay;",
+        "-- Without names. Those are in hr.people, and that's private.
+         DROP TABLE IF EXISTS marts.shifts;
+         CREATE TABLE marts.shifts AS SELECT (SELECT count(*) FROM core.crew) AS crew, (SELECT count(*) FROM core.half) AS half,
+             (SELECT count(*) FROM core.paid) AS paid, people FROM core.sizes;",
+    ) else {
+        return;
+    };
+    let ([name], _logins) = dock.logins(["deployer"]);
+    let database = dock.ask("SELECT current_database()");
+    dock.real
+        .batch_execute(&format!(
+            "GRANT CREATE, TEMP ON DATABASE \"{database}\" TO {name}; GRANT USAGE ON SCHEMA core TO {name};
+             GRANT SELECT ON ALL TABLES IN SCHEMA core TO {name}"
+        ))
+        .unwrap();
+    let views = "SELECT string_agg(pg_get_viewdef(oid), ' ' ORDER BY relname) FROM pg_class WHERE relnamespace = 'core'::regnamespace AND relkind IN ('v', 'm')";
+    let before = dock.ask(views);
+    let (state, _) = dock.deploy();
+    assert!(state.notes.iter().all(|note| !note.contains("core.")), "{:#?}", state.notes);
+    assert_eq!(dock.ask("SELECT concat_ws(' ', crew, half, paid, people) FROM marts.shifts"), "3 2 4 2");
+    assert_eq!(dock.ask(views), before);
+
+    // What it says has to help.
+    let blocked = |dock: &Dock, sql: &str, problem: &str| -> String {
+        dock.lab.write("more.sql", sql);
+        let state = dock.rehearse(&to_prod());
+        assert_eq!((state.stage, state.notes.as_slice()), (Stage::Blocked, [].as_slice()), "{state:#?}");
+        assert!(state.problems[0].starts_with(problem), "{:#?}", state.problems);
+        let help = |problem: &String| -> Option<String> { Some(problem.split_once("To allow it: ")?.1.strip_suffix('.')?.into()) };
+        state.problems.iter().map(|problem| help(problem).unwrap_or_else(|| panic!("{problem}"))).collect::<Vec<_>>().join("; ")
+    };
+    let needs = |what: &str| format!("The login {name} isn't allowed to read {what} in production, and this release needs that. ");
+    let count = |of: &str| format!("DROP TABLE IF EXISTS marts.shifts; CREATE TABLE marts.shifts AS SELECT count(*) AS n FROM {of};");
+    // This one looks with the rights of whoever reads it.
+    blocked(&dock, &count("core.own"), &needs("hr.people"));
+    let help = blocked(&dock, &count("hr.names"), &needs("hr.names"));
+    dock.real.batch_execute(&help).unwrap();
+    dock.deploy();
+    assert_eq!(dock.ask("SELECT n FROM marts.shifts"), "3");
+
+    let sql = "INSERT INTO core.shifts VALUES (2, 1);";
+    let link = "core.shifts changes, but Gremlin couldn't copy it from production the way it is. It can't have the link from core.shifts to hr.people: ";
+    let help = blocked(&dock, sql, &format!("{link}the login {name} isn't allowed to read hr.people. "));
+    dock.real.batch_execute(&help).unwrap();
+    let owner = dock.ask("SELECT relowner::regrole::text FROM pg_class WHERE oid = 'core.shifts'::regclass");
+    let owned = format!("The login {name} can't change core.shifts, because {owner} owns that. ");
+    let help = blocked(&dock, sql, &owned);
+    assert!(help.contains("GRANT REFERENCES ON \"hr\".\"people\""), "{help}");
+    // The link is to another column than this one.
+    dock.real.batch_execute(&format!("GRANT REFERENCES (name) ON hr.people TO {name}")).unwrap();
+    assert_eq!(blocked(&dock, sql, &owned), help);
+    dock.real.batch_execute(&help.replace("GRANT REFERENCES ON", "GRANT REFERENCES (id) ON")).unwrap();
+    dock.deploy();
+    assert_eq!(dock.ask("SELECT count(*) FROM core.shifts"), "2");
+}
+
+/// In the copy, a view on private data is a table. That's fine until the steps change something that it shows.
+#[test]
+fn a_view_on_private_data_can_fall_behind() {
+    let Some(mut dock) = more(
+        "CREATE SCHEMA hr; CREATE TABLE hr.people (id int PRIMARY KEY, name text); INSERT INTO hr.people VALUES (1, 'Kim'), (2, 'Robin');
+         CREATE SCHEMA core; CREATE TABLE core.shifts (id int, who int); INSERT INTO core.shifts VALUES (1, 1);
+         CREATE VIEW core.roster AS SELECT s.id, p.name FROM core.shifts s JOIN hr.people p ON p.id = s.who;
+         CREATE VIEW core.names AS SELECT id, name FROM core.roster;
+         CREATE MATERIALIZED VIEW core.board AS SELECT * FROM core.roster;
+         CREATE VIEW core.titles AS SELECT name, (SELECT count(*) FROM core.shifts) AS shifts FROM core.board;
+         CREATE MATERIALIZED VIEW core.sizes AS SELECT count(*) AS people FROM hr.people;",
+        "CREATE TABLE IF NOT EXISTS marts.names (id int, name text); TRUNCATE marts.names; INSERT INTO marts.names SELECT * FROM core.names;",
+    ) else {
+        return;
+    };
+    dock.lab.change("gremlin.yml", "checks:\n", &format!("  - {{name: last, run: '{PSQL} -f last.sql'}}\nchecks:\n"));
+    let last = "INSERT INTO core.shifts VALUES (2, 2);";
+    let titles = "CREATE TABLE IF NOT EXISTS marts.titles (name text, shifts int); TRUNCATE marts.titles; INSERT INTO marts.titles";
+    dock.lab.write("last.sql", &format!("{last} {titles} SELECT * FROM core.titles;"));
+    let first = "CREATE SCHEMA IF NOT EXISTS core; CREATE TABLE IF NOT EXISTS core.shifts (id int, who int);";
+    dock.lab.write("tables.sql", &(dock.lab.text("tables.sql") + first));
+    let ([name], _logins) = dock.logins(["deployer"]);
+    let database = dock.ask("SELECT current_database()");
+    dock.real
+        .batch_execute(&format!(
+            "GRANT CREATE, TEMP ON DATABASE \"{database}\" TO {name}; GRANT USAGE, CREATE ON SCHEMA core TO {name};
+             GRANT SELECT ON ALL TABLES IN SCHEMA core TO {name}; ALTER TABLE core.shifts OWNER TO {name}"
+        ))
+        .unwrap();
+    // Nothing reads it after the change. What's stored doesn't change by itself, and the step that made the table doesn't run again.
+    dock.deploy();
+    assert_eq!(
+        dock.ask("SELECT concat(name, ' ', (SELECT string_agg(name || ' ' || shifts, ' ') FROM marts.titles)) FROM marts.names"),
+        "Kim Kim 2"
+    );
+
+    let help = |dock: &Dock, problem: &str| -> String {
+        let state = dock.rehearse(&to_prod());
+        assert_eq!((state.stage, state.problems.len()), (Stage::Blocked, 1), "{state:#?}");
+        let (why, help) = state.problems[0].split_once(" To allow it: ").unwrap();
+        assert_eq!(why, problem);
+        help.strip_suffix('.').unwrap().into()
+    };
+    let read = dock.lab.text("more.sql");
+    dock.lab.write("more.sql", &format!("INSERT INTO core.shifts VALUES (3, 2); {read}"));
+    let behind = format!(
+        "The steps change core.shifts, and they read core.names, which shows that. In the rehearsal, that view is a copy that can't follow, \
+         because it also shows hr.people, and the login {name} isn't allowed to read that."
+    );
+    let sql = help(&dock, &behind);
+    dock.real.batch_execute(&sql).unwrap();
+    dock.deploy();
+    assert_eq!(dock.ask("SELECT string_agg(name, ' ' ORDER BY id) FROM marts.names"), "Kim Robin Robin");
+
+    // Whoever owns a table can still have lost the right to look in it.
+    dock.lab.write("last.sql", last);
+    dock.real.batch_execute(&format!("REVOKE SELECT ON core.shifts FROM {name}; REVOKE SELECT ON hr.people FROM {name}")).unwrap();
+    dock.lab
+        .write("more.sql", "CREATE MATERIALIZED VIEW IF NOT EXISTS marts.sizes AS SELECT 1 AS n; REFRESH MATERIALIZED VIEW marts.sizes;");
+    let needs = format!("The login {name} isn't allowed to read core.shifts in production, and this release needs that.");
+    let sql = help(&dock, &needs);
+    dock.real.batch_execute(&sql).unwrap();
+    dock.deploy();
+    assert_eq!(dock.ask("SELECT count(*) FROM core.shifts"), "5");
+    // The pipeline made this one itself, and somebody took it over.
+    dock.real
+        .batch_execute(&format!("ALTER MATERIALIZED VIEW marts.sizes OWNER TO CURRENT_USER; REVOKE ALL ON marts.sizes FROM {name}"))
+        .unwrap();
+    let owner = dock.ask("SELECT current_user::text");
+    let sql = help(&dock, &format!("The login {name} can't change marts.sizes, because {owner} owns that."));
+    dock.real.batch_execute(&sql).unwrap();
+    dock.deploy();
+
+    dock.lab.write("more.sql", "REFRESH MATERIALIZED VIEW core.sizes;");
+    let state = dock.rehearse(&to_prod());
+    assert!(state.problems[0].contains("\"sizes\" is not a materialized view"), "{state:#?}");
+    let why = format!(
+        "In the rehearsal, core.sizes is a plain table with the same rows, because it shows something that the login {name} can't read itself."
+    );
+    assert!(state.stage == Stage::Blocked && state.notes.contains(&why), "{state:#?}");
+}
+
+/// Its rows can't come along, and without the right to read what it shows, nobody can make them again.
+#[test]
+fn a_materialized_view_of_ones_own_can_show_private_data() {
+    let make = "CREATE MATERIALIZED VIEW IF NOT EXISTS marts.sizes AS SELECT 1 AS id, count(*)::int AS people FROM hr.people;
+         CREATE UNIQUE INDEX IF NOT EXISTS one_size ON marts.sizes (id); CREATE OR REPLACE VIEW marts.size AS SELECT people FROM marts.sizes;
+         CREATE MATERIALIZED VIEW IF NOT EXISTS marts.pairs AS SELECT people / 2 AS people FROM marts.sizes;
+         CREATE MATERIALIZED VIEW IF NOT EXISTS marts.names AS SELECT count(*)::int AS people FROM core.names;
+         CREATE MATERIALIZED VIEW IF NOT EXISTS marts.same AS SELECT count(*)::int AS people FROM hr.people;
+         CREATE TABLE IF NOT EXISTS marts.log (people int);";
+    let Some(mut dock) = more(
+        "CREATE SCHEMA hr; CREATE TABLE hr.people (id int, name text); INSERT INTO hr.people VALUES (1, 'Kim'), (2, 'Robin');
+         CREATE SCHEMA core; CREATE VIEW core.names AS SELECT name FROM hr.people;",
+        make,
+    ) else {
+        return;
+    };
+    let ([name], _logins) = dock.logins(["deployer"]);
+    let database = dock.ask("SELECT current_database()");
+    let people = format!("SELECT ON hr.people TO {name}");
+    dock.real
+        .batch_execute(&format!(
+            "GRANT CREATE, TEMP ON DATABASE \"{database}\" TO {name}; GRANT USAGE ON SCHEMA hr, core TO {name}; GRANT {people};
+             GRANT SELECT ON core.names TO {name}"
+        ))
+        .unwrap();
+    dock.deploy();
+    dock.real
+        .batch_execute(&format!(
+            "REVOKE {}; CREATE MATERIALIZED VIEW core.total AS SELECT sum(people)::int AS people FROM marts.sizes;
+             GRANT SELECT ON core.total TO {name}",
+            people.replace(" TO ", " FROM ")
+        ))
+        .unwrap();
+
+    let why = format!("The login {name} isn't allowed to read hr.people in production, and this release needs that. To allow it: ");
+    for sql in [
+        // Gremlin looks at every view that a step makes, and marts.size is made again every time.
+        make,
+        "INSERT INTO marts.log SELECT people FROM marts.size",
+        "INSERT INTO marts.log SELECT people FROM marts.pairs",
+        "INSERT INTO marts.log SELECT people FROM core.total",
+        "INSERT INTO marts.log SELECT people FROM marts.sizes; DROP MATERIALIZED VIEW marts.sizes CASCADE",
+        "REFRESH MATERIALIZED VIEW marts.sizes",
+        "ALTER MATERIALIZED VIEW marts.sizes RENAME id TO number",
+        "ALTER MATERIALIZED VIEW marts.sizes RENAME TO others",
+        "ALTER MATERIALIZED VIEW marts.sizes SET SCHEMA silver",
+        "CREATE INDEX by_people ON marts.sizes (people)",
+        "DROP INDEX marts.one_size",
+    ] {
+        dock.lab.write("more.sql", &format!("{sql};"));
+        let state = dock.rehearse(&to_prod());
+        assert!(state.stage == Stage::Blocked && state.problems.last().unwrap().starts_with(&why), "{sql}: {state:#?}");
+    }
+    // Here, Postgres doesn't say which one it is, and there are more of them.
+    dock.lab.write("more.sql", "REFRESH MATERIALIZED VIEW CONCURRENTLY marts.sizes;");
+    let state = dock.rehearse(&to_prod());
+    let empty =
+        |view: &str| format!("In the rehearsal, {view} has no rows, because it shows something that the login {name} can't read itself.");
+    assert!(state.stage == Stage::Blocked && state.problems.len() == 1, "{state:#?}");
+    assert_eq!(state.notes, ["marts.pairs", "marts.same", "marts.sizes"].map(empty));
+    // Whoever makes it without what's private doesn't need that. Someone else lets this login see the names, so their number is right in
+    // the copy as well. And what nobody looks at keeps its rows in production.
+    let sql = "DROP MATERIALIZED VIEW marts.sizes CASCADE; CREATE MATERIALIZED VIEW marts.sizes AS SELECT 7 AS people;
+         INSERT INTO marts.log SELECT people FROM marts.names;";
+    dock.lab.write("more.sql", sql);
+    // This one shows what's made again, so it has to be as well. Only whoever owns it can do that.
+    let state = dock.rehearse(&to_prod());
+    let owner = dock.ask("SELECT current_user::text");
+    let why = format!(
+        "core.total shows something that gets another shape, so it has to be made again. The login {name} can't change core.total, \
+         because {owner} owns that. To allow it: "
+    );
+    let create = format!("The login {name} isn't allowed to make tables in core. To allow it: ");
+    assert!(state.stage == Stage::Blocked && state.problems.len() == 2, "{state:#?}");
+    for (problem, start) in state.problems.iter().zip([why, create]) {
+        dock.real.batch_execute(problem.strip_prefix(&start).unwrap().strip_suffix('.').unwrap()).unwrap();
+    }
+    dock.deploy();
+    let rows = "SELECT concat_ws(' ', l.people, z.people, t.people, s.people) FROM marts.log l, marts.sizes z, core.total t, marts.same s";
+    assert_eq!(dock.ask(rows), "2 7 7 2");
+}
+
+#[test]
+fn a_view_that_is_empty_in_the_rehearsal_keeps_its_rows() {
+    let Some(mut dock) = more(
+        "CREATE SCHEMA hr; CREATE TABLE hr.people (id int); INSERT INTO hr.people VALUES (1), (2);",
+        "CREATE MATERIALIZED VIEW marts.sizes AS SELECT count(*)::int AS people FROM hr.people;",
+    ) else {
+        return;
+    };
+    let ([name], _logins) = dock.logins(["deployer"]);
+    let database = dock.ask("SELECT current_database()");
+    dock.real
+        .batch_execute(&format!(
+            "GRANT CREATE, TEMP ON DATABASE \"{database}\" TO {name}; GRANT USAGE ON SCHEMA hr TO {name}; GRANT SELECT ON hr.people TO {name}"
+        ))
+        .unwrap();
+    dock.deploy();
+    // Whoever gets a right and loses it again leaves a trace of that behind, so there's one from the start.
+    let trace = "GRANT SELECT ON marts.sizes TO pg_monitor; REVOKE SELECT ON marts.sizes FROM pg_monitor";
+    dock.real.batch_execute(&format!("REVOKE SELECT ON hr.people FROM {name}; {trace}")).unwrap();
+    let before = dock.all();
+    dock.lab.write("more.sql", "REFRESH MATERIALIZED VIEW CONCURRENTLY marts.sizes;");
+    let state = dock.rehearse(&to_prod());
+    let why = format!("The login {name} isn't allowed to read hr.people in production, and this release needs that. To allow it: ");
+    assert!(state.stage == Stage::Blocked && state.problems.last().unwrap().starts_with(&why), "{state:#?}");
+
+    // None of this has anything to do with its rows.
+    let sql = "GRANT SELECT ON marts.sizes TO pg_monitor; COMMENT ON MATERIALIZED VIEW marts.sizes IS 'Sizes';
+         COMMENT ON COLUMN marts.sizes.people IS 'How many';";
+    dock.lab.write("more.sql", sql);
+    dock.deploy();
+    let says = "SELECT concat_ws(', ', people, obj_description('marts.sizes'::regclass), col_description('marts.sizes'::regclass, 1),
+                    has_table_privilege('pg_monitor', 'marts.sizes', 'SELECT')) FROM marts.sizes";
+    assert_eq!(dock.ask(says), "2, Sizes, How many, t");
+    dock.undo().unwrap();
+    assert_eq!((dock.ask(says), dock.all()), ("2, f".into(), before));
+}
+
+#[test]
 fn a_link_to_a_table_that_no_step_knows_stays() {
     let Some(mut dock) = more(
         "CREATE SCHEMA core; CREATE TABLE core.sorts (id int PRIMARY KEY); INSERT INTO core.sorts VALUES (1), (2);
@@ -1404,16 +1589,21 @@ fn a_table_that_cannot_be_copied_is_never_replaced() {
 #[test]
 fn an_index_goes_along_without_any_new_rows() {
     let Some(mut dock) = more(
-        "CREATE SCHEMA core; CREATE TABLE core.log (id int, note text); INSERT INTO core.log VALUES (1, 'a'), (2, 'b');",
-        "CREATE INDEX IF NOT EXISTS by_note ON core.log (note);
+        "CREATE SCHEMA core; CREATE TABLE core.log (id int, note text); INSERT INTO core.log VALUES (1, 'a'), (2, 'b');
+         CREATE MATERIALIZED VIEW core.notes AS SELECT note FROM core.log;",
+        "CREATE INDEX IF NOT EXISTS by_note ON core.log (note); CREATE UNIQUE INDEX IF NOT EXISTS once ON core.notes (note);
          DO $$ BEGIN EXECUTE 'ALTER TABLE silver.' || 'visits ' || 'SET (fillfactor = 80)'; END $$;",
     ) else {
         return;
     };
     let before = dock.all();
     let (state, _) = dock.deploy();
-    assert_eq!(cargo(&state)["core.log"], "Changed 2 > 2", "{state:#?}");
-    assert_eq!(dock.ask("SELECT count(*) FROM pg_indexes WHERE indexname = 'by_note'"), "1");
+    assert_eq!(
+        (cargo(&state)["core.log"].as_str(), cargo(&state)["core.notes"].as_str()),
+        ("Changed 2 > 2", "Changed 2 > 2"),
+        "{state:#?}"
+    );
+    assert_eq!(dock.ask("SELECT count(*) FROM pg_indexes WHERE indexname IN ('by_note', 'once')"), "2");
     assert_eq!(dock.ask("SELECT string_agg(id || note, ' ' ORDER BY id) FROM core.log"), "1a 2b");
     dock.undo().unwrap();
     assert_eq!(dock.all(), before);
@@ -1532,6 +1722,40 @@ fn a_comment_is_reason_enough_for_a_release() {
     assert_eq!((state.also.len(), entry.is_some(), dock.ask(says)), (1, true, "Every ship".into()), "{state:#?}");
     let (state, entry) = dock.refresh();
     assert_eq!((state.stage, entry.is_none()), (Stage::Settled, true), "{state:#?}");
+}
+
+#[test]
+fn a_comment_on_what_stays_the_same_goes_along() {
+    let Some(mut dock) = more(
+        "CREATE SCHEMA core; CREATE TABLE core.log (id int); COMMENT ON TABLE core.log IS 'Old'; COMMENT ON COLUMN core.log.id IS 'Number';
+         CREATE VIEW core.logs AS SELECT id FROM core.log;",
+        "COMMENT ON TABLE core.log IS 'Log'; COMMENT ON VIEW core.logs IS 'Logs';",
+    ) else {
+        return;
+    };
+    let ([name], _logins) = dock.logins(["deployer"]);
+    let database = dock.ask("SELECT current_database()");
+    dock.real
+        .batch_execute(&format!(
+            "GRANT CREATE, TEMP ON DATABASE \"{database}\" TO {name}; GRANT USAGE ON SCHEMA core TO {name};
+             GRANT SELECT ON core.log, core.logs TO {name}"
+        ))
+        .unwrap();
+    // Only whoever owns it can say something about it.
+    let state = dock.rehearse(&to_prod());
+    let owner = dock.ask("SELECT current_user::text");
+    let help = format!("The login {name} can't change core.log, core.logs, because {owner} owns that. To allow it: ");
+    assert!(state.stage == Stage::Blocked && state.problems.len() == 1, "{state:#?}");
+    dock.real.batch_execute(state.problems[0].strip_prefix(&help).unwrap().strip_suffix('.').unwrap()).unwrap();
+    let before = dock.all();
+    dock.deploy();
+    let says = "SELECT concat_ws(' ', obj_description('core.log'::regclass), col_description('core.log'::regclass, 1),
+                    obj_description('core.logs'::regclass))";
+    assert_eq!(dock.ask(says), "Log Number Logs");
+    let state = dock.rehearse(&to_prod());
+    assert!(state.also.is_empty(), "{state:#?}");
+    dock.undo().unwrap();
+    assert_eq!((dock.ask(says), dock.all()), ("Old Number".into(), before));
 }
 
 #[test]

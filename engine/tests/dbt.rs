@@ -10,9 +10,7 @@ use std::{
     env, fs,
     ops::Deref,
     os::unix::fs::PermissionsExt,
-    path::Path,
     process::Command,
-    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -23,12 +21,11 @@ use gremlin::{
     pipeline,
     postgres::Address,
     project::Kind,
-    release::Pad,
     runner::Runner,
 };
 use lab::{
-    Lab, Shelf, after, all, databases, gremlin, only, raid, refused, request, run, same, says, state, statuses, until_it_sleeps, verdicts,
-    web,
+    Lab, Shelf, after, all, databases, dbt, gremlin, only, raid, refused, request, run, same, says, state, statuses, until_it_sleeps,
+    verdicts, web,
 };
 use tempfile::TempDir;
 
@@ -55,28 +52,6 @@ impl Shop {
     fn said(&self, runner: &Runner) -> String {
         runner.output("table.dbt_me_marts.revenue").unwrap().iter().map(|code| code.text.clone()).collect::<Vec<_>>().join("\n")
     }
-}
-
-fn dbt() -> Option<&'static str> {
-    static FOUND: OnceLock<Option<String>> = OnceLock::new();
-    let found = FOUND.get_or_init(|| {
-        let near = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/dbt/bin/dbt");
-        let near = near.exists().then(|| near.to_string_lossy().into_owned());
-        let program = env::var("GREMLIN_TEST_DBT").ok().or(near).unwrap_or_else(|| "dbt".into());
-        let works = Command::new(&program).arg("--version").output().is_ok_and(|out| {
-            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-            out.status.success() && said.contains("postgres")
-        });
-        if !works {
-            assert!(env::var_os("CI").is_none(), "CI has to try the real dbt");
-            eprintln!("Skipped: there's no dbt with dbt-postgres. GREMLIN_TEST_DBT can say where it is.");
-            return None;
-        }
-        // Safety: every test here waits for this before it does anything else, so nothing else looks at the settings meanwhile.
-        unsafe { env::set_var("GREMLIN_DBT", &program) };
-        Some(program)
-    });
-    found.as_deref()
 }
 
 const RAW: &str = "CREATE SCHEMA raw;
@@ -186,8 +161,9 @@ fn shop() -> Option<Shop> {
         address.setting("user").unwrap_or("postgres"),
         shelf.made[0],
     );
-    lab.write("profiles.yml", &format!("shop: {{target: dev, outputs: {{dev: {output}}}}}\n"));
-    lab.write(".env", &format!("GREMLIN_DB={}\n", lab.server));
+    let real = "{type: postgres, host: \"{{ env_var('PROD_HOST') }}\", user: boss, pass: \"{{ env_var('PROD_WORD', '') }}\", dbname: live, schema: live}";
+    lab.write("profiles.yml", &format!("shop: {{target: dev, outputs: {{dev: {output}, prod: {real}}}}}\n"));
+    lab.write(".env", &format!("GREMLIN_DB={}\nPROD_HOST=prod.invalid\nPROD_WORD=hunter2-prod\n", lab.server));
     FILES.iter().for_each(|(path, text)| lab.write(path, text));
     Some(Shop { lab, shelf })
 }
@@ -532,9 +508,6 @@ fn says_what_keeps_it_from_starting() {
     shop.change("models/sources.yml", "database: warehouse", "database: '{{ target.dbname }}'");
     run(&runner, all());
     assert_eq!(trouble(&runner), list(&[("raw.unused", "New")]));
-
-    let targets = Pad::alone(shop.dir.path()).unwrap().targets().unwrap();
-    assert!(targets[0].name == "dev" && targets[0].problem.as_ref().unwrap().contains("only deploy to DuckDB"), "{targets:?}");
 }
 
 #[test]
@@ -571,7 +544,11 @@ fn stops_when_someone_asks() {
 fn shows_what_came_of_hooks_and_packages() {
     let Some(shop) = shop() else { return };
     shop.write("tools/dbt_project.yml", "name: tools\nversion: '1.0'\n");
-    shop.write("tools/models/numbers.sql", "select {{ tools.half(4) }} as n");
+    // Someone else wrote this package, and it wants to know how to get into production.
+    shop.write(
+        "tools/models/numbers.sql",
+        "select {{ tools.half(4) }} as n, '{{ env_var(\"PROD_HOST\") }} {{ env_var(\"PROD_WORD\") }}' as way",
+    );
     shop.write("tools/macros/half.sql", "{% macro half(n) %}{{ n }} / 2{% endmacro %}");
     shop.write("packages.yml", "packages: [{local: tools}]\n");
     shop.write("models/marts/half.sql", "select n, {{ tools.half('n') }} as half from {{ ref('numbers') }}");
@@ -584,6 +561,8 @@ fn shows_what_came_of_hooks_and_packages() {
     assert_eq!(bad.keys().collect::<Vec<_>>(), ["on-run-end 2", "raw.unused"], "{bad:?}");
     assert!(bad["on-run-end 2"].contains("operator does not exist"), "{bad:?}");
     assert_eq!(state(&runner, "table.dbt_me.numbers").rows, Some(1));
+    let way: String = shop.inside().query_one("SELECT way FROM dbt_me.numbers", &[]).unwrap().get(0);
+    assert_eq!(way, "gremlin-keeps-this-out-of-reach.invalid none");
 
     shop.change("dbt_project.yml", "select now() / 0", "select now()");
     shop.change("dbt_project.yml", "on-run-end:", "on-run-start: select 1 / 0\non-run-end:");

@@ -195,6 +195,7 @@ export class Panel {
       : hook ? "dbt does this every time that it builds something."
       : node.kind === "origin" ? `Read by ${steps}. Gremlin keeps what that brought, so a normal run doesn't load it again.`
       : alone ? "This check isn't about any table, so it's a machine of its own."
+      : copied && release ? "This is a copy of what production had when the rehearsal began."
       : copied ? "Gremlin works with a copy of this, so a normal run doesn't bring in what's new. Loading copies all raw tables at the same moment, so they fit together."
       : steps && node.kind !== "step" && !onPostgres ? `Made by the ${node.makers.length > 1 ? "steps" : "step"} ${steps}` : null;
     const parts = [

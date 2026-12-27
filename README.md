@@ -4,7 +4,7 @@ This repository holds two versions: [the rebuild](#the-rebuild), where you walk 
 
 ## The rebuild
 
-Your data pipeline becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. It works with dbt projects on DuckDB, and with [your own scripts on Postgres](#without-dbt). [dbt projects on Postgres](docs/postgres.md#dbt-on-postgres) work too, but can't be released yet. You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
+Your data pipeline becomes a factory. Raw tables are mines, models are machines, checks are gates, and the belts carry as much as your tables really hold. It works with dbt projects on DuckDB and [on Postgres](docs/postgres.md#dbt-on-postgres), and with [your own scripts on Postgres](#without-dbt). You walk through it with a gremlin that leads you to whatever is broken. When it works, you send it to production from the launch pad.
 
 ![A dbt project as a factory. The gremlin stands next to a table with a red lamp and says that 51 of its rows have a station_id that matches nothing.](docs/world.webp)
 
@@ -62,7 +62,7 @@ After you change a table, run the factory again before you attack it. The result
 | `gremlin refresh --target prod` | Builds production again from today's raw data, with the version that's live. For cron: it asks nothing, and changes nothing when a check fails |
 | `gremlin releases --target prod` | Lists everything that was released |
 
-With dbt, `prod` is an output in your `profiles.yml`, and for now it has to be a DuckDB file. dbt projects on Postgres can't go to production with Gremlin yet. With [your own code](docs/custom-code.md#releases), it's one of the `targets` in `gremlin.yml`, on Postgres. [Deploying to production](docs/deploying.md) says what stops a release, how far you can go back, and what Gremlin can't do yet.
+With dbt, `prod` is an output in your `profiles.yml`: a DuckDB file, or a database on Postgres. With [your own code](docs/custom-code.md#releases), it's one of the `targets` in `gremlin.yml`. [Deploying to production](docs/deploying.md) says what stops a release, how far you can go back, and what Gremlin can't do yet. On Postgres, [some of that is different](docs/postgres.md#releases).
 
 ### Without dbt
 
@@ -74,9 +74,9 @@ Is your pipeline a pile of Python and SQL that fills tables in Postgres (15 or n
 
 This is about dbt projects. For your own code, [it's in the guide](docs/custom-code.md#your-databases-stay-the-way-they-are).
 
-With DuckDB, Gremlin runs your project itself and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. With Postgres, it starts your own dbt in a database that it made on the server in `GREMLIN_DB`, and copies the raw tables that your project uses there, in a transaction that can't write. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in copies next to that database, and those are deleted afterwards.
+With DuckDB, Gremlin runs your project itself and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. With Postgres, it starts your own dbt in a database that it made on the server in `GREMLIN_DB`, and copies the raw tables that your project uses there, in a transaction that can't write. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in copies next to that database, and those are deleted afterwards. The same goes for a rehearsal, which starts with a copy of what production has.
 
-Only a release that you confirm, an undo or a refresh changes production. That also gives it a small extra schema, `gremlin`, with the list of releases.
+Only a release that you confirm, an undo or a refresh changes production. That also gives it a small extra schema, `gremlin`, with the list of releases. On Postgres, what an undo needs is in production too, in schemas such as `gremlin_7`.
 
 ### What it understands of dbt
 

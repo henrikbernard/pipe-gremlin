@@ -20,12 +20,13 @@ use serde_json::{Map, Value as Json};
 use crate::{
     blueprint::{Blueprint, Link, PLAIN, make_all, pour},
     floor::{CheckState, CheckStatus, Shift, Shifts, Status},
-    jinja::{Relation, quote_ident},
+    jinja::{Relation, asked, quote_ident},
     pipeline::{Settings, table_id},
     postgres::{self as pg, Address, Name, refused, try_all},
     process::{self, Output, Surroundings},
     project::{Check, Kind, Maker, Node, Profile, Project, Site, blank, hash},
-    warehouse::Column,
+    runner::database_name,
+    warehouse::{Column, own_folder},
 };
 
 /// The setting with a Postgres where Gremlin may make databases.
@@ -67,20 +68,35 @@ pub fn is_here(root: &Path) -> bool {
     root.join("dbt_project.yml").is_file() && Project::profile(&Site::workshop(root)).is_ok_and(|profile| profile.engine == "postgres")
 }
 
+/// Where dbt works: which version of the project it reads, for which target, and where everything goes that it makes.
+#[derive(Clone, Debug)]
+pub struct Seat {
+    pub site: Site,
+    /// For everything that dbt writes, and for the profile that it gets from Gremlin.
+    pub folder: PathBuf,
+    /// The database that Gremlin makes for it.
+    pub database: String,
+}
+
+impl Seat {
+    /// The files as they are now, in the database that someone builds in every day.
+    pub fn workshop(root: &Path) -> Result<Self> {
+        let database = database_name(root, &Project::name(root)?);
+        Ok(Self { site: Site::workshop(root), folder: own_folder(root)?.join("dbt"), database })
+    }
+}
+
 /// The project the way dbt read it the last time.
 #[derive(Clone, Debug)]
 pub struct Dbt {
     /// How to start it.
     program: String,
-    /// For everything that dbt writes, and for the profile that it gets from Gremlin.
-    folder: PathBuf,
-    profile: Profile,
+    pub seat: Seat,
+    pub profile: Profile,
     /// The database with the raw data.
     origin: Address,
-    /// Who to be there, if that's someone else than who logs in.
-    role: Option<String>,
-    /// The database that it was read for.
-    database: String,
+    /// Where dbt looks for packages, seen from the project.
+    packages: PathBuf,
     pub manifest: Arc<Manifest>,
     /// Changes when one of the files does.
     print: String,
@@ -110,6 +126,8 @@ pub struct Manifest {
     pub sources: BTreeMap<String, (String, String)>,
     /// The folder for tests that someone writes in SQL.
     pub tests: String,
+    /// Which dbt wrote this.
+    pub written_by: String,
     pub notices: Vec<String>,
     /// Changes when something in the project would come out in another way.
     pub version: String,
@@ -298,9 +316,8 @@ fn hear(line: &str, news: Option<&Sender<Outcome>>) -> Option<String> {
 
 impl Dbt {
     /// Finds out where everything is. It hasn't been read yet then.
-    pub fn new(root: &Path, database: &str, settings: &Settings) -> Result<Self> {
-        let profile = Project::profile(&Site::workshop(root))?;
-        let (origin, role) = Project::postgres(root)?;
+    pub fn new(seat: Seat, settings: &Settings) -> Result<Self> {
+        let (profile, origin) = (Project::profile_with(&seat.site, settings)?, Project::postgres(&seat.site, settings)?);
         // dbt starts as soon as someone opens the project, so the project itself can't decide which program that is.
         if settings.only_in_file(PROGRAM) {
             bail!(
@@ -310,14 +327,23 @@ impl Dbt {
         let program = settings.get(PROGRAM).map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
         Ok(Self {
             program: program.unwrap_or_else(|| "dbt".into()),
-            folder: crate::warehouse::own_folder(root)?.join("dbt"),
+            packages: Project::packages(&seat.site.files, settings)?,
+            seat,
             profile,
             origin,
-            role,
-            database: database.into(),
             manifest: Arc::default(),
             print: String::new(),
         })
+    }
+
+    /// Who to be in the database with the raw data, if that's someone else than who logs in.
+    pub fn role(&self) -> Option<&str> {
+        self.origin.role()
+    }
+
+    /// The folder where someone installs packages.
+    pub fn packages(&self) -> PathBuf {
+        self.seat.site.files.join(&self.packages)
     }
 
     /// Where the raw data comes from, to show to people.
@@ -329,21 +355,21 @@ impl Dbt {
     pub fn origin_print(&self) -> String {
         let user = self.origin.setting("user").unwrap_or_default();
         let database = self.origin.setting("dbname").unwrap_or_default();
-        hash(&[&self.origin.host(), self.origin.port(), database, user, self.role.as_deref().unwrap_or_default()])
+        hash(&[&self.origin.host(), self.origin.port(), database, user, self.origin.role().unwrap_or_default()])
     }
 
     /// Where dbt writes what it does in this database.
     fn shelf(&self, database: &str) -> PathBuf {
-        self.folder.join(database)
+        self.seat.folder.join(database)
     }
 
     /// Something that changes when a file or a setting does. It looks at when files were saved, because there can be many.
-    fn print(&self, root: &Path, around: &Surroundings) -> Result<String> {
-        let own = [&self.program, &self.database, &self.origin(), &self.origin_print()].map(String::clone);
+    fn print(&self, settings: &Settings, around: &Surroundings) -> Result<String> {
+        let own = [&self.program, &self.seat.database, &self.origin(), &self.origin_print()].map(String::clone);
         let mut parts: Vec<String> = own.into_iter().chain([format!("{:?}", self.profile), format!("{around:?}")]).collect();
         // The packages themselves only change when someone installs them again.
-        for path in Project::files(root)?.into_iter().chain([PathBuf::from("dbt_packages")]) {
-            let about = root.join(&path).metadata().ok();
+        for path in Project::read_by_dbt(&self.seat.site.files, settings)?.into_iter().chain([self.packages.clone()]) {
+            let about = self.seat.site.files.join(&path).metadata().ok();
             let saved = about.as_ref().and_then(|about| about.modified().ok());
             parts.push(format!("{} {:?} {:?}", path.display(), about.map(|about| about.len()), saved));
         }
@@ -356,36 +382,36 @@ impl Dbt {
     }
 
     /// Lets dbt read the project, unless nothing changed since the last time.
-    pub fn read(mut self, root: &Path, around: &Surroundings, last: Option<&Self>) -> Result<Self> {
+    pub fn read(mut self, settings: &Settings, around: &Surroundings, last: Option<&Self>) -> Result<Self> {
         // Without a list of its files, nobody knows whether something is different.
-        self.print = self.print(root, around).unwrap_or_default();
+        self.print = self.print(settings, around).unwrap_or_default();
         if let Some(last) = last.filter(|last| !self.print.is_empty() && self.print == last.print) {
             // How to get to the raw data can have changed.
             return Ok(Self { manifest: last.manifest.clone(), ..self });
         }
-        let shelf = self.shelf(&self.database);
+        let (shelf, database) = (self.shelf(&self.seat.database), &self.seat.database);
         // Only what this dbt writes itself says which one it is. Whatever was there before doesn't.
         let _ = fs::remove_file(shelf.join("manifest.json"));
         self.write_profile()?;
         let (output, shifts) = (Output::default(), Shifts::default());
         output.listen(Box::new(|line| hear(line, None)));
         let shift = shifts.start(false)?;
-        let ending =
-            process::run(&self.command("parse", &self.database, ""), root, &told(harmless(around)), &output, &shift, Some(PATIENCE))?;
+        let (command, place) = (self.command("parse", database, ""), &self.seat.site.root);
+        let ending = process::run(&command, place, &told(harmless(around)), &output, &shift, Some(PATIENCE))?;
         output.close();
         if let Some(ending) = ending {
             let said = last_words(output.end(10 * LAST_LINES));
             if ending.ends_with("code 127.") {
-                bail!("{}", self.no_program(root));
+                bail!("{}", self.no_program());
             }
             bail!("dbt can't read this project.\n{said}\n{ending}");
         }
-        self.manifest = Arc::new(self.look(root, &self.database, around)?);
+        self.manifest = Arc::new(self.look(database, around)?);
         Ok(self)
     }
 
-    fn no_program(&self, root: &Path) -> String {
-        let near = [".venv/bin/dbt", "venv/bin/dbt"].into_iter().find(|path| root.join(path).is_file());
+    fn no_program(&self) -> String {
+        let near = [".venv/bin/dbt", "venv/bin/dbt"].into_iter().find(|path| self.seat.site.root.join(path).is_file());
         let hint = match near {
             Some(path) => format!("There's one in this project. To use it, set {PROGRAM}={path}, or activate that environment first."),
             None => format!(
@@ -397,11 +423,11 @@ impl Dbt {
     }
 
     /// The project after dbt worked in this database. It writes everything down again then, also what someone saved meanwhile.
-    pub fn after(&self, root: &Path, database: &str, around: &Surroundings) -> Result<Self> {
-        Ok(Self { manifest: Arc::new(self.look(root, database, around)?), ..self.clone() })
+    pub fn after(&self, database: &str, around: &Surroundings) -> Result<Self> {
+        Ok(Self { manifest: Arc::new(self.look(database, around)?), ..self.clone() })
     }
 
-    fn look(&self, root: &Path, database: &str, around: &Surroundings) -> Result<Manifest> {
+    fn look(&self, database: &str, around: &Surroundings) -> Result<Manifest> {
         let shelf = self.shelf(database);
         let written = fs::read(shelf.join("manifest.json")).ok().with_context(|| {
             format!(
@@ -411,11 +437,12 @@ impl Dbt {
             )
         })?;
         let json: Json = serde_json::from_slice(&written).context("Can't read what dbt wrote down about this project")?;
-        accept(&json["metadata"], &self.profile.target)?;
-        let vars = Project::vars(root)? + &self.profile.target;
+        let written_by = accept(&json["metadata"], &self.profile.target)?;
+        let files = &self.seat.site.files;
+        let vars = Project::vars(files)? + &self.profile.target;
         let setting = |name: &str| around.get(name).cloned().unwrap_or_else(|| std::env::var(name).ok());
         let mut manifest = Manifest::read(&json, (database, &shelf), &vars, &self.profile.target, &setting);
-        manifest.tests = Project::tests(root)?;
+        (manifest.tests, manifest.written_by) = (Project::tests(files)?, written_by);
         let place = self.origin_print();
         manifest
             .nodes
@@ -445,9 +472,9 @@ impl Dbt {
         }
         // How safe the connection has to be isn't in here. It comes from what Postgres' own programs use, and Gremlin sets that.
         let profile = serde_json::json!({ name: { "target": target, "outputs": { target: output } } });
-        fs::create_dir_all(&self.folder)?;
+        fs::create_dir_all(&self.seat.folder)?;
         // JSON is YAML too.
-        Ok(fs::write(self.folder.join("profiles.yml"), serde_json::to_vec_pretty(&profile)?)?)
+        Ok(fs::write(self.seat.folder.join("profiles.yml"), serde_json::to_vec_pretty(&profile)?)?)
     }
 
     fn command(&self, what: &str, database: &str, more: &str) -> String {
@@ -455,9 +482,10 @@ impl Dbt {
         let path = |path: &Path| quoted(&path.to_string_lossy());
         format!(
             "{} --no-send-anonymous-usage-stats --no-use-colors --no-quiet --write-json --log-format json --log-level info \
-             --log-level-file none {what} --profiles-dir {} --target {} --target-path {} --log-path {}{more}",
+             --log-level-file none {what} --project-dir {} --profiles-dir {} --target {} --target-path {} --log-path {}{more}",
             self.program,
-            path(&self.folder),
+            path(&self.seat.site.files),
+            path(&self.seat.folder),
             quoted(&self.profile.target),
             path(&shelf),
             path(&shelf.join("logs")),
@@ -496,7 +524,6 @@ impl Dbt {
     /// wrong when there's nothing to say about that.
     pub fn run(
         &self,
-        root: &Path,
         around: Surroundings,
         (database, order): (&str, &Order),
         (output, shift, limit): (&Output, &Shift, Option<Duration>),
@@ -515,7 +542,8 @@ impl Dbt {
                 }
                 heard
             });
-            let ending = process::run(&command, root, &around, output, shift, limit);
+            // The program itself can be somewhere in the project, so it always starts there.
+            let ending = process::run(&command, &self.seat.site.root, &around, output, shift, limit);
             // Without this, it would go on listening forever.
             output.close();
             (ending, hearing.join().unwrap_or_default())
@@ -555,7 +583,15 @@ impl Dbt {
             results: Vec<Outcome>,
         }
         let written = fs::read(self.shelf(database).join("run_results.json")).ok()?;
-        serde_json::from_slice::<Results>(&written).ok().map(|all| all.results)
+        let mut results = serde_json::from_slice::<Results>(&written).ok()?.results;
+        // dbt says where someone can read the SQL of what went wrong. After a rehearsal, that file is gone.
+        if self.seat.site.home.is_none() {
+            for message in results.iter_mut().filter_map(|outcome| outcome.message.as_mut()) {
+                let lines: Vec<&str> = message.lines().filter(|line| !line.trim_start().starts_with("compiled code at ")).collect();
+                *message = lines.join("\n");
+            }
+        }
+        Some(results)
     }
 
     /// Whether a test in this project can have its arguments under "arguments". That depends on the version of dbt, and on a setting in
@@ -585,9 +621,6 @@ impl Dbt {
     fn copy(&self, from: &mut Client, into: &mut Client, output: &Output, shift: &Shift) -> Result<BTreeMap<String, String>> {
         let mut read = from.build_transaction().isolation_level(IsolationLevel::RepeatableRead).read_only(true).start().map_err(refused)?;
         read.batch_execute(PLAIN).map_err(refused)?;
-        if let Some(role) = &self.role {
-            read.batch_execute(&format!("SET LOCAL ROLE {}", quote_ident(role))).map_err(refused)?;
-        }
         let there = Blueprint::read(&mut read)?;
         let mut write = into.transaction().map_err(refused)?;
         write.batch_execute(PLAIN).map_err(refused)?;
@@ -726,8 +759,8 @@ fn plain(write: &mut Transaction, name: &Name, columns: &[Column], there: &Bluep
     try_all(write, &sql)?
 }
 
-/// Whether Gremlin can work with the dbt that wrote this.
-fn accept(about: &Json, target: &str) -> Result<()> {
+/// Whether Gremlin can work with the dbt that wrote this, and which version that is.
+fn accept(about: &Json, target: &str) -> Result<String> {
     let version = about["dbt_version"].as_str().unwrap_or("unknown");
     let mut numbers = version.split('.').map(|part| part.parse::<u32>().unwrap_or(0));
     let (major, minor) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
@@ -738,7 +771,7 @@ fn accept(about: &Json, target: &str) -> Result<()> {
     if adapter != "postgres" {
         bail!("dbt says that {target} is on {adapter}, and not on Postgres.");
     }
-    Ok(())
+    Ok(version.into())
 }
 
 /// Which code belongs to a macro, with everything that it calls.
@@ -778,13 +811,7 @@ impl Macros<'_> {
 
 /// What the settings are that this code asks for, one way or another. dbt only fills those in while it's working.
 fn settings_in(code: &str, setting: &dyn Fn(&str) -> Option<String>) -> String {
-    let name = |rest: &str| {
-        let rest = rest.trim_start().strip_prefix('(')?.trim_start();
-        let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
-        rest[1..].split(quote).next().map(String::from)
-    };
-    let asked: BTreeSet<String> = code.split("env_var").skip(1).filter_map(name).collect();
-    asked.iter().map(|name| format!("{name} {:?}\n", setting(name))).collect()
+    asked(code).iter().map(|name| format!("{name} {:?}\n", setting(name))).collect()
 }
 
 /// Everything that dbt gets to know about where it is. Nothing else counts, so it doesn't read .env once more by itself.
@@ -1136,6 +1163,32 @@ impl Manifest {
         list.collect::<Vec<_>>().join(" ")
     }
 
+    /// Every table and view that dbt makes.
+    pub fn own(&self) -> BTreeSet<Name> {
+        let own = self.nodes.iter().filter(|node| node.kind != Kind::Source);
+        own.filter_map(|node| node.relation.as_ref()).map(|at| Name::new(&at.schema, &at.name)).collect()
+    }
+
+    /// What dbt's own names stand for: the table that a model makes or that a source is, or what people call a test.
+    pub fn leads(&self) -> Vec<(String, String)> {
+        let nodes: HashMap<&str, &Node> = self.nodes.iter().map(|node| (node.id.as_str(), node)).collect();
+        let table = |id: &str| {
+            let node = nodes.get(id).filter(|node| !node.makers.is_empty())?;
+            node.relation.as_ref().map(|at| Name::new(&at.schema, &at.name).to_string())
+        };
+        let leads = self.places.iter().filter_map(|(unique, place)| {
+            // Such as test.shop.unique_orders_id.1a2b3c, or unit_test.shop.orders.adds_it_up.
+            let part = |at: usize| unique.split('.').nth(at).map(String::from);
+            let name = match (part(0)?.as_str(), place) {
+                ("test", _) => part(2)?,
+                ("unit_test", _) => part(3)?,
+                (_, Place::Machine(id) | Place::Check(id, _)) => table(id)?,
+            };
+            Some((unique.clone(), name))
+        });
+        leads.collect()
+    }
+
     /// The raw tables that something is made from, or that dbt checks.
     pub fn raw(&self) -> Vec<(String, Name)> {
         let sources = self.nodes.iter().filter(|node| node.kind == Kind::Source && node.error.is_none() && !node.makers.is_empty());
@@ -1254,11 +1307,10 @@ mod tests {
         manifest.children.insert(ids[0].clone(), vec!["model.other".into()]);
         let dbt = Dbt {
             program: "printf '%s\n'".into(),
-            folder: folder.path().join("it's here"),
+            seat: Seat { site: Site::workshop(folder.path()), folder: folder.path().join("it's here"), database: "x".into() },
             profile: Profile { target: "dev".into(), ..Profile::default() },
             origin: Address::parse("postgres://localhost/x").unwrap(),
-            role: None,
-            database: "x".into(),
+            packages: "dbt_packages".into(),
             manifest: Arc::new(manifest),
             print: String::new(),
         };

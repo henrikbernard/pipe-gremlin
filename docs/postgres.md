@@ -7,7 +7,7 @@ It's about pipelines without dbt. For example: a Python script copies tables fro
 | 1. **Build:** `gremlin.yml`, running the steps, checks, and the world | Works. [A pipeline of your own code](custom-code.md) says how |
 | 2. **Attack** | Works. [The same guide](custom-code.md#attacks) says how |
 | 3. **Release,** undo and the daily refresh | Works. [The same guide](custom-code.md#releases) says how |
-| 4. **dbt on Postgres,** with packages such as `dbt_utils` | Building, checking and attacking works. [dbt on Postgres](#dbt-on-postgres) says how, and what's next |
+| 4. **dbt on Postgres,** with packages such as `dbt_utils` | Building, checking, attacking and releasing works. [dbt on Postgres](#dbt-on-postgres) says how, and what's next |
 
 ## Releasing
 
@@ -44,7 +44,7 @@ Not tried yet: a real SQL Server.
 
 ## dbt on Postgres
 
-**Building, checks, the world and attacks work. Releases aren't there yet.** The first two parts of [the order below](#in-this-order) are done, the other two aren't.
+**Building, checks, the world, attacks and [releases](#releases) work.** Only the last part of [the order below](#in-this-order) isn't there yet: your own steps and dbt in one pipeline.
 
 It's about dbt projects with `type: postgres` in `profiles.yml`. They get the same commands and the same world as every other project.
 
@@ -69,9 +69,9 @@ So packages such as `dbt_utils` are no step of their own any more, at least on P
 3. **Raw data.** dbt doesn't load that itself. Gremlin copies the tables that your project has as sources from the database of your default target, in a transaction that can't write. That happens the first time, and later with `--load`.
 4. **Building.** `dbt build` runs with a `profiles.yml` from Gremlin. The name of the target and the schema are the same as in yours, so your macros do the same. Only the database is another one. While dbt works, its log says which model is running. How each one ended is in `run_results.json`. All that dbt writes down goes to a folder of Gremlin's, not to `target`.
 5. **Attacks.** Gremlin breaks a source in a copy of the database, and dbt builds everything after it. When a test fails, dbt skips what comes after it, as it does in real life. [More about attacks](#attacks)
-6. **Releases.** Every output in `profiles.yml` with `type: postgres` can be a target. The rehearsal starts with production's sources, snapshots and incremental tables. After that it's all the same as with your own code. `dbt build` throws away the views that other people made on your tables, and a release keeps them.
+6. **Releases.** Every output in `profiles.yml` with `type: postgres` can be a target. The rehearsal starts with a copy of production's sources and of everything that dbt made there. After that it's all the same as with your own code. `dbt build` throws away the views that other people made on your tables, and a release keeps them. [More about releases](#releases)
 7. **Every day,** the scheduler starts `gremlin refresh --target prod` instead of `dbt build`. The version that it keeps has `dbt_packages` in it, although git doesn't. When dbt itself has another version by then, Gremlin says so.
-8. **Your own steps and dbt together.** Often a script loads the raw data and dbt does the rest. For that, a step in `gremlin.yml` can say `dbt: .` instead of `run`, with the folder of the dbt project.
+8. **Your own steps and dbt together.** Often a script loads the raw data and dbt does the rest. For that, a step in `gremlin.yml` will be able to say `dbt: .` instead of `run`, with the folder of the dbt project. This part isn't there yet.
 
 ### What's different from the first plan
 
@@ -88,7 +88,7 @@ That plan built in schemas of its own on your dev server. This one makes databas
 
 1. Build, checks and the world. **Done.**
 2. Attacks. **Done.**
-3. Releases, undo and the daily refresh.
+3. Releases, undo and the daily refresh. **Done.**
 4. A step with `dbt: .` in `gremlin.yml`.
 
 Each one works by itself and gets its own tests. For those, `make check` needs `dbt-postgres`, and says so when it skips them.
@@ -112,16 +112,24 @@ After that, the first part was built and tried with the real dbt (1.12.8, dbt-po
 
 The attacks were tried on a made-up project with 16 machines, among them an incremental table, a snapshot, a materialized view and a model that uses `dbt_utils`. 60 attacks took just under three minutes. The ones on two of its raw tables were also tried with dbt 1.8, 1.9 and 1.10, and gave the same results. In a project with a thousand models after one raw table, every attack took about 33 seconds, as long as dbt alone needs for that.
 
+The releases were tried on two made-up projects, with production on Postgres 17 and the rehearsals on 17 and 16:
+
+- One with 10 tables and views, a role that owns them, `dbt_utils`, hooks, an incremental table, a snapshot and rights for others. A deploy or a refresh took about 7 seconds, and 75 with 27 attacks. After a deploy, two refreshes and three undos, production was exactly what it was before.
+- One with everything that's less common: raw data in partitions, in a foreign table, in a view and in a materialized view, keys and checks between models, a materialized view, an unlogged table, a function from a hook and a name with a capital and a space. That one went to production and back from the launch pad too.
+
+The tests of the releases also passed with dbt 1.8 and 1.10.
+
 ### Trying it
 
 ```bash
 export GREMLIN_DB=postgresql://me:secret@localhost/postgres   # where Gremlin may make databases
 gremlin run <folder>                                          # or: gremlin open <folder>
 gremlin attack <folder>                                       # after a run
+gremlin deploy --target prod --dry-run <folder>               # shows what a release would change
 ```
 
 - Gremlin uses the `dbt` on your `PATH`. `GREMLIN_DBT` can point to another one, such as the one in a virtual environment. It has to be dbt 1.8 or newer, with `dbt-postgres`.
-- `GREMLIN_DB` can also be in `.env` in the project folder, together with the settings that your project itself asks for. `GREMLIN_DBT` only counts in the terminal: dbt starts as soon as you open a project, so the project can't decide which program that is.
+- `GREMLIN_DB` can also be in `.env` in the project folder, together with the settings that your project and `profiles.yml` ask for. The ones that `profiles.yml` takes a host or a password from, for this project or another one, are only for Gremlin: in your models and macros, they lead nowhere. If your project asks for one of those, the rehearsal of a release says so. `GREMLIN_DBT` only counts in the terminal: dbt starts as soon as you open a project, so the project can't decide which program that is.
 - If you use packages, run `dbt deps` yourself first. Gremlin doesn't download anything.
 - `--load` brings in the raw data again, all of it at the same moment, so it fits together. That also happens when you load a single table. `--full-refresh` does what it does with dbt.
 - A raw table that no model and no check uses isn't copied. Gremlin says which ones those are.
@@ -138,3 +146,24 @@ Press `X` at a raw table, or use `gremlin attack`. [The README](../README.md#wha
 - **Everything has to be up to date.** If you changed a model that the gremlin works with, run the factory first. A new test counts right away. When you save a file while the gremlin is busy, it does that attack again. It only stops when your change matters for what it's doing, or when dbt can't read your project any more.
 - **Incremental tables are built from scratch every time,** with `--full-refresh`. Snapshots keep the rows they have, and so does a model with `full_refresh: false`.
 - **An attack takes as long as dbt needs** for everything after the raw table, and at least a few seconds. `--minutes 10` starts no new attacks after ten minutes.
+
+### Releases
+
+`gremlin deploy --target prod`, or the launch pad in the world (`L`), goes the same way as [with a DuckDB file](deploying.md): rehearse, attack, look, confirm, swap. The swap and the undo are the ones for [your own code](custom-code.md#releases). That guide also says what stops a release and what the login needs. This is what's different with dbt:
+
+- **A target is an output in `profiles.yml`** with `type: postgres`. If it has a `role`, Gremlin works as that role too, so the tables belong to whoever they belonged to before.
+- **The rehearsal happens in a copy of production,** on the server in `GREMLIN_DB`. It has the rows of your sources, of everything that dbt makes there, and of other tables that your code names. When dbt also turns out to read a table whose name a macro puts together, Gremlin starts over with that one.
+- **What other people made on your tables stays.** `dbt build` replaces a table, and that throws away the views on it. A release leaves the table where it is and only changes the rows that differ. When the table gets another shape, such as a new column, those views are made again. Your login needs the right to do that, and Gremlin says before you confirm when it doesn't have it.
+- **Your raw data can keep coming in.** New rows there don't stop a release. A change in one of dbt's own tables after the rehearsal does.
+- **Hooks run in the rehearsal, not in production.** What they change there goes along: tables, views, functions, and rights on those. A hook that writes down where it is, with `current_user` or `target.host`, writes down Gremlin's server and login. One that calls another system does that in every rehearsal.
+- **A hook that logs every run** changes that table every time. So every refresh is a release then, and you can only undo the last three.
+- **Rights for a role that the other server doesn't have** make dbt stop there. The role only has to exist, without any rights. Gremlin gives you the command, such as `CREATE ROLE "reader"`.
+- **A model that you removed** leaves its table in production, as with dbt itself. Gremlin lists those.
+- **A version has everything that dbt reads,** with the packages that you installed, although git doesn't have those. It never has `profiles.yml` or `.env`. The folders in `dbt_project.yml` have to be inside the project. They can come from `env_var`, but not from anything else that dbt can fill in, such as `target.name`.
+- **A refresh does the same as the last time, or it stops.** Nobody looks at it first. So when `profiles.yml`, a setting or dbt itself would now make or read other tables, run other tests, or use another folder, database, schema or role, it asks you to deploy again. It also does that when a setting that's named in your code became a password in `profiles.yml`, because dbt doesn't get to see it any more. If only the version of dbt is different, it goes on and says so. Whatever else your code asks a setting for, such as a date to start from, is what it is when the refresh starts.
+
+**Let your scheduler start `gremlin refresh --target prod`** instead of `dbt build`, after the raw data came in. If both run, `dbt build` overwrites the release. A scheduler doesn't know where your programs are, so say that for both Gremlin and dbt. For cron:
+
+```text
+0 6 * * * cd /srv/shop && GREMLIN_DBT=/srv/shop/.venv/bin/dbt /usr/local/bin/gremlin refresh --target prod
+```

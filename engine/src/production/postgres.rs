@@ -54,6 +54,15 @@ impl Seen {
         (table.is_some() || view.is_some()).then_some(Self { table, view, hands, print: None })
     }
 
+    /// What it says about itself, for as far as another version says something else.
+    pub fn comments(&self, at: &Name, last: &Self) -> Vec<String> {
+        match (&self.table, &last.table, &self.view, &last.view) {
+            (Some(one), Some(last), ..) => one.comments(at, last),
+            (None, None, Some(one), Some(last)) => one.comments(at, last),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether it's still made in the same way. Its rows are another matter.
     fn is_like(&self, other: &Self) -> bool {
         match (&self.table, &other.table, &self.view, &other.view) {

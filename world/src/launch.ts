@@ -1,8 +1,8 @@
 // What a release would do to production, in words, and what the launch pad shows of it.
 
-import type { Cargo, Entry, Pad, Run, Stage } from "./api";
+import type { Cargo, Entry, Pad, Project, Run, Stage } from "./api";
 import { count, rowsText } from "./flow";
-import { progressIn, type Health, type Remark } from "./health";
+import { isDbtOnPostgres, isOwnCode, progressIn, type Health, type Remark } from "./health";
 
 /** Stands for the launch pad wherever a machine's id could be. Those always have a dot in them. */
 export const LAUNCH_PAD = "launch pad";
@@ -57,6 +57,19 @@ export function namesText(tables: string[]): string {
 
 /** A name as one word in a shell, whatever is in it. */
 export const shellWord = (text: string) => (/^[\p{L}\p{N}_.,:=@%+/-]+$/u.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`);
+
+/** What gives a project a target for production, and where that goes. */
+export function targetRecipe(project: Project): { code: string; where: string } {
+  if (isOwnCode(project)) return { code: "targets:\n  prod: PROD_DB", where: "Add this to gremlin.yml, with the name of the setting that leads to production" };
+  const name = project.name.replace(/[^A-Za-z0-9_]/g, "_");
+  const setting = (what: string) => `"{{ env_var('PROD_${what}') }}"`;
+  const output = (lines: string[]) => ["    prod:", ...lines.map((line) => `      ${line}`)].join("\n");
+  if (!isDbtOnPostgres(project)) return { code: output(["type: duckdb", `path: ${name}_prod.duckdb`]), where: "Add this under \"outputs\" in profiles.yml, and come back" };
+  return {
+    code: output(["type: postgres", `host: ${setting("HOST")}`, "port: 5432", `user: ${setting("USER")}`, `password: ${setting("PASSWORD")}`, `dbname: ${name}`, "schema: analytics"]),
+    where: "Add this under \"outputs\" in profiles.yml, with your own database and schema. The settings can go in .env",
+  };
+}
 
 /** What's different about one table or view, one thing per line. */
 export function differences(item: Cargo): string[] {

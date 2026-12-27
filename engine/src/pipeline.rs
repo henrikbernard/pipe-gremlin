@@ -14,7 +14,7 @@ use serde_json::{Map, Value as Json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    dbt::{self, Dbt},
+    dbt::{self, Dbt, Seat},
     files::{Ledger, Library, News, Source, inside},
     jinja::{Relation, quote_ident, quote_text},
     lineage::{self, Said, Seen},
@@ -22,13 +22,14 @@ use crate::{
     process::Surroundings,
     production::hex,
     project::{Check, Kind, Maker, Node, Profile, Project, Way, blank, hash},
-    runner::database_name,
     yaml,
 };
 
 pub const FILE: &str = "gremlin.yml";
 /// A host that can't exist. Whatever leads to production leads here while Gremlin runs a step.
 pub const NOWHERE: &str = "gremlin-keeps-this-out-of-reach.invalid";
+/// The name or the password that goes with it.
+const NOBODY: &str = "none";
 /// Parts of a name that say that there's a secret behind it.
 const TELLING: [&str; 9] = ["PASSWORD", "PASSWD", "PASS", "PWD", "SECRET", "TOKEN", "KEY", "CREDENTIAL", "CREDENTIALS"];
 /// Where Postgres' own programs look when nobody tells them where to go.
@@ -156,7 +157,7 @@ impl Slot {
             Self::Parts { host, port, name, user, password } => {
                 let mut all = vec![(host.clone(), NOWHERE.into()), (name.clone(), "none".into())];
                 all.extend(port.clone().map(|key| (key, "5432".into())));
-                all.extend([user, password].into_iter().flatten().map(|key| (key.clone(), "none".into())));
+                all.extend([user, password].into_iter().flatten().map(|key| (key.clone(), NOBODY.into())));
                 all
             }
         }
@@ -313,6 +314,9 @@ pub struct Pipeline {
     notices: Vec<String>,
     /// For a dbt project: what dbt knows about it.
     pub dbt: Option<Arc<Dbt>>,
+    /// The settings that its profiles.yml takes a server from, and those with a password. Only Gremlin itself needs what's in there.
+    servers: BTreeSet<String>,
+    passwords: BTreeSet<String>,
 }
 
 /// What a step did the last times that it ran.
@@ -395,12 +399,12 @@ impl Pipeline {
         if root.join(FILE).is_file() {
             return Self::load(root, settings, library);
         }
-        Self::of_dbt(root, settings, last.and_then(|last| last.dbt.as_deref()))
+        Self::of_dbt(Seat::workshop(root)?, settings, last.and_then(|last| last.dbt.as_deref()))
     }
 
     /// The pipeline of a dbt project: Gremlin brings the raw data in, and dbt does the rest.
-    fn of_dbt(root: &Path, settings: &Settings, last: Option<&Dbt>) -> Result<Self> {
-        let name = Project::name(root)?;
+    pub fn of_dbt(seat: Seat, settings: &Settings, last: Option<&Dbt>) -> Result<Self> {
+        let name = Project::name(&seat.site.files)?;
         let step = |name: &str, work: Work| Step {
             name: name.into(),
             run: String::new(),
@@ -423,6 +427,8 @@ impl Pipeline {
             password: Some(dbt::PASSWORD.into()),
         };
         let mut pipeline = Self {
+            servers: Project::asked_for(&seat.site.root, settings, &["host"])?,
+            passwords: Project::asked_for(&seat.site.root, settings, &["password", "pass"])?,
             database,
             build_on: dbt::BUILD_ON.into(),
             targets: Vec::new(),
@@ -432,13 +438,13 @@ impl Pipeline {
             dbt: None,
             name,
         };
-        let (server, own) = (pipeline.server(settings)?, database_name(root, &pipeline.name));
-        let around = pipeline.surroundings(&pipeline.steps[1], settings, &server, &own);
-        let read = Dbt::new(root, &own, settings)?.read(root, &around, last);
+        let (server, root) = (pipeline.server(settings)?, seat.site.root.clone());
+        let around = pipeline.surroundings(&pipeline.steps[1], settings, &server, &seat.database);
+        let read = Dbt::new(seat, settings)?.read(settings, &around, last);
         // What a macro prints can be in there.
         let read = read.map_err(|why| anyhow!(settings.secrets(&pipeline).hide(&format!("{why:#}"))))?;
         pipeline.adopt(read);
-        pipeline.compare(root, &Traces::new(), &Ledger::default());
+        pipeline.compare(&root, &Traces::new(), &Ledger::default());
         Ok(pipeline)
     }
 
@@ -532,7 +538,8 @@ impl Pipeline {
                 slot.names()[0]
             ));
         }
-        let mut pipeline = Self { name, database, build_on, targets, steps, checks, notices, dbt: None };
+        let (dbt, servers, passwords) = (None, BTreeSet::new(), BTreeSet::new());
+        let mut pipeline = Self { name, database, build_on, targets, steps, checks, notices, dbt, servers, passwords };
         pipeline.look(library);
         for at in 0..pipeline.steps.len() {
             pipeline.guard(at, settings);
@@ -624,6 +631,8 @@ impl Pipeline {
         all.insert("PYTHONUNBUFFERED".into(), Some("1".into()));
         // Every other Postgres, unless gremlin.yml says that the step needs it.
         all.extend(some(self.closed(step, settings).into_iter().flat_map(|name| Slot::Whole(name).lead_nowhere(settings)).collect()));
+        all.extend(some(self.servers.iter().map(|name| (name.clone(), NOWHERE.into())).collect()));
+        all.extend(some(self.passwords.iter().map(|name| (name.clone(), NOBODY.into())).collect()));
         // What Postgres' own programs use when nobody says where to go. What isn't there could still come from
         // a .env file that the code reads, so that's only for the one that can't be empty. Without a file with
         // services, no name of a service leads anywhere.
@@ -646,6 +655,13 @@ impl Pipeline {
         // Last, because this is the one that has to be right.
         all.extend(some(self.database.lead_to(address, database, settings)));
         all
+    }
+
+    /// Which of these settings dbt sees as something else than what they are, because that leads to a database or is a password.
+    pub fn hides(&self, names: BTreeSet<String>, settings: &Settings) -> Result<BTreeSet<String>> {
+        let Some(step) = self.steps.iter().find(|step| matches!(step.work, Work::Dbt)) else { return Ok(BTreeSet::new()) };
+        let around = self.surroundings(step, settings, &self.server(settings)?, "");
+        Ok(names.into_iter().filter(|name| around.get(name).is_some_and(|seen| *seen != settings.get(name))).collect())
     }
 
     /// Everything there is to see: what Postgres has, and which step made it.
@@ -1178,6 +1194,7 @@ impl Settings {
     pub fn secrets(&self, pipeline: &Pipeline) -> Secrets {
         let slots = [&pipeline.database].into_iter().chain(pipeline.targets.iter().map(|(_, slot)| slot));
         let named = slots.filter_map(|slot| if let Slot::Parts { password, .. } = slot { password.as_deref() } else { None });
+        let named = named.chain(pipeline.passwords.iter().map(String::as_str));
         Secrets::among(self.all(), &named.collect::<Vec<_>>())
     }
 }

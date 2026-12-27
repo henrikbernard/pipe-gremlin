@@ -1,5 +1,5 @@
-//! The files of a pipeline of someone's own code, while it's being released. The code is frozen. Everything else, such as
-//! data and settings, is lent to it as it is now.
+//! The files of a pipeline on Postgres, while it's being released. The code is frozen. Everything else, such as data and
+//! settings, is lent to someone's own code as it is now. dbt only gets the code.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -166,7 +166,14 @@ impl Bench {
     /// `from` has the code of this version, and `stays` is what the project has now that isn't a part of any version.
     pub fn new(root: &Path, from: &Path, code: &BTreeSet<PathBuf>, unreleased: &BTreeSet<PathBuf>, room: &Path) -> Result<Self> {
         // Links lead there from somewhere else.
-        let root = &root.canonicalize()?;
+        let mut bench = Self::alone(&root.canonicalize()?, from, code, room)?;
+        let shared: BTreeSet<&Path> = code.iter().chain(unreleased).flat_map(|file| file.ancestors().skip(1)).collect();
+        bench.lend(Path::new(""), &shared, unreleased)?;
+        Ok(bench)
+    }
+
+    /// Only the code of this version. That's enough for dbt, because whatever it writes goes somewhere else.
+    pub fn alone(root: &Path, from: &Path, code: &BTreeSet<PathBuf>, room: &Path) -> Result<Self> {
         let folder = room.join("project");
         match fs::remove_dir_all(&folder) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
@@ -187,8 +194,6 @@ impl Bench {
         for file in code {
             bench.there.insert(file.clone(), (stamp(&bench.folder.join(file)), stamp(&root.join(file))));
         }
-        let shared: BTreeSet<&Path> = code.iter().chain(unreleased).flat_map(|file| file.ancestors().skip(1)).collect();
-        bench.lend(Path::new(""), &shared, unreleased)?;
         Ok(bench)
     }
 

@@ -1,6 +1,7 @@
 //! A release: the project built next to production, so that it's clear what would change before anything
 //! does.
 
+mod dbt;
 mod files;
 mod own;
 
@@ -204,11 +205,13 @@ pub struct Release {
 
 /// What's different for every kind of project.
 enum Cast {
+    /// dbt on DuckDB.
     Dbt(Box<Model>),
+    /// Someone's own code on Postgres, or their dbt.
     Own(Box<own::Rehearsal>),
 }
 
-/// A rehearsal of a dbt project.
+/// A rehearsal of a dbt project on DuckDB.
 struct Model {
     engine: Arc<Engine>,
     /// The same project, with the names that everything has in production.
@@ -366,11 +369,11 @@ enum Yard {
         /// For whatever doesn't fit in memory, when there is no workshop.
         spill: Mutex<Option<Room>>,
     },
-    /// Someone's own code. Everything else is in Postgres.
+    /// Someone's own code, or their dbt. Everything else is in Postgres.
     Own,
 }
 
-/// Releases of a dbt project.
+/// Releases of a dbt project on DuckDB.
 struct Dbt<'a> {
     pad: &'a Pad,
     warehouse: &'a Arc<Warehouse>,
@@ -390,7 +393,7 @@ impl Pad {
         Self { root: engine.root.clone(), shifts, events, stand: Mutex::default(), yard, hold: HOLD }
     }
 
-    /// The same for someone's own code.
+    /// The same for someone's own code, or their dbt.
     pub fn beside_own(runner: &Runner) -> Self {
         let (shifts, events) = (runner.shifts.clone(), runner.events.clone());
         Self { root: runner.root.clone(), shifts, events, stand: Mutex::default(), yard: Yard::Own, hold: HOLD }
@@ -413,7 +416,7 @@ impl Pad {
     /// Everywhere that a release can go.
     pub fn targets(&self) -> Result<Vec<Output>> {
         match self.yard {
-            Yard::Dbt { .. } => Project::outputs(&self.root),
+            Yard::Dbt { .. } => Project::databases(&self.root),
             Yard::Own => own::targets(&self.root),
         }
     }
@@ -718,7 +721,7 @@ impl Dbt<'_> {
         let site = |files: PathBuf| Site { root: self.root.clone(), files, target: Some(wish.target.clone()), home: Some(RELEASE) };
         let files = room.path.join("project");
         let earlier = if what == What::Deploy && wish.from.is_none() {
-            pick(&Project::outputs(&self.root)?, &wish.target)?;
+            pick(&Project::databases(&self.root)?, &wish.target)?;
             freeze(&self.root, &files)?;
             None
         } else {
@@ -898,7 +901,7 @@ impl Dbt<'_> {
         let (known, trouble) = self.known(&wish.target, |profile| self.read(shift, profile))?;
         let Some(Known { project, entries, .. }) = known else {
             trouble.map_or(Ok(()), Err)?;
-            pick(&Project::outputs(&self.root)?, &wish.target)?;
+            pick(&Project::databases(&self.root)?, &wish.target)?;
             bail!(
                 "Nothing was released to {0} from here yet. Start with \"gremlin deploy --target {1}\".",
                 wish.target,
@@ -996,7 +999,7 @@ impl Dbt<'_> {
             return Ok(known);
         }
         // Someone who never released anything from here can still look at what's live.
-        pick(&Project::outputs(&self.root)?, target)?;
+        pick(&Project::databases(&self.root)?, target)?;
         let profile = Project::profile(&Site { target: Some(target.into()), home: None, ..Site::workshop(&self.root) })?;
         profile.place()?;
         Ok(Known { project: Project::name(&self.root)?, entries: self.entries(open(&profile)?, &profile)?, profile })
@@ -1221,6 +1224,8 @@ fn findings<'a>(nodes: impl Iterator<Item = &'a Node>, states: &BTreeMap<String,
         let Some(state) = states.get(&node.id) else { continue };
         match state.status {
             Status::Built => {}
+            // Nobody builds that. What it says is all there is to know.
+            Status::Error if node.kind == Kind::Source && node.error.is_none() => problems.extend(state.message.clone()),
             Status::Error => problems.push(format!("{} can't be built. {}", node.name, state.message.as_deref().unwrap_or_default())),
             _ => waiting += 1,
         }
@@ -1231,7 +1236,8 @@ fn findings<'a>(nodes: impl Iterator<Item = &'a Node>, states: &BTreeMap<String,
             match result.status {
                 CheckStatus::Passed => {}
                 CheckStatus::Failed => {
-                    let list = if check.blocking { &mut problems } else { &mut notes };
+                    // How many bad rows are too many can be a matter of its own in dbt.
+                    let list = if result.stops { &mut problems } else { &mut notes };
                     list.push(format!("{what} found {} bad rows.", result.failures.unwrap_or(0)));
                 }
                 CheckStatus::Error => problems.push(format!("{what} can't run. {}", result.message.unwrap_or_default())),

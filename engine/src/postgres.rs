@@ -143,6 +143,8 @@ pub struct Address {
     written: String,
     style: Style,
     settings: BTreeMap<String, String>,
+    /// Who to be there, if that's someone else than who logs in.
+    role: Option<String>,
 }
 
 impl fmt::Debug for Address {
@@ -189,7 +191,22 @@ impl Address {
         if settings.contains_key("service") {
             bail!("it's the name of a service in another file, and Gremlin can't read that. Write out where it leads");
         }
-        Ok(Self { written: written.into(), style, settings })
+        Ok(Self { written: written.into(), style, settings, role: None })
+    }
+
+    /// The same way in, but as someone else once Gremlin is there. The role is written the way it is in SQL, so without quotes,
+    /// capitals don't count.
+    pub fn acting_as(self, role: Option<&str>) -> Self {
+        let named = |role: &str| {
+            let quote = role.chars().next().filter(|c| matches!(c, '"' | '\'') && role.len() > 1 && role.ends_with(*c));
+            quote.map_or_else(|| role.to_lowercase(), |c| role[1..role.len() - 1].replace(&format!("{c}{c}"), &c.to_string()))
+        };
+        // To Postgres, "none" is whoever logs in.
+        Self { role: role.map(|role| named(role.trim())).filter(|role| !role.is_empty() && role != "none"), ..self }
+    }
+
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
     }
 
     /// For code that reads the host, the name and the rest one by one.
@@ -213,7 +230,7 @@ impl Address {
     }
 
     pub fn is_same(&self, other: &Self) -> bool {
-        self.written == other.written
+        self.written == other.written && self.role == other.role
     }
 
     /// Where it is, to show to people.
@@ -293,11 +310,15 @@ impl Address {
             Safety::Off => config.connect(NoTls),
             _ => config.connect(safety.connector(self.setting("sslrootcert"))?),
         };
-        client.map_err(|error| {
+        let mut client = client.map_err(|error| {
             let refusal = Refusal::from(error);
             let hint = if refusal.text == "password missing" { ". Gremlin only takes it from the setting itself" } else { "" };
             anyhow!("{}{hint}", refusal.text)
-        })
+        })?;
+        if let Some(role) = &self.role {
+            client.batch_execute(&format!("SET ROLE {}", quote_ident(role))).map_err(refused)?;
+        }
+        Ok(client)
     }
 }
 
@@ -1336,6 +1357,15 @@ mod tests {
         // A password with an @ that someone forgot to encode still works everywhere else, so here too.
         assert_eq!(settings("postgres://me:a@b@host/x")[2], ("password".into(), "a@b".into()));
         assert_eq!(settings(r"host=a password='it\'s one' port = 1"), pairs(&[("host", "a"), ("password", "it's one"), ("port", "1")]));
+    }
+
+    #[test]
+    fn a_role_is_read_the_way_sql_does() {
+        let address = || Address::parse("postgres://me@host/x").unwrap();
+        let role = |text: &str| address().acting_as(Some(text)).role().map(String::from);
+        assert_eq!([role("Owner"), role(" \"My \"\"Owner\" ")], [Some("owner".into()), Some("My \"Owner".into())]);
+        assert_eq!([role(""), role("None"), address().acting_as(None).role().map(String::from)], [None, None, None]);
+        assert!(address().is_same(&address()) && !address().is_same(&address().acting_as(Some("owner"))));
     }
 
     #[test]
