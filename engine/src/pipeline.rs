@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
     ops::Range,
-    path::Path,
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -14,14 +14,16 @@ use serde_json::{Map, Value as Json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    dbt::{self, Dbt, Seat},
+    dbt::{self, Dbt, Seat, stray},
     files::{Ledger, Library, News, Source, inside},
     jinja::{Relation, quote_ident, quote_text},
     lineage::{self, Said, Seen},
-    postgres::{Address, Catalog, Name, encode, is_address, scheme},
+    postgres::{Address, Catalog, Name, Thing, encode, is_address, scheme, with_views},
     process::Surroundings,
     production::hex,
-    project::{Check, Kind, Maker, Node, Profile, Project, Way, blank, hash},
+    project::{Check, Kind, Maker, Node, PROFILES_DIR, Profile, Project, Way, blank, hash},
+    runner::database_name,
+    warehouse::own_folder,
     yaml,
 };
 
@@ -210,6 +212,11 @@ pub struct Step {
     pub news: News,
     /// Why it's too dangerous to run.
     pub danger: Option<String>,
+    /// The folder where dbt has to look for profiles.yml when this step starts it by itself. None when that can be any of them.
+    pub profiles: Option<PathBuf>,
+    /// For dbt: the folder of its project, seen from this one, and the output in profiles.yml that it always uses.
+    pub folder: PathBuf,
+    pub target: Option<String>,
 }
 
 impl Step {
@@ -245,7 +252,7 @@ impl Step {
     }
 
     pub fn mentions(&self, name: &Name) -> bool {
-        self.run.contains(&name.name) || self.files.iter().filter_map(Source::text).any(|text| text.contains(&name.name))
+        self.files.iter().filter_map(Source::text).chain([self.command()]).any(|text| lineage::has_name(text, &name.name))
     }
 
     /// What it's told to do.
@@ -312,7 +319,7 @@ pub struct Pipeline {
     pub steps: Vec<Step>,
     checks: Vec<Wanted>,
     notices: Vec<String>,
-    /// For a dbt project: what dbt knows about it.
+    /// What dbt knows about its project, when it does some or all of the work.
     pub dbt: Option<Arc<Dbt>>,
     /// The settings that its profiles.yml takes a server from, and those with a password. Only Gremlin itself needs what's in there.
     servers: BTreeSet<String>,
@@ -396,10 +403,72 @@ fn text(value: &Json, place: &str) -> Result<String> {
 impl Pipeline {
     /// The pipeline in this folder, whichever kind it is. dbt only reads its project again when something is different.
     pub fn read(root: &Path, settings: &Settings, library: &mut Library, last: Option<&Self>) -> Result<Self> {
-        if root.join(FILE).is_file() {
-            return Self::load(root, settings, library);
+        let last = last.and_then(|last| last.dbt.as_deref());
+        if !root.join(FILE).is_file() {
+            return Self::of_dbt(Seat::workshop(root)?, settings, last);
         }
-        Self::of_dbt(Seat::workshop(root)?, settings, last.and_then(|last| last.dbt.as_deref()))
+        let pipeline = Self::load(root, settings, library)?;
+        let Some(step) = pipeline.dbt_step() else { return Ok(pipeline) };
+        let seat = Seat::of_step(step, root, root, own_folder(root)?.join("dbt"), database_name(root, &pipeline.name));
+        pipeline.asked(seat, root, settings, last)
+    }
+
+    /// The same for when it's clear already where dbt works. `root` has the files of this version.
+    pub fn at(seat: Seat, root: &Path, settings: &Settings, library: &mut Library, last: Option<&Dbt>) -> Result<Self> {
+        if seat.alone { Self::of_dbt(seat, settings, last) } else { Self::load(root, settings, library)?.asked(seat, root, settings, last) }
+    }
+
+    /// The same pipeline, now that dbt has said what's in its part of it.
+    pub fn asked(mut self, seat: Seat, root: &Path, settings: &Settings, last: Option<&Dbt>) -> Result<Self> {
+        self.ask(seat, settings, last)?;
+        self.compare(root, &Traces::new(), &Ledger::default());
+        Ok(self)
+    }
+
+    /// Whether this is a dbt project by itself. In gremlin.yml, dbt is only one of the steps.
+    pub fn only_dbt(&self) -> bool {
+        self.steps.iter().any(|step| step.work == Work::Sources)
+    }
+
+    /// The step where dbt does its work.
+    pub fn dbt_step(&self) -> Option<&Step> {
+        self.steps.iter().find(|step| step.work == Work::Dbt)
+    }
+
+    /// Whether dbt has had its turn before this step. It only tests when it builds, so what it said then stays that way.
+    pub fn follows_dbt(&self, step: &Step) -> bool {
+        self.steps.iter().take_while(|other| other.name != step.name).any(|other| other.work == Work::Dbt)
+    }
+
+    /// What people should know about steps that change something after dbt tested it.
+    pub fn untested(&self, nodes: &[Node], catalog: &Catalog, traces: &Traces) -> Vec<String> {
+        let tests = nodes.iter().flat_map(|node| node.checks.iter().filter(|check| check.dbt.is_some()).map(move |check| (node, check)));
+        let tested: BTreeSet<&String> = tests.flat_map(|(node, check)| check.needs.iter().chain([&node.id])).collect();
+        let after = self.steps.iter().filter(|step| self.follows_dbt(step));
+        let changes = after.filter_map(|step| {
+            let writes = with_views(&traces.get(&step.name)?.writes, catalog);
+            let names: Vec<String> = writes.iter().filter(|name| tested.contains(&table_id(name))).map(Name::to_string).collect();
+            let them = if names.len() == 1 { "it" } else { "them" };
+            (!names.is_empty()).then(|| {
+                format!(
+                    "dbt tests {} before the step {} changes {them}, and not again after that. What has to be right at the end needs a check \
+                     in {FILE}.",
+                    names.join(", "),
+                    step.name
+                )
+            })
+        });
+        changes.collect()
+    }
+
+    /// The place of the step with dbt, when this is how someone asks for all of that. Every other step stands for what it makes.
+    pub fn all_of_dbt(&self, id: &str) -> Option<usize> {
+        self.steps.iter().position(|step| step.work == Work::Dbt && id.strip_prefix("step.") == Some(&step.name))
+    }
+
+    /// Whether dbt makes this, whoever else writes in it.
+    pub fn is_in_dbt(&self, node: &Node) -> bool {
+        self.dbt_step().is_some_and(|step| node.makers.iter().any(|maker| maker.step == step.name))
     }
 
     /// The pipeline of a dbt project: Gremlin brings the raw data in, and dbt does the rest.
@@ -418,18 +487,14 @@ impl Pipeline {
             fingerprint: String::new(),
             news: News::Changed,
             danger: None,
-        };
-        let database = Slot::Parts {
-            host: dbt::HOST.into(),
-            port: Some(dbt::PORT.into()),
-            name: dbt::DATABASE.into(),
-            user: Some(dbt::USER.into()),
-            password: Some(dbt::PASSWORD.into()),
+            profiles: None,
+            folder: PathBuf::new(),
+            target: None,
         };
         let mut pipeline = Self {
-            servers: Project::asked_for(&seat.site.root, settings, &["host"])?,
-            passwords: Project::asked_for(&seat.site.root, settings, &["password", "pass"])?,
-            database,
+            servers: BTreeSet::new(),
+            passwords: BTreeSet::new(),
+            database: for_dbt(),
             build_on: dbt::BUILD_ON.into(),
             targets: Vec::new(),
             steps: vec![step(dbt::SOURCES, Work::Sources), step(dbt::BUILD, Work::Dbt)],
@@ -438,14 +503,23 @@ impl Pipeline {
             dbt: None,
             name,
         };
-        let (server, root) = (pipeline.server(settings)?, seat.site.root.clone());
-        let around = pipeline.surroundings(&pipeline.steps[1], settings, &server, &seat.database);
-        let read = Dbt::new(seat, settings)?.read(settings, &around, last);
-        // What a macro prints can be in there.
-        let read = read.map_err(|why| anyhow!(settings.secrets(&pipeline).hide(&format!("{why:#}"))))?;
-        pipeline.adopt(read);
+        let root = seat.root.clone();
+        pipeline.ask(seat, settings, last)?;
         pipeline.compare(&root, &Traces::new(), &Ledger::default());
         Ok(pipeline)
+    }
+
+    /// Lets dbt say what's in its project.
+    fn ask(&mut self, seat: Seat, settings: &Settings, last: Option<&Dbt>) -> Result<()> {
+        self.servers = Project::asked_for(&seat.site.root, settings, &["host"])?;
+        self.passwords = Project::asked_for(&seat.site.root, settings, &["password", "pass"])?;
+        let server = self.server(settings)?;
+        let step = self.dbt_step().context("There's no dbt in this pipeline")?;
+        let around = self.surroundings(step, settings, &server, &seat.database);
+        let read = Dbt::new(seat, settings)?.read(settings, &around, last);
+        // What a macro prints can be in there.
+        self.adopt(read.map_err(|why| anyhow!(settings.secrets(self).hide(&format!("{why:#}"))))?);
+        Ok(())
     }
 
     /// Goes on with what dbt says about the project now.
@@ -460,15 +534,15 @@ impl Pipeline {
                     step.version = read.origin_print();
                 }
                 Work::Dbt => {
-                    step.run = "dbt build".into();
+                    step.run = dbt::run(&step.folder);
                     step.version.clone_from(&read.manifest.version);
                 }
             }
         }
-        self.notices.clone_from(&read.manifest.notices);
         self.dbt = Some(Arc::new(read));
     }
 
+    /// What gremlin.yml says. When one of the steps is dbt, that hasn't said anything yet.
     pub fn load(root: &Path, settings: &Settings, library: &mut Library) -> Result<Self> {
         let written = fs::read_to_string(root.join(FILE)).with_context(|| format!("Can't read {FILE}"))?;
         let yml = yaml::parse(&written).with_context(|| format!("{FILE} isn't valid YAML"))?;
@@ -506,6 +580,23 @@ impl Pipeline {
             if steps.iter().any(|other| other.name == step.name) {
                 bail!("{FILE} has two steps called '{}'", step.name);
             }
+            if step.work == Work::Dbt {
+                if let Some(other) = steps.iter().find(|other| other.work == Work::Dbt) {
+                    bail!(
+                        "{FILE} has two steps with dbt, {} and {}. Gremlin can only work with one in a pipeline, and that builds the whole project.",
+                        other.name,
+                        step.name
+                    );
+                }
+                let (place, real) = (root.join(&step.folder), root.canonicalize()?.join(&step.folder));
+                let folder = if step.folder == Path::new("") { "this folder".into() } else { step.folder.display().to_string() };
+                if !place.join("dbt_project.yml").is_file() {
+                    bail!("{FILE}: the step {} is a dbt project, but there's no dbt_project.yml in {folder}", step.name);
+                }
+                if place.canonicalize()? != real {
+                    bail!("{FILE}: {folder} is a link. The dbt project of the step {} has to be in this folder itself.", step.name);
+                }
+            }
             steps.push(step);
         }
         if steps.iter().all(|step| step.only_release) {
@@ -542,7 +633,7 @@ impl Pipeline {
         let mut pipeline = Self { name, database, build_on, targets, steps, checks, notices, dbt, servers, passwords };
         pipeline.look(library);
         for at in 0..pipeline.steps.len() {
-            pipeline.guard(at, settings);
+            pipeline.guard(at, root, settings, None);
         }
         pipeline.compare(root, &Traces::new(), &Ledger::default());
         Ok(pipeline)
@@ -565,15 +656,90 @@ impl Pipeline {
         }
     }
 
-    /// Finds out whether it's safe to run this step, with what's in its files and with these settings.
-    pub fn guard(&mut self, at: usize, settings: &Settings) {
+    /// Finds out whether it's safe to run this step of the project in `root`, with what's in its files and with these settings. `place` is
+    /// the database that it's going to work in, once that's there.
+    pub fn guard(&mut self, at: usize, root: &Path, settings: &Settings, place: Option<(&Address, &str)>) {
         // Gremlin decides itself where dbt goes, and tells it not to read .env.
         if self.steps[at].work != Work::Command {
             return;
         }
         let own = self.database.names().into_iter().chain(self.targets.iter().flat_map(|(_, slot)| slot.names()));
         let danger = danger(&self.steps[at], &own.collect::<Vec<_>>(), &self.build_on, settings);
-        self.steps[at].danger = danger;
+        let (stray, profiles) = match self.strays(&self.steps[at], root, settings, place) {
+            Ok(folder) => (None, folder),
+            Err(why) => (Some(why), Some(stray::NO_PROFILES.into())),
+        };
+        let step = &mut self.steps[at];
+        (step.danger, step.profiles) = (danger.or(stray), profiles);
+    }
+
+    /// Where dbt has to look for profiles.yml when this step starts it by itself, or why it can't do that. dbt works in the database that's
+    /// in there, and that can be the real one.
+    fn strays(&self, step: &Step, root: &Path, settings: &Settings, place: Option<(&Address, &str)>) -> Result<Option<PathBuf>, String> {
+        // In production, that's where it belongs.
+        if step.only_release {
+            return Ok(None);
+        }
+        let found = stray::find(root, &programs(step), settings);
+        let bad = |files: &BTreeSet<PathBuf>| files.iter().find(|file| !self.leads(step, file, settings, place)).cloned();
+        let real = |program: &str, file: &Path| {
+            let file = file.strip_prefix(root).unwrap_or(file).display();
+            let why = format!("{program} starts dbt, and that works in the database that {file} names, also when it's the real one.");
+            Err(format!("{why} {}", self.instead(root)))
+        };
+        // What the code says itself wins from everything that Gremlin says, also when nobody sees that it starts dbt.
+        if let Some((program, file)) = found.told.iter().find_map(|(program, files)| Some((program, bad(files)?))) {
+            return real(program, &file);
+        }
+        let known: BTreeSet<PathBuf> = found.told.iter().flat_map(|(_, files)| files).cloned().collect();
+        let files = found.usual.as_ref().unwrap_or(&known);
+        let bad = bad(files);
+        let only = files.first().filter(|_| files.len() == 1 && bad.is_none());
+        let folder = only.and_then(|file| std::path::absolute(file.parent()?).ok());
+        let Some(program) = &found.works else { return Ok(Some(folder.unwrap_or(stray::NO_PROFILES.into()))) };
+        if let Some(file) = bad {
+            return real(program, &file);
+        }
+        if found.told.iter().any(|(_, files)| files.is_empty()) || (found.usual.is_some() && folder.is_none()) {
+            let why =
+                format!("{program} starts dbt, and Gremlin can't tell which profiles.yml that uses. It can be one with the real database.");
+            return Err(format!("{why} {}", self.instead(root)));
+        }
+        Ok(Some(folder.unwrap_or(stray::NO_PROFILES.into())))
+    }
+
+    /// What someone can do instead of starting dbt with a command.
+    pub fn instead(&self, root: &Path) -> String {
+        if let Some(step) = self.dbt_step() {
+            return format!("Gremlin can only work with dbt in the step {}, and that builds and tests the whole project.", step.name);
+        }
+        let folder = stray::projects(root).first().map_or("<the folder of the dbt project>".into(), |folder| folder.display().to_string());
+        let folder = if folder.is_empty() { "." } else { &folder };
+        format!("Use a step with \"dbt: {folder}\" instead of \"run\". Then Gremlin gives dbt a database of its own.")
+    }
+
+    /// Whether everything in this profiles.yml leads dbt to the database that Gremlin made, because that comes from the settings of this step.
+    fn leads(&self, step: &Step, file: &Path, settings: &Settings, place: Option<(&Address, &str)>) -> bool {
+        // Nothing real is called this, so whatever leads there comes from those settings.
+        const SERVER: &str = "gremlins-own.invalid";
+        const DATABASE: &str = "gremlins-own-database.invalid";
+        const USED: &str = "used.invalid";
+        let Ok(server) = Address::parse(&format!("host={SERVER} dbname={DATABASE}")) else { return false };
+        // Some of what it uses leads to Gremlin's own database, whoever uses it.
+        let ours = self.surroundings(step, settings, &server, DATABASE);
+        let is_ours = |name: &String| ours.get(name).into_iter().flatten().any(|value| value.contains(SERVER) || value.contains(DATABASE));
+        let used: Vec<&String> = step.uses.iter().filter(|name| !is_ours(name)).collect();
+        let is_fine = |(server, database): (&Address, &str)| {
+            let mut around = self.surroundings(step, settings, server, database);
+            around.extend(used.iter().map(|name| ((*name).clone(), Some(USED.into()))));
+            let Some(all) = Project::places(file, &around, settings, NOWHERE) else { return false };
+            let is_own = |(host, name): &(String, String)| *host == server.host() && name == database;
+            let is_safe = |place: &(String, String)| is_own(place) || [NOWHERE, USED].contains(&place.0.as_str());
+            // dbt on another kind of database is like any other code that works there.
+            all.is_empty() || (all.iter().all(is_safe) && all.iter().any(|(host, _)| host != NOWHERE))
+        };
+        // It can do something else with the real names, such as {{ 'shop' if env_var('PGHOST') == 'localhost' }}.
+        is_fine((&server, DATABASE)) && place.is_none_or(is_fine)
     }
 
     /// Finds out for every step what's different since it ran. What the steps write themselves is no news.
@@ -589,7 +755,6 @@ impl Pipeline {
         let steps = self.steps.iter().map(|old| if old.name == step.name { step } else { old });
         let mut pipeline = Self { steps: steps.cloned().collect(), ..self.clone() };
         if let Some(dbt) = dbt {
-            pipeline.notices.clone_from(&dbt.manifest.notices);
             pipeline.dbt = Some(dbt.clone());
         }
         pipeline
@@ -623,6 +788,13 @@ impl Pipeline {
         all.into_iter().filter(|name| *name != self.build_on && !own.contains(&name.as_str()) && !step.uses.contains(name)).collect()
     }
 
+    /// The settings that profiles.yml takes a server or a password from, as far as this step doesn't get to see them.
+    pub fn shut(&self, step: &Step) -> Vec<&str> {
+        let own = |name: &&str| self.database.names().contains(name) || self.targets.iter().any(|(_, slot)| slot.names().contains(name));
+        let all = self.servers.iter().chain(&self.passwords).map(String::as_str);
+        all.filter(|name| !own(name) && !step.uses.iter().any(|used| used == name)).collect()
+    }
+
     /// The settings for a step: the usual ones, but with the way to every other database cut off.
     pub fn surroundings(&self, step: &Step, settings: &Settings, address: &Address, database: &str) -> Surroundings {
         let some = |all: Vec<(String, String)>| all.into_iter().map(|(name, value)| (name, Some(value)));
@@ -631,8 +803,11 @@ impl Pipeline {
         all.insert("PYTHONUNBUFFERED".into(), Some("1".into()));
         // Every other Postgres, unless gremlin.yml says that the step needs it.
         all.extend(some(self.closed(step, settings).into_iter().flat_map(|name| Slot::Whole(name).lead_nowhere(settings)).collect()));
-        all.extend(some(self.servers.iter().map(|name| (name.clone(), NOWHERE.into())).collect()));
-        all.extend(some(self.passwords.iter().map(|name| (name.clone(), NOBODY.into())).collect()));
+        let shut = |names: &BTreeSet<String>, value: &str| {
+            names.iter().filter(|name| !step.uses.contains(name)).map(|name| (name.clone(), value.to_string())).collect::<Vec<_>>()
+        };
+        all.extend(some(shut(&self.servers, NOWHERE)));
+        all.extend(some(shut(&self.passwords, NOBODY)));
         // What Postgres' own programs use when nobody says where to go. What isn't there could still come from
         // a .env file that the code reads, so that's only for the one that can't be empty. Without a file with
         // services, no name of a service leads anywhere.
@@ -652,14 +827,23 @@ impl Pipeline {
         all.extend(some(usual.lead_to(address, database, settings)));
         all.extend(some(Slot::Whole(self.build_on.clone()).lead_nowhere(settings)));
         all.extend(some(self.targets.iter().flat_map(|(_, slot)| slot.lead_nowhere(settings)).collect()));
-        // Last, because this is the one that has to be right.
+        // Last, because these are the ones that have to be right.
         all.extend(some(self.database.lead_to(address, database, settings)));
+        if step.work == Work::Dbt {
+            all.extend(some(for_dbt().lead_to(address, database, settings)));
+        }
+        // dbt gets into a database with nothing but a file in the home folder, so that's shut as well. Only a new version knows the first
+        // of these names, and some versions stop when they don't.
+        if let Some(folder) = &step.profiles {
+            let names = PROFILES_DIR.into_iter().enumerate().filter(|(i, name)| *i > 0 || settings.get(name).is_some());
+            all.extend(names.map(|(_, name)| (name.to_string(), Some(folder.to_string_lossy().into_owned()))));
+        }
         all
     }
 
     /// Which of these settings dbt sees as something else than what they are, because that leads to a database or is a password.
     pub fn hides(&self, names: BTreeSet<String>, settings: &Settings) -> Result<BTreeSet<String>> {
-        let Some(step) = self.steps.iter().find(|step| matches!(step.work, Work::Dbt)) else { return Ok(BTreeSet::new()) };
+        let Some(step) = self.dbt_step() else { return Ok(BTreeSet::new()) };
         let around = self.surroundings(step, settings, &self.server(settings)?, "");
         Ok(names.into_iter().filter(|name| around.get(name).is_some_and(|seen| *seen != settings.get(name))).collect())
     }
@@ -668,11 +852,14 @@ impl Pipeline {
     pub fn draw(&self, catalog: &Catalog, traces: &Traces) -> Project {
         let steps: Vec<&Step> = self.steps.iter().filter(|step| !step.only_release).collect();
         let none = Trace::default();
+        let of_dbt = self.dbt.as_ref().map(|dbt| dbt.manifest.own()).unwrap_or_default();
         // A table that nobody makes any more stays behind in the database, but it's no part of the pipeline.
         let made = |step: &Step| -> BTreeSet<Name> {
             let trace = traces.get(&step.name).unwrap_or(&none);
-            let still = |name: &&Name| catalog.contains_key(*name) && (trace.fingerprint == step.fingerprint || step.mentions(name));
-            trace.writes.iter().filter(still).cloned().collect()
+            let still = |name: &&Name| trace.fingerprint == step.fingerprint || step.mentions(name);
+            // What dbt has a model for is its own, also when that has changed, or when there was nothing new to put in it.
+            let known = of_dbt.iter().filter(|_| step.work == Work::Dbt);
+            trace.writes.iter().filter(still).chain(known).filter(|name| catalog.contains_key(*name)).cloned().collect()
         };
         let made: Vec<BTreeSet<Name>> = steps.iter().map(|step| made(step)).collect();
         let all: BTreeSet<&Name> = made.iter().flatten().collect();
@@ -687,6 +874,13 @@ impl Pipeline {
             shown
         };
         let old = |at: usize, name: &Name| shown(name).iter().any(|name| is_old(at, name));
+        let alone = self.only_dbt();
+        // The tables of other steps that dbt read, and what in dbt that was.
+        let read: BTreeSet<&Name> = match self.dbt_step().filter(|_| !alone).and_then(|step| traces.get(&step.name)) {
+            Some(trace) => trace.reads.iter().filter(|name| all.contains(name) && !of_dbt.contains(*name)).collect(),
+            None => BTreeSet::new(),
+        };
+        let unsaid = self.dbt.as_ref().map(|dbt| dbt.manifest.unsaid(&read)).unwrap_or_default();
 
         let mut web = Web::default();
         let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
@@ -709,17 +903,67 @@ impl Pipeline {
         };
         for (at, (step, made)) in steps.iter().zip(&made).enumerate() {
             if let Some(dbt) = self.dbt.as_ref().filter(|_| step.work != Work::Command) {
+                let manifest = &dbt.manifest;
+                if !alone {
+                    // Other steps make its raw tables. What none of them makes is here as well when dbt needs it.
+                    let ready = steps[..at].iter().all(|step| traces.get(&step.name).is_some_and(|trace| trace.is_done(step)));
+                    for source in manifest.nodes.iter().filter(|node| node.kind == Kind::Source && !manifest.unused.contains(&node.id)) {
+                        let name = source.relation.as_ref().map(name_at);
+                        if name.as_ref().is_some_and(|name| all.contains(name)) {
+                            continue;
+                        }
+                        let mut node = source.clone();
+                        // Until the steps before this one have run, it can still turn up.
+                        if ready && node.error.is_none() && name.is_some_and(|name| !catalog.contains_key(&name)) {
+                            let why = format!(
+                                "dbt needs this table, but no step makes it. Add one to {FILE} that does, before the step {}.",
+                                step.name
+                            );
+                            node.error = Some(why);
+                        }
+                        web.add(&node.id);
+                        last.iter().filter(|_| !ready).for_each(|from| web.join(from, &node.id));
+                        nodes.insert(node.id.clone(), node);
+                    }
+                }
+                // Only what a step makes can come from the run before.
+                let others = all.iter().filter(|name| !alone && old(at, name));
+                let late: HashSet<String> = others.map(|name| table_id(name)).collect();
                 // dbt says itself what there is, also before anything has run.
-                for node in dbt.manifest.nodes.iter().filter(|node| (node.kind == Kind::Source) == (step.work == Work::Sources)) {
-                    nodes.insert(node.id.clone(), node.clone());
+                for node in manifest.nodes.iter().filter(|node| (node.kind == Kind::Source) == (step.work == Work::Sources)) {
+                    let (mut node, more) = (node.clone(), unsaid.get(&node.id).cloned().unwrap_or_default());
+                    node.makers.iter_mut().for_each(|maker| maker.takes.extend(more.clone()));
+                    if let Some(other) = nodes.remove(&node.id) {
+                        // An earlier step writes in it too.
+                        node.fingerprint = hash(&[&other.fingerprint, &node.fingerprint]);
+                        node.makers.splice(0..0, other.makers);
+                    }
                     web.add(&node.id);
-                    node.parents.iter().for_each(|parent| web.join(parent, &node.id));
+                    let has_rows = node.relation.as_ref().and_then(|at| catalog.get(&name_at(at))).is_some_and(Thing::has_rows);
+                    for parent in node.parents.iter().chain(&more) {
+                        if has_rows && late.contains(parent) {
+                            back.push((parent.clone(), node.id.clone()));
+                        } else {
+                            web.join(parent, &node.id);
+                        }
+                    }
+                    nodes.insert(node.id.clone(), node);
                 }
                 // What it doesn't talk about is there as well, such as the table that a hook writes in.
-                for name in made.iter().filter(|name| step.work == Work::Dbt && !nodes.contains_key(&table_id(name))).collect::<Vec<_>>() {
-                    let node = Node { makers: vec![step.maker(Vec::new())], fingerprint: step.fingerprint.clone(), ..machine(name) };
+                for name in made.iter().filter(|name| step.work == Work::Dbt && !of_dbt.contains(*name)) {
+                    let node = nodes.entry(table_id(name)).or_insert_with(|| machine(name));
+                    node.makers.push(step.maker(Vec::new()));
+                    node.fingerprint =
+                        if node.makers.len() > 1 { hash(&[&node.fingerprint, &step.fingerprint]) } else { step.fingerprint.clone() };
                     web.add(&node.id);
-                    nodes.insert(node.id.clone(), node);
+                }
+                let used: HashSet<&String> =
+                    manifest.nodes.iter().filter(|node| node.relation.is_some()).flat_map(|node| &node.parents).collect();
+                let ends =
+                    manifest.nodes.iter().filter(|node| node.kind != Kind::Source && node.relation.is_some() && !used.contains(&node.id));
+                let ends: Vec<String> = ends.map(|node| node.id.clone()).collect();
+                if !ends.is_empty() {
+                    last = ends;
                 }
                 continue;
             }
@@ -794,6 +1038,32 @@ impl Pipeline {
         }
         back.iter().for_each(|(from, to)| web.join(from, to));
 
+        let mut notices = self.notices.clone();
+        if let Some(dbt) = &self.dbt {
+            notices.extend(dbt.manifest.notices.iter().cloned());
+            // What dbt says about a raw table goes with what the step made that brought it in.
+            let sources = dbt.manifest.nodes.iter().filter(|node| !alone && node.kind == Kind::Source);
+            for source in sources {
+                let Some(node) = nodes.get_mut(&source.id).filter(|node| !node.makers.is_empty()) else { continue };
+                if !source.description.is_empty() {
+                    node.description.clone_from(&source.description);
+                }
+                node.columns.extend(source.columns.clone());
+                node.tags.extend(source.tags.clone());
+                node.checks.extend(source.checks.clone());
+                notices.extend(source.error.iter().map(|why| format!("{}: {why}", source.name)));
+            }
+            let known: HashSet<&String> =
+                dbt.manifest.nodes.iter().flat_map(|node| node.parents.iter().chain([&node.id])).chain(unsaid.values().flatten()).collect();
+            let vague: Vec<String> = read.iter().filter(|name| !known.contains(&table_id(name))).map(|name| name.to_string()).collect();
+            if !vague.is_empty() {
+                notices.push(format!(
+                    "dbt also read {}, and nothing in its project says what for. So there's no belt for that.",
+                    vague.join(", ")
+                ));
+            }
+        }
+
         // Only what comes from somewhere else, or is made once and never again. Breaking a table that a step makes
         // again every time wouldn't last. And whoever writes in a foreign table writes in the other system.
         for node in nodes.values_mut() {
@@ -811,7 +1081,8 @@ impl Pipeline {
                 if !finished {
                     continue;
                 }
-                let near = catalog.keys().find(|name| name.to_string().eq_ignore_ascii_case(&wanted.table.to_string()));
+                let alike = |name: &&Name| **name != wanted.table && name.to_string().eq_ignore_ascii_case(&wanted.table.to_string());
+                let near = catalog.keys().find(alike);
                 let hint = near.map(|name| format!(" Do you mean {name}?")).unwrap_or_default();
                 let why = format!("{FILE} has checks for this table, but no step makes it.{hint}");
                 let node = Node {
@@ -823,7 +1094,7 @@ impl Pipeline {
                 web.add(&id);
             }
             if let Some(node) = nodes.get_mut(&id) {
-                let mut check = wanted.check(&id, node.checks.len());
+                let mut check = wanted.check(&id, node.checks.iter().filter(|check| check.dbt.is_none()).count());
                 // It can compare the table with others.
                 let said = Said::of(&wanted.sql);
                 let others = all.iter().filter(|name| **name != &wanted.table && said.looks.iter().any(|(mention, _)| mention.is(name)));
@@ -856,7 +1127,7 @@ impl Pipeline {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut notices = self.notices.clone();
+        notices.extend(self.untested(&sorted, catalog, traces));
         for step in self.steps.iter().filter(|step| step.only_release) {
             notices.push(format!("The step {} only runs in a release, so nothing here shows what it does.", step.name));
         }
@@ -866,7 +1137,8 @@ impl Pipeline {
         Project {
             name: self.name.clone(),
             target: "workshop".into(),
-            way: if self.dbt.is_some() { Way::DbtOnPostgres } else { Way::Own },
+            way: if alone { Way::DbtOnPostgres } else { Way::Own },
+            dbt: self.dbt_step().map(|step| step.name.clone()),
             nodes: sorted,
             notices,
             obstacles: Vec::new(),
@@ -918,6 +1190,30 @@ impl Pipeline {
     }
 }
 
+/// The settings that Gremlin's own profile for dbt reads.
+fn for_dbt() -> Slot {
+    Slot::Parts {
+        host: dbt::HOST.into(),
+        port: Some(dbt::PORT.into()),
+        name: dbt::DATABASE.into(),
+        user: Some(dbt::USER.into()),
+        password: Some(dbt::PASSWORD.into()),
+    }
+}
+
+/// The folder of a dbt project, without anything that doesn't lead anywhere.
+fn folder_in(written: &str, place: &str) -> Result<PathBuf> {
+    let folder: PathBuf = Path::new(written).components().filter(|part| *part != Component::CurDir).collect();
+    if !folder.components().all(|part| matches!(part, Component::Normal(_))) {
+        bail!("{FILE}: the folder after 'dbt' in {place} has to be in this project, and seen from here, such as \"dbt: transform\"");
+    }
+    Ok(folder)
+}
+
+fn name_at(relation: &Relation) -> Name {
+    Name::new(&relation.schema, &relation.name)
+}
+
 fn relation(name: &Name) -> Relation {
     Relation { database: String::new(), schema: name.schema.clone(), name: name.name.clone(), sql: name.sql() }
 }
@@ -935,8 +1231,22 @@ impl Step {
         let get = |key: &str| step.get(key).cloned().unwrap_or_default();
         let name = text(&get("name"), &format!("the 'name' of {place}"))?;
         let place = format!("the step {name}");
-        only(step, &["name", "run", "from", "once", "only", "uses"], &place)?;
-        let run = text(&get("run"), &format!("the command ('run') of {place}"))?;
+        let in_dbt = step.contains_key("dbt");
+        if in_dbt {
+            if step.contains_key("run") {
+                bail!("{FILE}: {place} has a command ('run') as well as a dbt project ('dbt'). Make that two steps.");
+            }
+            only(step, &["name", "dbt", "target", "uses"], &format!("{place}, which is dbt,"))?;
+        } else {
+            only(step, &["name", "run", "from", "once", "only", "uses"], &place)?;
+        }
+        let (work, folder, run) = if in_dbt {
+            let folder = folder_in(&text(&get("dbt"), &format!("the folder after 'dbt' in {place}"))?, &place)?;
+            (Work::Dbt, folder.clone(), dbt::run(&folder))
+        } else {
+            (Work::Command, PathBuf::new(), text(&get("run"), &format!("the command ('run') of {place}"))?)
+        };
+        let target = step.contains_key("target").then(|| text(&get("target"), &format!("the 'target' of {place}"))).transpose()?;
         let from = step.contains_key("from").then(|| text(&get("from"), &format!("what comes after 'from' in {place}"))).transpose()?;
         let once = match get("once") {
             Json::Null => false,
@@ -958,7 +1268,7 @@ impl Step {
         Ok(Self {
             name,
             run,
-            work: Work::Command,
+            work,
             version: String::new(),
             from,
             once,
@@ -968,6 +1278,9 @@ impl Step {
             fingerprint: String::new(),
             news: News::Changed,
             danger: None,
+            profiles: (work == Work::Command).then(|| stray::NO_PROFILES.into()),
+            folder,
+            target,
         })
     }
 
@@ -1312,7 +1625,7 @@ fn hide_plain(text: &str, secret: &str) -> String {
 }
 
 /// What's between the brackets of a call, without the first one.
-fn arguments(rest: &str) -> &str {
+pub fn arguments(rest: &str) -> &str {
     let mut open = 1;
     let end = rest.find(|c| {
         open += i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'));
@@ -1329,7 +1642,7 @@ fn danger(step: &Step, own: &[&str], build_on: &str, settings: &Settings) -> Opt
     let texts = || step.files.iter().filter_map(Source::text).chain([step.run.as_str()]);
     // It's in most .env files, and only matters to code that knows about it.
     let other = other.filter(|name| *name != build_on || texts().any(|text| text.contains(build_on)));
-    let name = own.iter().copied().chain(USUAL).filter(|name| settings.file.contains_key(*name)).chain(other).next()?;
+    let name = own.iter().copied().chain(USUAL).chain(PROFILES_DIR).filter(|name| settings.file.contains_key(*name)).chain(other).next()?;
 
     if let Some((file, why)) = step.files.iter().find_map(|file| Some((file, file.trouble()?))) {
         return Some(format!(
@@ -1338,18 +1651,33 @@ fn danger(step: &Step, own: &[&str], build_on: &str, settings: &Settings) -> Opt
             file.path.display()
         ));
     }
-    let run = [("The command".to_string(), step.run.as_str(), "#", true)];
-    let files = step.files.iter().filter_map(|file| {
-        let sign = file.comment().filter(|_| !file.is("sql"))?;
-        Some((file.path.display().to_string(), file.text()?, sign, file.is_shell()))
-    });
-    run.into_iter().chain(files).find_map(|(place, text, sign, shell)| {
-        let what = overrules(text, sign, shell)?;
+    programs(step).into_iter().find_map(|program| {
+        let what = overrules(program.text, program.sign, program.is_shell)?;
         Some(format!(
-            "{place} {what}. So it would get the real {name} from there, and that has to stay out of reach. \
-             Change that, or take {name} out of .env."
+            "{} {what}. So it would get the real {name} from there, and that has to stay out of reach. \
+             Change that, or take {name} out of .env.",
+            program.name
         ))
     })
+}
+
+/// Something in a step that can start other programs.
+pub struct Program<'a> {
+    pub name: String,
+    pub text: &'a str,
+    /// How a comment starts in there.
+    pub sign: &'static str,
+    pub is_shell: bool,
+}
+
+/// Everything in a step that can start a program. The command comes first.
+fn programs(step: &Step) -> Vec<Program<'_>> {
+    let run = Program { name: "The command".into(), text: &step.run, sign: "#", is_shell: true };
+    let files = step.files.iter().filter_map(|file| {
+        let sign = file.comment().filter(|_| !file.is("sql"))?;
+        Some(Program { name: file.path.display().to_string(), text: file.text()?, sign, is_shell: file.is_shell() })
+    });
+    [run].into_iter().chain(files).collect()
 }
 
 /// How this code gets around the settings that it's given, if it does.
@@ -1547,6 +1875,196 @@ UNIT_COLOUR=blue
     }
 
     #[test]
+    fn a_step_can_be_a_dbt_project() {
+        let files = |steps: &str| {
+            project(&[
+                (FILE, &format!("{YML}{steps}")),
+                ("transform/dbt_project.yml", "name: shop"),
+                (".env", "UNIT_BUILD=postgresql://me:mine@localhost/postgres\n"),
+            ])
+        };
+        let open = |folder: &Path| Pipeline::load(folder, &Settings::read(folder), &mut Library::new(folder));
+        let folder =
+            files("  - {name: models, dbt: ./transform/, target: live, uses: UNIT_CRM}\n  - {name: report, run: python report.py}\n");
+        let mut pipeline = open(folder.path()).unwrap();
+        let step = pipeline.dbt_step().unwrap().clone();
+        assert_eq!((step.folder.as_path(), step.target.as_deref()), (Path::new("transform"), Some("live")));
+        assert_eq!((step.run.as_str(), pipeline.only_dbt()), ("dbt build --project-dir transform", false));
+
+        // Only dbt gets to know where its own database is, and nobody sees what profiles.yml takes a way in from.
+        pipeline.servers = ["UNIT_HOST", "UNIT_CRM"].map(String::from).into();
+        pipeline.passwords = BTreeSet::from(["UNIT_KEY".into()]);
+        let settings = Settings::read(folder.path());
+        let server = pipeline.server(&settings).unwrap();
+        for step in &pipeline.steps {
+            let all = pipeline.surroundings(step, &settings, &server, "gremlin_shop_1");
+            let get = |name: &str| all.get(name).cloned().flatten();
+            let in_dbt = step.name == "models";
+            assert_eq!(get(dbt::DATABASE), in_dbt.then(|| "gremlin_shop_1".into()), "{}", step.name);
+            assert_eq!(get(dbt::PASSWORD), in_dbt.then(|| "mine".into()), "{}", step.name);
+            assert_eq!((get("UNIT_HOST"), get("UNIT_KEY")), (Some(NOWHERE.into()), Some(NOBODY.into())));
+            assert_eq!(get("UNIT_CRM"), (!in_dbt).then(|| NOWHERE.into()), "{}", step.name);
+            assert_eq!(pipeline.shut(step), if in_dbt { vec!["UNIT_HOST", "UNIT_KEY"] } else { vec!["UNIT_CRM", "UNIT_HOST", "UNIT_KEY"] });
+        }
+
+        let why = |steps: &str| format!("{:#}", open(files(steps).path()).err().unwrap_or_else(|| panic!("nothing wrong with {steps}")));
+        let step = |more: &str| why(&format!("  - {{name: models, dbt: {more}}}\n"));
+        assert!(step("transform, run: dbt build").contains("Make that two steps"));
+        assert!(step("transform, once: true").contains("'once' in the step models, which is dbt,"));
+        for outside in ["../transform", "/srv/transform"] {
+            assert!(step(outside).contains("has to be in this project"), "{outside}");
+        }
+        assert!(step("models").contains("there's no dbt_project.yml in models"));
+        assert!(step(".").contains("there's no dbt_project.yml in this folder"));
+        let twice = "  - {name: models, dbt: transform}\n  - {name: again, dbt: transform}\n";
+        assert!(why(twice).contains("two steps with dbt, models and again"));
+        #[cfg(unix)]
+        {
+            let folder = files("  - {name: models, dbt: linked}\n");
+            std::os::unix::fs::symlink("transform", folder.path().join("linked")).unwrap();
+            assert!(format!("{:#}", open(folder.path()).err().unwrap()).contains("linked is a link"));
+        }
+    }
+
+    #[test]
+    fn dbt_only_works_where_gremlin_can_lead_it() {
+        let danger = |step: &str, database: &str, outputs: &str, more: &[(&str, &str)]| {
+            let yml = YML.replace("run: python load.py", step).replace("database: UNIT_TARGET", &format!("database: {database}"));
+            let profile = format!("shop: {{target: dev, outputs: {{{outputs}}}}}");
+            let files = [(FILE, yml.as_str()), ("transform/dbt_project.yml", "name: shop"), ("transform/profiles.yml", &profile)];
+            let pipeline = load(&[&files, more].concat()).unwrap();
+            assert_eq!(pipeline.steps[1].danger, None);
+            pipeline.steps[0].danger.clone().unwrap_or_default()
+        };
+        let (dbt, fixed) = ("run: cd transform && dbt build", "dev: {type: postgres, host: db.example, dbname: shop}");
+        let wanted = "starts dbt, and that works in the database that transform/profiles.yml names, also when it's the real one. \
+                      Use a step with \"dbt: transform\" instead of \"run\". Then Gremlin gives dbt a database of its own.";
+        assert_eq!(danger(dbt, "UNIT_TARGET", fixed, &[]), format!("The command {wanted}"));
+        assert_eq!(danger("run: python load.py", "UNIT_TARGET", fixed, &[]), "");
+        let script = ("load.py", "import subprocess\nsubprocess.run(['dbt', 'build'], cwd='transform')\n");
+        assert_eq!(danger("run: python load.py", "UNIT_TARGET", fixed, &[script]), format!("load.py {wanted}"));
+        // A release does this in production, and that's where it belongs then.
+        assert_eq!(danger(&format!("{dbt}, only: release"), "UNIT_TARGET", fixed, &[]), "");
+        // One that isn't easy to find can be anywhere.
+        let far = load(&[(FILE, &YML.replace("run: python load.py", "run: dbt build --profiles-dir /srv/shop"))]).unwrap();
+        let why = "The command starts dbt, and Gremlin can't tell which profiles.yml that uses. It can be one with the real database. \
+                   Use a step with \"dbt: <the folder of the dbt project>\" instead of \"run\". Then Gremlin gives dbt a database of its own.";
+        assert_eq!(far.steps[0].danger.as_deref(), Some(why));
+
+        // It's fine when the settings that Gremlin gives a step decide where dbt goes.
+        let parts = "{host: UNIT_HOST, name: UNIT_NAME}";
+        let led = |outputs: &str, more: &str| danger(&format!("{dbt}{more}"), parts, outputs, &[]).is_empty();
+        let output = |name: &str, host: &str, database: &str| {
+            let setting = |name: &str| {
+                if name.starts_with("UNIT_") || name.starts_with("PG") { format!("\"{{{{ env_var('{name}') }}}}\"") } else { name.into() }
+            };
+            format!("{name}: {{type: postgres, host: {}, dbname: {}}}", setting(host), setting(database))
+        };
+        let dev = output("dev", "UNIT_HOST", "UNIT_NAME");
+        assert!(led(&dev, "") && led(&output("dev", "PGHOST", "PGDATABASE"), ""));
+        assert!(led(&format!("{dev}, old: {{type: duckdb, path: shop.duckdb}}"), "") && led("old: {type: duckdb, path: shop.duckdb}", ""));
+        // Not when any of them can be real, or when only the server is Gremlin's.
+        assert!(!led(&format!("{dev}, {}", output("prod", "db.example", "shop")), ""));
+        assert!(!led(&output("dev", "UNIT_HOST", "shop"), ""));
+        assert!(!led(&output("dev", "localhost", "UNIT_NAME"), "") && !led(&output("dev", "UNIT_HOST", "UNIT_HOST"), ""));
+        // Also when the step says that it uses that setting, because it still leads to Gremlin's server.
+        assert!(!led(&output("dev", "PGHOST", "shop"), ", uses: PGHOST") && led(&output("dev", "PGHOST", "PGDATABASE"), ", uses: PGHOST"));
+        // What nobody set leads nowhere, and dbt can't build there.
+        assert!(led(&format!("{dev}, {}", output("prod", "UNIT_LIVE", "shop")), "") && !led(&output("prod", "UNIT_LIVE", "shop"), ""));
+        assert!(led(&output("prod", "UNIT_LIVE", "shop"), ", uses: UNIT_LIVE"));
+        assert!(!led("dev: {type: postgres, host: \"{{ target.name }}\", dbname: shop}", ""));
+        assert!(!led("dev: [", ""));
+
+        // Wherever dbt can start, and however the code says where profiles.yml is.
+        let real = ("tools/profiles.yml", "shop: {outputs: {live: {type: postgres, host: db.example, dbname: shop}}}");
+        let where_to = |run: &str, more: &[(&str, &str)]| danger(&format!("run: {run}"), parts, &dev, &[&[real], more].concat());
+        let named = "that works in the database that tools/profiles.yml names";
+        for run in [
+            "cd tools && dbt build --project-dir ../transform",
+            "cd tools && dbt build --project-dir ../transform --profiles-dir .",
+            "dbt ls && DBT_PROFILES_DIR=tools dbt build",
+            "sh -c 'dbt run --profiles-dir \"tools\"'",
+            "'\"$TOOL\" build --profiles-dir tools'",
+        ] {
+            assert!(where_to(run, &[]).contains(named), "{run}: {}", where_to(run, &[]));
+        }
+        let code = |text: &str| where_to("python load.py", &[("load.py", text)]);
+        let hidden = "subprocess.run(\"echo 'now' && dbt run --profiles-dir tools\", shell=True)";
+        assert!(code(hidden).starts_with("load.py starts dbt") && code(hidden).contains(named), "{}", code(hidden));
+        let somewhere = "subprocess.run(['dbt', 'run', '--profiles-dir', '.'], cwd=place)";
+        assert!(code(somewhere).contains(named), "{}", code(somewhere));
+        for run in [
+            "dbt seed --profiles-dir transform; dbt run --profiles-dir transform",
+            "cd transform && dbt build --profiles-dir . > \"$OUT\"",
+            "cd transform && dbt deps && dbt parse && dbt build",
+            "cd tools && dbt build --project-dir ../transform --profiles-dir ../transform",
+        ] {
+            assert_eq!(where_to(run, &[]), "", "{run}");
+        }
+    }
+
+    /// Those can lead somewhere else than the names that Gremlin makes up to find that out.
+    #[test]
+    fn looks_at_the_profile_again_with_the_real_names() {
+        let yml = YML.replace("run: python load.py", "run: cd transform && dbt build");
+        let own = "dev: {type: postgres, host: \"{{ env_var('PGHOST') }}\", dbname: \"{{ env_var('PGDATABASE') }}\"}";
+        let local = |then: &str, other: &str| format!("\"{{{{ '{then}' if env_var('PGHOST') == 'localhost' else {other} }}}}\"");
+        for (host, name) in [
+            ("\"{{ env_var('PGHOST') }}\"".into(), local("shop", "env_var('PGDATABASE')")),
+            // Also when that seems to lead nowhere at first.
+            (local("db.example", &format!("'{NOWHERE}'")), "shop".into()),
+            (local("db.example", "'used.invalid'"), "shop".into()),
+        ] {
+            let profile = format!("shop: {{outputs: {{{own}, odd: {{type: postgres, host: {host}, dbname: {name}}}}}}}");
+            let project = project(&[(FILE, &yml), ("transform/dbt_project.yml", "name: shop"), ("transform/profiles.yml", &profile)]);
+            let settings = Settings::read(project.path());
+            let mut pipeline = Pipeline::load(project.path(), &settings, &mut Library::new(project.path())).unwrap();
+            assert_eq!(pipeline.steps[0].danger, None, "{profile}");
+            for (server, is_safe) in [("db.example", true), ("localhost", false)] {
+                let server = Address::parse(&format!("host={server}")).unwrap();
+                pipeline.guard(0, project.path(), &settings, Some((&server, "throwaway")));
+                assert_eq!(pipeline.steps[0].danger.is_none(), is_safe, "{profile}");
+            }
+        }
+    }
+
+    /// Nobody can see everything that code does. So this doesn't depend on whether anyone saw that it starts dbt.
+    #[test]
+    fn dbt_only_finds_a_profile_that_gremlin_looked_at() {
+        let profile =
+            "shop: {outputs: {dev: {type: postgres, host: \"{{ env_var('PGHOST') }}\", dbname: \"{{ env_var('PGDATABASE') }}\"}}}";
+        let folder = |run: &str, env: &str| {
+            let yml = YML.replace("run: python load.py", run);
+            let env = format!("UNIT_BUILD=postgresql://me@localhost/postgres\n{env}");
+            let fixed = ("old/profiles.yml", "old: {outputs: {live: {type: postgres, host: db.example, dbname: shop}}}");
+            let shop = [("transform/dbt_project.yml", "name: shop"), ("transform/profiles.yml", profile)];
+            let project = project(&[&[(FILE, yml.as_str()), (".env", &env), fixed], &shop[..]].concat());
+            let settings = Settings::read(project.path());
+            let pipeline = Pipeline::load(project.path(), &settings, &mut Library::new(project.path())).unwrap();
+            assert_eq!(pipeline.steps[0].danger, None, "{run}");
+            let all = pipeline.surroundings(&pipeline.steps[0], &settings, &pipeline.server(&settings).unwrap(), "throwaway");
+            let short = |value: String| value.strip_prefix(&*project.path().to_string_lossy()).map(String::from).unwrap_or(value);
+            PROFILES_DIR.map(|name| all.get(name).cloned().flatten().map(short))
+        };
+        let nowhere = || Some(stray::NO_PROFILES.to_string());
+        let there = || Some("/transform".to_string());
+        // These don't need one, or nobody sees that they do. Or it's one that Gremlin can't lead anywhere, for something that never works in
+        // a database.
+        for run in ["run: python load.py", "run: dbt deps", "run: ./tools/models", "run: cd old && dbt ls && \"$TOOL\" build"] {
+            assert_eq!(folder(run, ""), [None, nowhere()], "{run}");
+        }
+        for run in ["dbt run", "dbt run --profiles-dir .", "dbt parse && \"$TOOL\" build"] {
+            assert_eq!(folder(&format!("run: cd transform && {run}"), ""), [None, there()], "{run}");
+        }
+        // In a release, dbt works in the real one.
+        assert_eq!(folder("run: cd transform && dbt run, only: release", ""), [None, None]);
+        // The new name for this setting wins from the old one.
+        assert_eq!(folder("run: python load.py", "DBT_ENGINE_PROFILES_DIR=/srv/profiles"), [nowhere(), nowhere()]);
+        assert_eq!(folder("run: python load.py", "DBT_PROFILES_DIR=/srv/profiles"), [None, nowhere()]);
+        assert_eq!(folder("run: cd transform && dbt run", "DBT_ENGINE_PROFILES_DIR=."), [there(), there()]);
+    }
+
+    #[test]
     fn fills_in_every_part_of_a_connection() {
         let yml = YML
             .replace(
@@ -1670,8 +2188,9 @@ UNIT_COLOUR=blue
             ["app/__init__.py", "app/db.py", "app/run.py", "sql/silver/sales.sql"].map(String::from).into()
         );
         // A change only concerns the steps that use the file.
-        fs::write(folder.path().join("sql/silver/sales.sql"), "SELECT 3").unwrap();
+        fs::write(folder.path().join("sql/silver/sales.sql"), "TRUNCATE Silver.SALES").unwrap();
         let after = read();
+        assert!(after.steps[1].mentions(&Name::new("silver", "sales")) && !after.steps[0].mentions(&Name::new("silver", "sales")));
         assert_eq!(before.steps[0].fingerprint, after.steps[0].fingerprint);
         assert_ne!(before.steps[1].fingerprint, after.steps[1].fingerprint);
         fs::write(folder.path().join(FILE), YML.replace("run: python load.py", "run: python load.py, uses: UNIT_CRM")).unwrap();

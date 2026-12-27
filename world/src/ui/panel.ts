@@ -1,7 +1,7 @@
 // Looking inside a machine: its rows, code, columns, checks and what the gremlin did to it.
 import { api, type Cargo, type Code, type Factory, type Kind, type NodeState, type ProjectNode, type Report } from "../api";
 import { count, rowsText } from "../flow";
-import { checkText, failureText, healthOf, healthText, isDbtOnPostgres, isHook, isLeftOut } from "../health";
+import { checkText, failureText, healthOf, healthText, isDbtOnPostgres, isHook, isInDbt, isLeftOut, isMissing, isOwnCode, makersText } from "../health";
 import { attackable, fateText, fromReason } from "../trial";
 import { AttackList, type AttackEvents } from "./attacks";
 import { cargoParts, examplesOf } from "./cargo";
@@ -187,17 +187,18 @@ export class Panel {
     const message = all && node.makers.length && !node.error ? fromReason(all) : all;
     const inTrial = this.watched && fateText(project, node, this.watched);
     const steps = node.makers.map((maker) => maker.step).join(" and ");
-    const onPostgres = isDbtOnPostgres(project);
-    const [leftOut, hook, copied] = [isLeftOut(project, node), isHook(node), node.kind === "source" && onPostgres];
-    const alone = node.kind === "step" && onPostgres && !hook;
+    const [leftOut, missing, hook, inDbt] = [isLeftOut(project, node), isMissing(project, node), isHook(node), isInDbt(project, node)];
+    const copied = node.kind === "source" && isDbtOnPostgres(project);
+    const alone = node.kind === "step" && inDbt && !hook;
     const act = node.kind === "origin" || copied ? (health === "idle" ? "Load this" : "Load again") : node.kind === "step" ? "Run this" : node.kind === "source" ? "Look again" : "Build this";
     const hint = leftOut ? "Nothing uses this, so Gremlin doesn't copy it."
       : hook ? "dbt does this every time that it builds something."
       : node.kind === "origin" ? `Read by ${steps}. Gremlin keeps what that brought, so a normal run doesn't load it again.`
       : alone ? "This check isn't about any table, so it's a machine of its own."
-      : copied && release ? "This is a copy of what production had when the rehearsal began."
+      : (copied || missing) && release ? "This is a copy of what production had when the rehearsal began."
       : copied ? "Gremlin works with a copy of this, so a normal run doesn't bring in what's new. Loading copies all raw tables at the same moment, so they fit together."
-      : steps && node.kind !== "step" && !onPostgres ? `Made by the ${node.makers.length > 1 ? "steps" : "step"} ${steps}` : null;
+      : missing ? (node.error ? null : "dbt needs this table. After a run, Gremlin knows which step makes it.")
+      : makersText(project, node);
     const parts = [
       h("div", { class: "panel-title" },
         h("div", {}, h("p", { class: "kind" }, hook ? "Hook" : alone ? "Check" : KIND_TEXT[node.kind]), h("h2", {}, node.name)),
@@ -211,10 +212,12 @@ export class Panel {
       children.length ? this.links("Goes to", children) : null,
       hint ? h("p", { class: "hint" }, hint) : null,
       // A release is built once, in one go.
-      release || leftOut || hook ? null : h("div", { class: "actions" },
-        h("button", { disabled: busy, title: steps && !onPostgres ? `Runs ${steps}` : null, onclick: () => this.events.onRun(node.id, {}) }, act),
+      release || leftOut || missing || hook ? null : h("div", { class: "actions" },
+        h("button", { disabled: busy, title: steps && isOwnCode(project) && !inDbt ? `Runs ${steps}` : null, onclick: () => this.events.onRun(node.id, {}) }, act),
         children.length ? h("button", { disabled: busy, onclick: () => this.events.onRun(node.id, { downstream: true }) }, `${act === "Look again" ? "Build this" : act} and what follows`) : null,
-        node.kind === "incremental" ? h("button", { disabled: busy, title: "Throws away the rows collected so far and builds the table again", onclick: () => this.events.onRun(node.id, { full_refresh: true }) }, "Rebuild from scratch") : null,
+        node.lasts
+          ? h("button", { disabled: busy, title: node.kind === "seed" ? "Makes a new table for this file. It needs that when the file has other columns" : "Throws away the rows collected so far and builds the table again", onclick: () => this.events.onRun(node.id, { full_refresh: true }) }, "Rebuild from scratch")
+          : null,
       ),
     ];
     swap(this.head, ...parts.filter((p) => p !== null));
@@ -285,7 +288,9 @@ export class Panel {
 
   private async checks(node: ProjectNode, release: string | null, state?: NodeState): Promise<HTMLElement[]> {
     if (node.kind === "exposure") return [note("This is something outside the project that uses your data. Gremlin shows it so you can see who is affected when a machine breaks.")];
-    if (!node.checks.length) return [note(`Nothing checks this data. ${node.makers.length && !isDbtOnPostgres(this.view!.project) ? "Add checks for it to gremlin.yml" : "Add tests for it in a .yml file"} and they show up here.`)];
+    const { project } = this.view!;
+    const inYml = node.makers.length > 0 && isOwnCode(project) && !isInDbt(project, node);
+    if (!node.checks.length) return [note(`Nothing checks this data. ${inYml ? "Add checks for it to gremlin.yml" : "Add tests for it in a .yml file"} and they show up here.`)];
     const order = { failed: 0, error: 1, running: 2, waiting: 3, passed: 4 };
     const list = node.checks.map((check) => ({ check, result: state?.checks[check.id] ?? { status: "waiting" as const, failures: null, message: null, stops: false } }));
     list.sort((a, b) => order[a.result.status] - order[b.result.status]);

@@ -424,7 +424,7 @@ fn a_load_can_look_up_how_far_it_got() {
     // Only the load itself works with the other two.
     drop(runner);
     let (_, text) = says(&lab, &["attack"]);
-    let left = "Left out, because nothing uses it once the data is in: meta.wanted, bronze.waiting.";
+    let left = "Left out, because nothing seems to use it once the data is in: meta.wanted, bronze.waiting.";
     assert!(text.contains(left) && text.contains("\nbronze.orders\n") && !text.contains("can't tell"), "{text}");
     // Silver only takes what's new, and the gremlin only has rows that came in before.
     assert!(text.contains("When nothing came in, everything after bronze.orders stayed the same."), "{text}");

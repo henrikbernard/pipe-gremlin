@@ -7,7 +7,7 @@ It's about pipelines without dbt. For example: a Python script copies tables fro
 | 1. **Build:** `gremlin.yml`, running the steps, checks, and the world | Works. [A pipeline of your own code](custom-code.md) says how |
 | 2. **Attack** | Works. [The same guide](custom-code.md#attacks) says how |
 | 3. **Release,** undo and the daily refresh | Works. [The same guide](custom-code.md#releases) says how |
-| 4. **dbt on Postgres,** with packages such as `dbt_utils` | Building, checking, attacking and releasing works. [dbt on Postgres](#dbt-on-postgres) says how, and what's next |
+| 4. **dbt on Postgres,** with packages such as `dbt_utils` | Works, by itself and [between your own steps](custom-code.md#dbt-as-one-of-the-steps). [dbt on Postgres](#dbt-on-postgres) says how |
 
 ## Releasing
 
@@ -44,7 +44,7 @@ Not tried yet: a real SQL Server.
 
 ## dbt on Postgres
 
-**Building, checks, the world, attacks and [releases](#releases) work.** Only the last part of [the order below](#in-this-order) isn't there yet: your own steps and dbt in one pipeline.
+**Building, checks, the world, attacks and [releases](#releases) work,** also when dbt is [one of the steps in `gremlin.yml`](custom-code.md#dbt-as-one-of-the-steps).
 
 It's about dbt projects with `type: postgres` in `profiles.yml`. They get the same commands and the same world as every other project.
 
@@ -71,7 +71,7 @@ So packages such as `dbt_utils` are no step of their own any more, at least on P
 5. **Attacks.** Gremlin breaks a source in a copy of the database, and dbt builds everything after it. When a test fails, dbt skips what comes after it, as it does in real life. [More about attacks](#attacks)
 6. **Releases.** Every output in `profiles.yml` with `type: postgres` can be a target. The rehearsal starts with a copy of production's sources and of everything that dbt made there. After that it's all the same as with your own code. `dbt build` throws away the views that other people made on your tables, and a release keeps them. [More about releases](#releases)
 7. **Every day,** the scheduler starts `gremlin refresh --target prod` instead of `dbt build`. The version that it keeps has `dbt_packages` in it, although git doesn't. When dbt itself has another version by then, Gremlin says so.
-8. **Your own steps and dbt together.** Often a script loads the raw data and dbt does the rest. For that, a step in `gremlin.yml` will be able to say `dbt: .` instead of `run`, with the folder of the dbt project. This part isn't there yet.
+8. **Your own steps and dbt together.** Often a script loads the raw data and dbt does the rest. For that, a step in `gremlin.yml` can say `dbt: .` instead of `run`, with the folder of the dbt project. Then the other steps bring in the raw data, and everything works in the same database. [The guide for your own code](custom-code.md#dbt-as-one-of-the-steps) says how.
 
 ### What's different from the first plan
 
@@ -89,7 +89,7 @@ That plan built in schemas of its own on your dev server. This one makes databas
 1. Build, checks and the world. **Done.**
 2. Attacks. **Done.**
 3. Releases, undo and the daily refresh. **Done.**
-4. A step with `dbt: .` in `gremlin.yml`.
+4. A step with `dbt: .` in `gremlin.yml`. **Done.**
 
 Each one works by itself and gets its own tests. For those, `make check` needs `dbt-postgres`, and says so when it skips them.
 
@@ -119,6 +119,8 @@ The releases were tried on two made-up projects, with production on Postgres 17 
 
 The tests of the releases also passed with dbt 1.8 and 1.10.
 
+dbt as one of the steps was tried on a made-up bakery: Python loads what the tills sold, dbt has six models, a seed and a snapshot, and Python makes a report of the result. A whole run took 2.4 seconds, and 48 attacks took about a minute and a half. It went to production, was refreshed and came back, once with dbt in a folder of its own and once with everything in the same folder and `profiles.yml` in the home folder. Python's report came right every time.
+
 ### Trying it
 
 ```bash
@@ -131,7 +133,7 @@ gremlin deploy --target prod --dry-run <folder>               # shows what a rel
 - Gremlin uses the `dbt` on your `PATH`. `GREMLIN_DBT` can point to another one, such as the one in a virtual environment. It has to be dbt 1.8 or newer, with `dbt-postgres`.
 - `GREMLIN_DB` can also be in `.env` in the project folder, together with the settings that your project and `profiles.yml` ask for. The ones that `profiles.yml` takes a host or a password from, for this project or another one, are only for Gremlin: in your models and macros, they lead nowhere. If your project asks for one of those, the rehearsal of a release says so. `GREMLIN_DBT` only counts in the terminal: dbt starts as soon as you open a project, so the project can't decide which program that is.
 - If you use packages, run `dbt deps` yourself first. Gremlin doesn't download anything.
-- `--load` brings in the raw data again, all of it at the same moment, so it fits together. That also happens when you load a single table. `--full-refresh` does what it does with dbt.
+- `--load` brings in the raw data again, all of it at the same moment, so it fits together. That also happens when you load a single table. `--full-refresh` does what it does with dbt. A seed needs it when its file has other columns, for example.
 - A raw table that no model and no check uses isn't copied. Gremlin says which ones those are.
 - A test that isn't about any table gets a machine of its own.
 
@@ -142,6 +144,7 @@ Press `X` at a raw table, or use `gremlin attack`. [The README](../README.md#wha
 - **dbt decides how far broken data gets.** When a test fails, dbt doesn't build what comes after it, so those tables stay the way they were. A test on a source is in time for all of them. Only views that show the source without a table in between have the broken rows right away.
 - **Views can also disappear.** When dbt builds a table or a view again, Postgres throws away the views on it, also the materialized ones. dbt makes those again later. If a test stops it in between, they're gone, and people only get an error. The same happens when a raw table loses a column that a view shows. The gremlin calls that "noticed too late". A table would have kept its rows.
 - **Only sources get broken,** not seeds. On DuckDB, the gremlin breaks those as well.
+- **A hook can do anything with a source,** and dbt doesn't say what. The same goes for a macro that looks something up in a raw table while dbt works, such as with `run_query`. When nothing else shows a source, the gremlin leaves it out. When something else does, it says that an attack can do more than you see.
 - **Foreign keys count.** When your raw tables point at each other, they do that in Gremlin's database too, unless some of their rows are already wrong. So Postgres refuses an order from a customer who doesn't exist, and the gremlin says so. A foreign key on a table that dbt makes only counts when dbt builds that table again.
 - **Everything has to be up to date.** If you changed a model that the gremlin works with, run the factory first. A new test counts right away. When you save a file while the gremlin is busy, it does that attack again. It only stops when your change matters for what it's doing, or when dbt can't read your project any more.
 - **Incremental tables are built from scratch every time,** with `--full-refresh`. Snapshots keep the rows they have, and so does a model with `full_refresh: false`.

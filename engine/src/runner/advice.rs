@@ -145,7 +145,7 @@ fn halfway(report: &Report) -> Option<&str> {
 }
 
 /// The views that people look at and that show the raw table itself, so nothing can come in between.
-fn windows<'a>(raid: &'a Raid, seen: &[&'a Node]) -> Vec<&'a str> {
+fn windows<'a>(raid: &'a Raid, seen: &[&'a Node]) -> Vec<&'a Node> {
     let mut shows: HashSet<&str> = HashSet::from([raid.node().id.as_str()]);
     // Parents come first.
     for node in raid.project.nodes.iter().filter(|node| raid.is_live(node)) {
@@ -153,7 +153,7 @@ fn windows<'a>(raid: &'a Raid, seen: &[&'a Node]) -> Vec<&'a str> {
             shows.insert(&node.id);
         }
     }
-    seen.iter().filter(|node| shows.contains(node.id.as_str())).map(|node| node.name.as_str()).collect()
+    seen.iter().copied().filter(|node| shows.contains(node.id.as_str())).collect()
 }
 
 /// What to say about an attack that got through.
@@ -183,11 +183,12 @@ pub(super) fn advice(raid: &Raid, root: &Path, dbt: Option<InDbt>, report: &Repo
     if let Some(own) = noticed(true) {
         let views = windows(raid, &seen);
         if !views.is_empty() {
-            let better = if dbt.is_some() {
-                "Let dbt make it a table. Then it keeps what it has until that test passes."
+            let better = if views.iter().all(|view| raid.is_in_dbt(view)) {
+                format!("Let dbt make it a table. Then it keeps what it has until that {check} passes.")
             } else {
-                "Let it read something that a step makes after that check."
+                "Let it read something that a step makes after that check.".into()
             };
+            let views: Vec<&str> = views.iter().map(|view| view.name.as_str()).collect();
             return words(format!(
                 "The {check} {} on {} stopped everything after it, but {} shows that table itself, so people saw the broken data right away. {better}",
                 own.name,
@@ -198,7 +199,7 @@ pub(super) fn advice(raid: &Raid, root: &Path, dbt: Option<InDbt>, report: &Repo
         let direct = |id: &&String| raid.project.node(id).is_some_and(|end| end.kind == Kind::Exposure && end.parents.contains(&node.id));
         if let Some(end) = report.verdict.reached.iter().find(direct).and_then(|id| raid.project.node(id)) {
             return words(format!(
-                "{} reads {} itself, so no {check} can keep broken data away from it. Let it read a model instead. dbt only builds that again when the tests on {} pass.",
+                "{} reads {} itself, so no {check} can keep broken data away from it. Let it read a model instead. dbt only builds that again when the {check}s on {} pass.",
                 end.name, node.name, node.name
             ));
         }
@@ -242,7 +243,8 @@ pub(super) fn advice(raid: &Raid, root: &Path, dbt: Option<InDbt>, report: &Repo
                 No::Unsure => words(text),
             })
         }
-        Trick::Gone if is_dbt => words(format!(
+        // Whoever reads it first.
+        Trick::Gone if raid.project.nodes.iter().find(|other| other.parents.contains(&node.id)).is_some_and(|other| raid.is_in_dbt(other)) => words(format!(
             "Name {column} in the first model that reads this table, instead of using select *. Then the build stops when it's gone."
         )),
         Trick::Gone => words(format!(

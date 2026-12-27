@@ -206,7 +206,8 @@ impl Bench {
             }
             let (real, copy, kind) = (entry.path(), self.folder.join(&own), entry.file_type()?);
             let hidden = name.to_string_lossy().starts_with('.');
-            if kind.is_dir() {
+            // A folder with code can also be a link, such as a package of dbt that's in the same project.
+            if kind.is_dir() || (kind.is_symlink() && shared.contains(own.as_path())) {
                 let whole = hidden || TOOLS.iter().any(|tool| name == *tool) || real.join("pyvenv.cfg").exists();
                 let large = !whole && !shared.contains(own.as_path()) && self.is_large(&real);
                 if shared.contains(own.as_path()) || !(whole || large) {
@@ -401,6 +402,22 @@ mod tests {
         assert_eq!(bench.bring_back(), ["out.csv"]);
         assert_eq!(fs::read_to_string(room.path().join("else.csv")).unwrap(), "theirs");
         assert!(!root.path().join("raw/big.csv").exists() && root.path().join("code.pyc").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn code_behind_a_link_is_copied_like_the_rest() {
+        let (root, room) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (real, seen) = ("shared/macros/twice.sql", "dbt_packages/shared/macros/twice.sql");
+        fs::create_dir_all(root.path().join("shared/macros")).unwrap();
+        fs::create_dir(root.path().join("dbt_packages")).unwrap();
+        fs::write(root.path().join(real), "old").unwrap();
+        std::os::unix::fs::symlink("../shared", root.path().join("dbt_packages/shared")).unwrap();
+        let code = [real, seen].map(PathBuf::from).into();
+        let bench = Bench::new(root.path(), root.path(), &code, &BTreeSet::new(), room.path()).unwrap();
+        fs::write(bench.folder.join(seen), "new").unwrap();
+        let read = |folder: &Path, name: &str| fs::read_to_string(folder.join(name)).unwrap();
+        assert_eq!([read(root.path(), real), read(&bench.folder, real), read(&bench.folder, seen)], ["old", "old", "new"]);
     }
 
     #[test]

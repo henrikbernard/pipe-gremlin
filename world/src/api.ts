@@ -25,6 +25,8 @@ export interface ProjectNode {
   makers: { step: string; run: string }[];
   /** Whether the gremlin can break a copy of it. */
   breakable: boolean;
+  /** Whether it only starts over when someone asks for that. */
+  lasts: boolean;
 }
 
 export interface Project {
@@ -32,6 +34,8 @@ export interface Project {
   target: string;
   /** Who does the work: Gremlin on DuckDB, the dbt that someone has, or someone's own code. */
   way: "dbt" | "dbt-on-postgres" | "own";
+  /** The step where the dbt that someone has does its work, also when it's one of several. */
+  dbt?: string;
   nodes: ProjectNode[];
   notices: string[];
 }

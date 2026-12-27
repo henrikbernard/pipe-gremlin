@@ -1077,10 +1077,20 @@ fn a_dashboard_can_show_the_raw_data_itself() {
     assert_eq!(code, 0, "{text}");
     // Nobody can see what that model does.
     let (code, text) = says(&shop, &["attack"]);
-    assert_eq!((code, text.trim()), (0, "There's no raw data that anything uses, so there's nothing to break."));
+    let left = "Left out, because no table shows what dbt does with it: raw.visits.\nSo there's nothing to break.";
+    assert_eq!((code, text.trim()), (0, left));
     let (runner, raw) = (shop.open(), "table.raw.visits");
     let why = || refused(&runner, raw, &["empty:id"]);
     assert_eq!(why(), "Nothing shows what's in raw.visits, so breaking it changes nothing.");
+    // A hook can do anything with it, and dbt doesn't say what.
+    let project = shop.text("dbt_project.yml");
+    let count = "'create table if not exists {{ target.schema }}.seen as select count(*) as n from {{ source(\"raw\", \"visits\") }}'";
+    shop.write("dbt_project.yml", &project.replace("on-run-end: [", &format!("on-run-end: [{count}, ")));
+    run(&runner, all());
+    let vague = "dbt reads raw.visits, but it doesn't say what comes of that. So I can't tell what an attack does.";
+    assert_eq!(why(), vague);
+    shop.write("dbt_project.yml", &project);
+    run(&runner, all());
 
     let board = "exposures: [{name: board, type: dashboard, owner: {name: Someone}, depends_on: [\"source('raw', 'visits')\"]}]";
     shop.write("models/board.yml", board);

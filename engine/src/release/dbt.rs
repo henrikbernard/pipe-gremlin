@@ -1,5 +1,6 @@
-//! What's different about a release of a dbt project on Postgres: where it can go, what belongs to a version of it, and what in
-//! production it has to do with. dbt builds it in a copy of production, and from there on it goes like someone's own code.
+//! What's different about a release with a dbt project in it, on Postgres: where it can go, what belongs to a version of it, and what in
+//! production it has to do with. dbt builds it in a copy of production, and from there on it goes like someone's own code. The project can
+//! be the whole pipeline, or one of the steps in gremlin.yml.
 
 use std::{
     collections::BTreeSet,
@@ -12,15 +13,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{commit_of, some};
 use crate::{
-    dbt::Dbt,
+    dbt::{Dbt, Seat, names_in},
     jinja::asked,
-    pipeline::{self, Settings},
+    pipeline::{self, Settings, Step},
     postgres::{Address, Name},
     production::postgres::place,
     project::{Output, Project, Site},
 };
 
-/// Whether the project in this folder is one of dbt, instead of someone's own code.
+/// Whether the project in this folder is one of dbt by itself, without any other steps.
 pub fn is_it(folder: &Path) -> bool {
     !folder.join(pipeline::FILE).is_file()
 }
@@ -51,12 +52,74 @@ pub fn files(folder: &Path, settings: &Settings) -> Result<BTreeSet<PathBuf>> {
     Ok(all)
 }
 
+/// The same for the dbt project of a step, seen from the whole pipeline in `root`.
+pub fn files_of(step: &Step, root: &Path, settings: &Settings) -> Result<BTreeSet<PathBuf>> {
+    Ok(files(&root.join(&step.folder), settings)?.into_iter().map(|file| step.folder.join(file)).collect())
+}
+
+/// Where the profile of a step can be. That's never a part of a version, because it can have passwords in it.
+pub fn profiles(step: &Step) -> [PathBuf; 2] {
+    [step.folder.join("profiles.yml"), "profiles.yml".into()]
+}
+
 /// The commit that these files are from. git doesn't know the packages, and package-lock.yml says which ones those are.
 pub fn commit(root: &Path, code: &BTreeSet<PathBuf>, settings: &Settings) -> Option<String> {
-    let packages = Project::packages(root, settings).ok()?;
-    let own: Vec<PathBuf> = code.iter().filter(|file| !file.starts_with(&packages)).cloned().collect();
     let counts = |path: &str| [".sql", ".yml", ".yaml", ".csv", ".py"].iter().any(|end| path.ends_with(end));
-    commit_of(root, root, &own, &counts)
+    commit_of(root, root, &without_packages(root, Path::new(""), code, settings)?, &counts)
+}
+
+/// These files, except for those in the packages of the dbt project in `folder`.
+pub fn without_packages(root: &Path, folder: &Path, code: &BTreeSet<PathBuf>, settings: &Settings) -> Option<Vec<PathBuf>> {
+    let packages = folder.join(Project::packages(&root.join(folder), settings).ok()?);
+    Some(code.iter().filter(|file| !file.starts_with(&packages)).cloned().collect())
+}
+
+/// Where dbt works in a rehearsal, when it's one of several steps. `files` has the version of the pipeline that this is about, and
+/// `shelf` is for what dbt writes.
+pub fn seat(
+    step: &Step,
+    (root, files): (&Path, &Path),
+    settings: &Settings,
+    target: &str,
+    (shelf, database): (PathBuf, String),
+) -> Result<Seat> {
+    let mut seat = Seat::of_step(step, root, files, shelf, database);
+    seat.site.home = None;
+    seat.site.target = output(step, &seat.site, settings, target)?;
+    Ok(seat)
+}
+
+/// The output in profiles.yml that a step uses for this target: the one in gremlin.yml, the one with the same name, or the only one.
+/// None if there's nothing to choose from.
+fn output(step: &Step, site: &Site, settings: &Settings, target: &str) -> Result<Option<String>> {
+    if step.target.is_some() {
+        return Ok(step.target.clone());
+    }
+    let all = Project::outputs(&site.root, &site.files, settings, |_| Ok(String::new()))?;
+    let names: Vec<&str> = all.iter().map(|output| output.name.as_str()).collect();
+    match names[..] {
+        _ if names.contains(&target) => Ok(Some(target.into())),
+        [] => Ok(None),
+        [only] => Ok(Some(only.into())),
+        _ => bail!(
+            "The step {0} can't tell which output in profiles.yml goes with {target}. It has: {1}. Call one of them {target}, or add the one that \
+             dbt always has to use to that step in gremlin.yml, such as \"target: {2}\".",
+            step.name,
+            names.join(", "),
+            names[0]
+        ),
+    }
+}
+
+/// Why a release of this pipeline can't go to a target, as far as its step with dbt is concerned.
+pub fn can_go(step: &Step, root: &Path, settings: &Settings, target: &str) -> Result<()> {
+    let seat = seat(step, (root, root), settings, target, Default::default())?;
+    Dbt::new(seat, settings).map(drop)
+}
+
+/// Who dbt would be in production according to profiles.yml, when that's not whoever logs in.
+pub fn role(seat: &Seat, settings: &Settings) -> Option<String> {
+    Project::postgres(&seat.site, settings).ok()?.role().map(String::from)
 }
 
 /// What something is called in the project, and what that leads to: a model and its table, or a setting and a folder.
@@ -68,6 +131,9 @@ pub type Found = BTreeSet<(String, String)>;
 pub struct Ways {
     /// The version of dbt.
     dbt: String,
+    /// The output in profiles.yml that it uses.
+    #[serde(default)]
+    target: Option<String>,
     schema: String,
     role: Option<String>,
     search_path: Option<String>,
@@ -96,6 +162,8 @@ impl Ways {
         }
         Self {
             dbt: dbt.manifest.written_by.clone(),
+            // Without other steps, that's always the target of the release itself.
+            target: (!dbt.seat.alone).then(|| dbt.profile.target.clone()),
             schema: dbt.profile.schema.clone(),
             role: dbt.role().map(String::from),
             search_path: dbt.profile.search_path.clone(),
@@ -117,9 +185,10 @@ impl Ways {
         let reads = differs("read", &self.reads, &now.reads);
         let checks = differs("run the test", &self.checks, &now.checks);
         let role = other("work as", &who(&self.role), &who(&now.role));
+        let target = self.target.as_ref().zip(now.target.as_ref()).and_then(|(then, now)| other("use the output", then, now));
         let path = other("look for tables in", &place(&self.search_path), &place(&now.search_path));
         let hidden = differs("do without", &self.hidden, &now.hidden);
-        not_confirmed(&[makes, reads, checks, role, path, hidden], number)
+        not_confirmed(&[makes, reads, checks, target, role, path, hidden], number)
     }
 
     /// What dbt doesn't know here, although the project asks for it.
@@ -192,26 +261,6 @@ pub fn named(folder: &Path, code: &BTreeSet<PathBuf>, schema: &str) -> BTreeSet<
     found
 }
 
-fn names_in(text: &str, schema: &str, found: &mut BTreeSet<String>) {
-    let text = text.to_lowercase().replace('"', "");
-    let (mut plain, mut rest) = (String::with_capacity(text.len()), text.as_str());
-    while let Some((before, after)) = rest.split_once("{{") {
-        let (inside, after) = after.split_once("}}").unwrap_or((after, ""));
-        plain.push_str(before);
-        match inside.trim_matches(['-', ' ', '\n', '\t']) {
-            "target.schema" | "schema" => plain.push_str(&schema.to_lowercase()),
-            // There can be a name in here as well.
-            _ => plain.extend([" ", inside, " "]),
-        }
-        rest = after;
-    }
-    plain.push_str(rest);
-    for word in plain.split(|c: char| !(c.is_alphanumeric() || "_$.".contains(c))) {
-        let parts: Vec<&str> = word.split('.').collect();
-        found.extend(parts.windows(2).filter(|two| two.iter().all(|part| !part.is_empty())).map(|two| two.join(".")));
-    }
-}
-
 /// What stays the way it is, although it looks like something of this project: it's in a schema that this builds in, or an earlier
 /// version `made` it. Such as the table of a model that's gone, because dbt never cleans that up. `ours` does change.
 pub fn others<'a>(dbt: &Dbt, there: impl Iterator<Item = &'a Name>, made: &BTreeSet<Name>, ours: &dyn Fn(&Name) -> bool) -> Vec<String> {
@@ -228,22 +277,6 @@ pub fn others<'a>(dbt: &Dbt, there: impl Iterator<Item = &'a Name>, made: &BTree
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_the_tables_that_code_names_by_itself() {
-        let names = |text: &str| {
-            let mut found = BTreeSet::new();
-            names_in(text, "Analytics", &mut found);
-            found.into_iter().collect::<Vec<_>>()
-        };
-        assert_eq!(names("select * from Raw.Orders o join \"legacy\".\"Prices\" p on true"), ["legacy.prices", "raw.orders"]);
-        assert_eq!(names("insert into {{ target.schema }}.log select 1.5, now()"), ["1.5", "analytics.log"]);
-        assert_eq!(
-            names("{{- schema -}}.audit, {{ keep('ops.runs') }}, shop.raw.lines."),
-            ["analytics.audit", "ops.runs", "raw.lines", "shop.raw"]
-        );
-        assert_eq!(names("select a . b, {{ ref('orders') }}.id, .5, x."), Vec::<String>::new());
-    }
 
     #[test]
     fn a_version_only_does_again_what_someone_confirmed() {
@@ -285,6 +318,10 @@ mod tests {
         let hidden = Ways { hidden: found(&["COLOUR"]), ..then.clone() };
         assert!(hidden.misses().unwrap().starts_with("The project asks for COLOUR, and dbt doesn't get to see that, because"));
         assert!(why(hidden).contains("now also do without COLOUR, because"));
+        let output = |name: &str| Ways { target: Some(name.into()), ..then.clone() };
+        assert!(output("prod").unlike(&output("live"), 3).unwrap().contains("now use the output live instead of prod, because"));
+        // Not every version says which one that was.
+        assert_eq!((then.unlike(&output("live"), 3), output("prod").unlike(&then, 3)), (None, None));
         let role = Ways { role: Some("owner".into()), search_path: Some("a, b".into()), ..then.clone() };
         assert!(why(role).contains("work as owner instead of whoever logs in and look for tables in a, b instead of the usual schemas"));
     }

@@ -4,7 +4,7 @@ import { attackable, beltIn, checkIn, fateText, healthIn, openAttacks, raidOf, r
 
 const node = (id: string, parents: string[] = [], more: Partial<ProjectNode> = {}): ProjectNode => ({
   id, name: id, kind: parents.length ? "table" : "seed", file: null, description: "", tags: [], parents, checks: [], columns: {}, error: null, revision: "",
-  group: null, makers: [], breakable: !parents.length, ...more,
+  group: null, makers: [], breakable: !parents.length, lasts: false, ...more,
 });
 const project: Project = {
   name: "p", target: "dev", way: "dbt", notices: [],

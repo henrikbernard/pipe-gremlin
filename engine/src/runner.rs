@@ -22,7 +22,7 @@ use tokio::sync::broadcast;
 
 use crate::{
     attack::{self, Alarm, Attack},
-    dbt::{self, Dbt, Fate, Order, Outcome, Place, Report},
+    dbt::{self, Dbt, Fate, Order, Outcome, Place, Report, stray::NO_PROFILES},
     engine::stops,
     files::{Ledger, Library, Mark, Moments, News},
     floor::{
@@ -31,9 +31,9 @@ use crate::{
     },
     lineage::Said,
     pipeline::{NOWHERE, Pipeline, Secrets, Settings, Step, Trace, Traces, Work},
-    postgres::{self, Address, Catalog, Name, Own},
+    postgres::{self, Address, Catalog, Name, Own, with_views},
     process::{self, Output},
-    project::{Check, Kind, Node, Project, hash, profile_file},
+    project::{Check, Kind, Maker, Node, Project, hash, profile_file},
     release::new_id,
     warehouse::{Rows, lock, own_folder},
 };
@@ -114,8 +114,9 @@ impl Plan {
 
     /// The machines that this run is about.
     pub fn scope(&self) -> Scope {
-        let dbt = self.steps().iter().any(|step| step.work == Work::Dbt);
-        Scope { steps: self.names(), only: self.order.only.clone(), dbt }
+        let (dbt, own): (Vec<&Step>, Vec<&Step>) = self.steps().into_iter().partition(|step| step.work != Work::Command);
+        let names = |steps: Vec<&Step>| steps.into_iter().map(|step| step.name.clone()).collect();
+        Scope { own: names(own), dbt: names(dbt), only: self.order.only.clone() }
     }
 
     /// Whether this step makes this machine again in this run. A step does everything that it can, except for dbt.
@@ -133,18 +134,25 @@ impl Plan {
 
 /// The machines that a run is about.
 pub struct Scope {
-    steps: HashSet<String>,
-    /// Only these ones, for a part of a dbt project.
+    /// The steps with a command of someone's own. Those always do everything that they can.
+    own: HashSet<String>,
+    /// The ones for a dbt project. When dbt does something, it also checks the raw tables.
+    dbt: HashSet<String>,
+    /// What those are about, if that's only a part of it.
     only: Option<BTreeSet<String>>,
-    /// Whether dbt does something, and so checks the raw tables.
-    dbt: bool,
 }
 
 impl Scope {
+    /// Whether dbt still has to do this check, because this run didn't ask for that.
+    pub fn leaves(&self, node: &Node, check: &Check) -> bool {
+        check.dbt.is_some() && (self.dbt.is_empty() || self.only.as_ref().is_some_and(|only| !only.contains(&node.id)))
+    }
+
     pub fn has(&self, node: &Node) -> bool {
-        let made = node.makers.iter().any(|maker| self.steps.contains(&maker.step));
-        let checked = self.dbt && node.kind == Kind::Source && !node.checks.is_empty();
-        (made || checked) && (dbt::is_hook(node) || self.only.as_ref().is_none_or(|only| only.contains(&node.id)))
+        let made = |steps: &HashSet<String>| node.makers.iter().any(|maker| steps.contains(&maker.step));
+        let checked = || !self.dbt.is_empty() && has_tests(node);
+        let chosen = || dbt::is_hook(node) || self.only.as_ref().is_none_or(|only| only.contains(&node.id));
+        made(&self.own) || ((made(&self.dbt) || checked()) && chosen())
     }
 }
 
@@ -249,20 +257,21 @@ struct Act {
     files: BTreeMap<String, String>,
     /// For a part of a dbt project: what came of every machine. A step of someone's own only works as a whole.
     report: Report,
-    /// The project the way dbt read it then.
+    /// The project the way dbt read it then. None for any other step.
     dbt: Option<Arc<Dbt>>,
 }
 
 impl Runner {
     /// The settings as they are at this moment. dbt only knows what Gremlin tells it, so a release of its project goes on with those that
     /// it started with. Otherwise it could become another one than Gremlin looked at.
-    fn settings(&self, setup: &Setup) -> Settings {
-        if self.release && setup.pipeline.dbt.is_some() { setup.settings.clone() } else { setup.settings.again(&self.root) }
+    fn settings(&self, setup: &Setup, in_dbt: bool) -> Settings {
+        if self.release && in_dbt { setup.settings.clone() } else { setup.settings.again(&self.root) }
     }
 
-    /// The pipeline with the files and the settings as they are at this moment. What the steps are told to do stays the same.
-    fn now(&self, setup: &Setup) -> Setup {
-        let (mut pipeline, settings) = (setup.pipeline.clone(), self.settings(setup));
+    /// The pipeline with the files and the settings as they are at this moment, for this step. What the steps are told to do stays the
+    /// same.
+    fn now(&self, setup: &Setup, at: usize) -> Setup {
+        let (mut pipeline, settings) = (setup.pipeline.clone(), self.settings(setup, setup.pipeline.steps[at].work != Work::Command));
         pipeline.look(&mut lock(&self.library));
         let notebook = lock(&self.notebook);
         pipeline.compare(&self.root, &notebook.traces, &notebook.files);
@@ -276,12 +285,12 @@ impl Runner {
         let before = own.catalog(&mut crew.clients[0])?;
         let undone = postgres::undone(&mut crew.clients[0])?;
         // Nothing that takes time comes between this and the command.
-        let mut now = self.now(turn.setup);
-        now.pipeline.guard(turn.at, &now.settings);
+        let mut now = self.now(turn.setup, turn.at);
+        let place = (own.server(), own.name.as_str());
+        now.pipeline.guard(turn.at, &self.root, &now.settings, Some(place));
         let step = &now.pipeline.steps[turn.at];
         ready(&now, step)?;
         let started = Instant::now();
-        let place = (own.server(), own.name.as_str());
         let (failed, outcomes, wrong) = match step.work {
             Work::Command => (now.launch(&self.root, step, place, turn), None, BTreeMap::new()),
             Work::Sources => match now.fetch(place, turn) {
@@ -323,7 +332,7 @@ impl Runner {
             crew.used.clear();
         }
         let touched = with_views(&change.written, &after);
-        let (step, dbt) = (step.clone(), now.pipeline.dbt.clone());
+        let (step, dbt) = (step.clone(), now.pipeline.dbt.clone().filter(|_| step.work == Work::Dbt));
         Ok(Act { step, secrets: now.secrets, failed, late: cut, ms, undone, after, change, touched, marks, files, report, dbt })
     }
 
@@ -337,7 +346,11 @@ impl Runner {
             at,
         };
         let notebook = &mut *lock(&self.notebook);
-        let marks = notebook.files.add(&self.root, &before.steps[at].name, done, &moments);
+        // dbt only writes in a folder of Gremlin's own. So whatever changed while it was busy, someone did that.
+        let marks = match before.steps[at].work {
+            Work::Command => notebook.files.add(&self.root, &before.steps[at].name, done, &moments),
+            Work::Sources | Work::Dbt => BTreeMap::new(),
+        };
         let tries = notebook.traces.values().flat_map(|trace| [Some(trace), trace.half.as_deref()]).flatten();
         let used: HashSet<&String> = tries.flat_map(|trace| trace.files.keys()).collect();
         let there: HashSet<String> = after.iter().flatten().map(|file| file.name()).collect();
@@ -374,13 +387,22 @@ impl Setup {
             Err(error) => format!("{error:#}"),
         };
         let last = turn.output.end(LAST_LINES);
-        let hint = if last.contains(NOWHERE) {
-            let closed = pipeline.closed(step, settings);
+        let hint = if last.contains(NO_PROFILES) {
+            format!("\nIt started dbt, and Gremlin doesn't let that near the database in profiles.yml. {}", pipeline.instead(root))
+        } else if last.contains(NOWHERE) {
+            let (closed, parts) = (pipeline.closed(step, settings), pipeline.shut(step));
             match closed.first() {
                 Some(name) => format!(
                     "\nIt wanted to go to a Postgres that Gremlin keeps out of reach ({}). If it only gets data there, add \"uses: {name}\" to this step in gremlin.yml.",
                     closed.join(", ")
                 ),
+                None if !parts.is_empty() => {
+                    let parts = parts.join(", ");
+                    format!(
+                        "\nIt wanted to go to a Postgres that Gremlin keeps out of reach, because profiles.yml has a way in with {parts}. If it only \
+                         gets data there, add \"uses: [{parts}]\" to this step in gremlin.yml."
+                    )
+                }
                 None => "\nIt wanted to go to a target, and Gremlin keeps those out of reach.".into(),
             }
         } else {
@@ -433,26 +455,17 @@ fn compare(before: &Catalog, after: &Catalog) -> Change {
     }
 }
 
-/// These, and every view that shows something of them. One with rows of its own only changes when it's written.
-fn with_views(names: &BTreeSet<Name>, catalog: &Catalog) -> BTreeSet<Name> {
-    let mut all = names.clone();
-    loop {
-        let more = catalog.iter().filter(|(_, thing)| !thing.has_rows());
-        let more = more.filter(|(name, thing)| !all.contains(*name) && !thing.reads.is_disjoint(&all));
-        let more: Vec<Name> = more.map(|(name, _)| name.clone()).collect();
-        if more.is_empty() {
-            return all;
-        }
-        all.extend(more);
-    }
-}
-
 fn name_of(node: &Node) -> Option<Name> {
     node.relation.as_ref().map(|relation| Name::new(&relation.schema, &relation.name))
 }
 
 fn made_by(node: &Node, step: &str) -> bool {
     node.makers.iter().any(|maker| maker.step == step)
+}
+
+/// Whether dbt checks this itself, whoever makes it.
+fn has_tests(node: &Node) -> bool {
+    node.checks.iter().any(|check| check.dbt.is_some())
 }
 
 /// Shares work out over these connections. The answers come back in the order of the questions.
@@ -507,31 +520,48 @@ fn select(
     // Its tables are there already, or some of them. So running it again would fail or, worse, change nothing.
     let outdated = all().find(|(_, step)| step.once && traces.contains_key(&step.name) && !done(step)).map(|(_, step)| step);
     let Some(id) = &request.node else {
-        // dbt has its own way to start from scratch, and that keeps what's in the raw tables and the snapshots.
-        let fresh = (request.full_refresh && pipeline.dbt.is_none()) || !there || outdated.is_some();
+        // dbt by itself has its own way to start from scratch, and that keeps what's in the raw tables and the snapshots.
+        let fresh = (request.full_refresh && !pipeline.only_dbt()) || !there || outdated.is_some();
         let wanted = |step: &Step| fresh || !step.rests() || !done(step) || (request.load && step.from.is_some());
         return Ok((all().filter(|(_, step)| wanted(step)).map(|(i, _)| i).collect(), fresh));
     };
-    if request.full_refresh && pipeline.dbt.is_none() {
+    // Everything that dbt makes, or just this one.
+    let whole = pipeline.all_of_dbt(id);
+    let nodes: Vec<&Node> = match whole {
+        Some(at) => project.nodes.iter().filter(|node| made_by(node, &pipeline.steps[at].name)).collect(),
+        None => vec![project.node(id).context("That machine isn't in the project")?],
+    };
+    if request.full_refresh && !pipeline.only_dbt() && !nodes.iter().all(|node| pipeline.is_in_dbt(node)) {
         bail!("Only the whole pipeline can start from scratch, because that takes a new database.");
     }
     if let Some(step) = outdated {
         let why = if traces[&step.name].half.is_some() { "didn't get to the end" } else { "has changed" };
         bail!("The step {} {why}, and it only runs in a new database. Run everything, so Gremlin can make one.", step.name);
     }
-    let node = project.node(id).context("That machine isn't in the project")?;
-    if let Some(why) = &node.error {
-        bail!(why.clone());
-    }
-    let mine: Vec<usize> = all().filter(|(_, step)| made_by(node, &step.name) && !(step.once && done(step))).map(|(i, _)| i).collect();
-    let (Some(first), Some(last)) = (mine.first().copied(), mine.last().copied()) else {
-        if pipeline.dbt.is_some() {
-            bail!("Nothing uses {}, so Gremlin doesn't copy it.", node.name);
+    let mine: Vec<usize> = match (whole, &nodes[..]) {
+        (None, [node]) => {
+            if let Some(why) = &node.error {
+                bail!(why.clone());
+            }
+            let mine = all().filter(|(_, step)| made_by(node, &step.name) && !(step.once && done(step)));
+            let mine: Vec<usize> = mine.map(|(i, _)| i).collect();
+            if mine.is_empty() {
+                if pipeline.only_dbt() {
+                    bail!("Nothing uses {}, so Gremlin doesn't copy it.", node.name);
+                }
+                if node.makers.is_empty() {
+                    bail!("Nobody knows yet which step makes {}. Run everything first.", node.name);
+                }
+                bail!("{} is only made in a new database. Run everything from scratch to make it again.", node.name);
+            }
+            mine
         }
-        bail!("{} is only made in a new database. Run everything from scratch to make it again.", node.name);
+        _ => whole.into_iter().collect(),
     };
+    let (first, last) = (mine.first().copied().unwrap_or_default(), mine.last().copied().unwrap_or_default());
     let after: HashSet<&str> = if request.downstream {
-        project.after(id).into_iter().flat_map(|i| &project.nodes[i].makers).map(|maker| maker.step.as_str()).collect()
+        let after: BTreeSet<usize> = nodes.iter().flat_map(|node| project.after(&node.id)).collect();
+        after.into_iter().flat_map(|i| &project.nodes[i].makers).map(|maker| maker.step.as_str()).collect()
     } else {
         HashSet::new()
     };
@@ -541,19 +571,33 @@ fn select(
         mine.contains(&i) || (i < last && !ever(step)) || follows || (short && step.work == Work::Sources)
     };
     // The checks of a raw table belong to dbt, so it gets a turn for those.
-    let checked = |step: &Step| step.work == Work::Dbt && node.kind == Kind::Source && !node.checks.is_empty();
+    let checked = |step: &Step| step.work == Work::Dbt && nodes.iter().any(|node| has_tests(node));
     Ok((all().filter(|(i, step)| wanted(*i, step) || checked(step)).map(|(i, _)| i).collect(), !there))
 }
 
 /// What dbt has to build for a request: this machine, whatever it needs that isn't good enough to build on, and what comes after
 /// it if someone asked for that.
-fn choose(project: &Project, states: &BTreeMap<String, NodeState>, request: &RunRequest) -> Order {
-    let anew = request.full_refresh;
-    let Some(id) = &request.node else { return Order { anew, ..Order::default() } };
+fn choose(pipeline: &Pipeline, project: &Project, states: &BTreeMap<String, NodeState>, request: &RunRequest) -> Order {
+    // With other steps around it, everything from scratch is a new database, so there's nothing in there for dbt to throw away.
+    let anew = request.full_refresh && (pipeline.only_dbt() || request.node.is_some());
+    let Some(id) = request.node.as_ref().filter(|id| pipeline.all_of_dbt(id).is_none()) else {
+        return Order { anew, ..Order::default() };
+    };
     let mut chosen = BTreeSet::from([id.clone()]);
     if request.downstream {
         chosen.extend(project.after(id).into_iter().map(|i| project.nodes[i].id.clone()));
     }
+    with_needs(pipeline, project, states, chosen, anew)
+}
+
+/// These machines, and what they need. `anew` lets dbt build incremental tables from scratch.
+fn with_needs(
+    pipeline: &Pipeline,
+    project: &Project,
+    states: &BTreeMap<String, NodeState>,
+    mut chosen: BTreeSet<String>,
+    anew: bool,
+) -> Order {
     // A machine with a red light, or one that was never checked, isn't good enough. Building it again checks it again.
     let usable = |node: &Node| {
         let Some(state) = states.get(&node.id) else { return false };
@@ -583,7 +627,10 @@ fn choose(project: &Project, states: &BTreeMap<String, NodeState>, request: &Run
     // SQL of an ephemeral model is a part of those views, so it only passes that on.
     let (mut shaken, mut gone): (HashSet<&String>, HashSet<&String>) = (HashSet::new(), HashSet::new());
     for node in project.nodes.iter().filter(|node| !chosen.contains(&node.id) && matches!(node.kind, Kind::View | Kind::Ephemeral)) {
-        let replaced = |parent: &&Node| anew || matches!(parent.kind, Kind::Table | Kind::View | Kind::Ephemeral);
+        let replaced = |parent: &&Node| {
+            let ours = pipeline.only_dbt() || pipeline.is_in_dbt(parent);
+            ours && (anew || matches!(parent.kind, Kind::Table | Kind::View | Kind::Ephemeral))
+        };
         let on = |id: &String| shaken.contains(id) || (chosen.contains(id) && project.node(id).filter(replaced).is_some());
         let falls = node.parents.iter().any(on);
         if falls {
@@ -675,6 +722,11 @@ impl Runner {
         })
     }
 
+    /// What people should know about steps that change something after dbt tested it.
+    pub fn untested(&self) -> Vec<String> {
+        self.setup().pipeline.untested(&self.project().nodes, &lock(&self.catalog).clone(), &lock(&self.notebook).traces)
+    }
+
     /// What this knows about the steps by now.
     pub fn memory(&self) -> Memory {
         let notebook = lock(&self.notebook);
@@ -695,7 +747,7 @@ impl Runner {
         let setup = self.setup();
         let (steps, _) = {
             let notebook = lock(&self.notebook);
-            let request = RunRequest { load: setup.pipeline.dbt.is_none(), ..RunRequest::default() };
+            let request = RunRequest { load: !setup.pipeline.only_dbt(), ..RunRequest::default() };
             select(&setup.pipeline, &self.project(), &notebook.traces, (&request, false), true)?
         };
         let steps = steps.into_iter().filter(|i| !only_once || setup.pipeline.steps[*i].once).collect();
@@ -706,9 +758,9 @@ impl Runner {
     /// Runs a step that only runs in a release, with the login of production. There, it's the real thing.
     pub fn for_real(&self, name: &str, target: &Address, database: &str, shift: &Shift) -> Result<Option<String>> {
         let setup = self.setup();
-        let mut now = self.now(&setup);
-        let at = now.pipeline.steps.iter().position(|step| step.name == name).context("That step isn't in the project")?;
-        now.pipeline.guard(at, &now.settings);
+        let at = setup.pipeline.steps.iter().position(|step| step.name == name).context("That step isn't in the project")?;
+        let mut now = self.now(&setup, at);
+        now.pipeline.guard(at, &self.root, &now.settings, Some((target, database)));
         let output = Output::default();
         let turn = Turn { setup: &setup, at, output: &output, shift, limit: None, order: &Order::default(), tell: &|_| {} };
         lock(&self.outputs).insert(name.into(), (output.clone(), now.secrets.clone()));
@@ -722,9 +774,10 @@ impl Runner {
 
     /// The pipeline the way it's written now. A version that's being released stays where it is, and only the settings can change.
     fn reread(&self, settings: &Settings, last: &Pipeline) -> Result<Pipeline> {
+        let library = &mut lock(&self.library);
         match &last.dbt {
-            Some(dbt) if self.release => Pipeline::of_dbt(dbt.seat.clone(), settings, Some(dbt)),
-            _ => Pipeline::read(&self.root, settings, &mut lock(&self.library), Some(last)),
+            Some(dbt) if self.release => Pipeline::at(dbt.seat.clone(), &self.root, settings, library, Some(dbt)),
+            _ => Pipeline::read(&self.root, settings, library, Some(last)),
         }
     }
 
@@ -791,26 +844,37 @@ impl Runner {
         }
         let (project, before) = (self.project(), self.states());
         let mut order = Order::default();
-        if setup.pipeline.dbt.is_some() {
+        if let Some(dbt) = &setup.pipeline.dbt {
             let node = request.node.as_ref().and_then(|id| project.node(id));
             if let Some(hook) = node.filter(|node| dbt::is_hook(node)) {
                 bail!("dbt runs {} every time that it builds something, and never by itself.", hook.name);
             }
-            let known = |node: &&Node| setup.pipeline.dbt.as_ref().is_some_and(|dbt| dbt.manifest.can_choose(&node.id));
-            if let Some(other) = node.filter(|node| node.kind != Kind::Source && !known(node)) {
+            let unknown = |node: &&Node| setup.pipeline.is_in_dbt(node) && !dbt.manifest.can_choose(&node.id);
+            if let Some(other) = node.filter(unknown) {
                 bail!(
                     "dbt can't build {} by itself, because it isn't in the project. A hook or a macro makes it. Run everything instead.",
                     other.name
                 );
             }
-            if node.is_some() || request.node.is_none() {
-                order = choose(&project, &before, request);
+            let whole = request.node.as_ref().is_none_or(|id| setup.pipeline.all_of_dbt(id).is_some());
+            if node.is_some() || whole {
+                order = choose(&setup.pipeline, &project, &before, request);
             }
         }
         // Such as a raw table that's new in the project.
-        let absent = |node: &&Node| node.kind == Kind::Source && before.get(&node.id).is_none_or(|state| state.status != Status::Built);
-        let short = order.only.iter().flatten().filter_map(|id| project.node(id)).any(|node| absent(&node));
-        let (steps, fresh) = select(&setup.pipeline, &project, &lock(&self.notebook).traces, (request, short), there)?;
+        let absent = |node: &Node| node.kind == Kind::Source && before.get(&node.id).is_none_or(|state| state.status != Status::Built);
+        let asked = |node: &Node| match &order.only {
+            Some(only) => only.contains(&node.id),
+            None => request.node.is_some() && !node.makers.is_empty(),
+        };
+        let short = project.nodes.iter().any(|node| asked(node) && absent(node));
+        let (mut steps, fresh) = select(&setup.pipeline, &project, &lock(&self.notebook).traces, (request, short), there)?;
+        // Without anything to choose, dbt would build the whole project.
+        let idle =
+            |only: &BTreeSet<String>| setup.pipeline.dbt.as_ref().is_some_and(|dbt| !only.iter().any(|id| dbt.manifest.can_choose(id)));
+        if order.only.as_ref().is_some_and(idle) {
+            steps.retain(|at| setup.pipeline.steps[*at].work != Work::Dbt);
+        }
         Ok(Plan { setup, steps, fresh, whole: request.node.is_none(), order, before, doubted: Mutex::default(), shift })
     }
 
@@ -895,9 +959,9 @@ impl Runner {
         let mut crew = Crew::new(own)?;
         // From a Gremlin that was cut short.
         own.evict(&mut crew.clients[0])?;
-        // Production's raw data is there before dbt begins.
-        let in_dbt = setup.pipeline.dbt.as_ref().filter(|_| self.release);
-        if in_dbt.is_some() {
+        // Production's raw data is there before dbt begins, unless other steps bring it in.
+        let only_dbt = setup.pipeline.dbt.as_ref().filter(|_| self.release && setup.pipeline.only_dbt());
+        if only_dbt.is_some() {
             self.settle(plan, &mut crew);
         }
         let mut blocked: Option<String> = None;
@@ -947,7 +1011,7 @@ impl Runner {
             // Nothing else is coming. Whatever these were waiting for isn't there.
             self.check(plan, &mut crew, &[], old, true);
         }
-        if let Some(dbt) = in_dbt.filter(|_| !plan.shift.cancelled()) {
+        if let Some(dbt) = only_dbt.filter(|_| !plan.shift.cancelled()) {
             self.miss(dbt);
         }
         Ok(())
@@ -1012,7 +1076,7 @@ impl Runner {
         if !after.clone().any(|at| plan.can_wake(at, todo)) {
             return;
         }
-        let now = self.now(&plan.setup).pipeline;
+        let now = self.now(&plan.setup, todo[turn]).pipeline;
         for at in after {
             if now.steps[at].news != News::Nothing && plan.can_wake(at, todo) {
                 let place = todo.partition_point(|other| *other < at);
@@ -1136,12 +1200,14 @@ impl Runner {
         self.redraw(old, &later);
         let due = self.doubt(plan, step, &touched, &change.gone, crew);
         crew.due.extend(due);
+        // Whatever dbt left alone still has what an earlier run made of it, so there's nothing new to look at.
+        crew.due.retain(|(node, _)| report.is_fine(node));
         plan.shift.on_stop(vec![crew.halt()]);
         self.count(plan, step, &touched, (ms, &report), crew);
-        if step.work != Work::Command {
+        if setup.pipeline.dbt.is_some() {
             self.judge(&report, &change.gone, &secrets);
         }
-        let blamed = dbt.filter(|_| step.work == Work::Dbt).and_then(|dbt| report.blame(&dbt.manifest));
+        let blamed = dbt.and_then(|dbt| report.blame(&dbt.manifest));
         Ok(self.check(plan, crew, &later, old, false).or(blamed))
     }
 
@@ -1183,8 +1249,12 @@ impl Runner {
                     s.message = fate.message.as_ref().map(|why| secrets.hide(why.trim()));
                 });
             } else if !report.machines.contains_key(&node.id) && name_of(node).is_some_and(|name| gone.contains(&name)) {
-                // It went away together with what it was made from.
-                self.update(&node.id, |s| *s = NodeState::default());
+                // It went away together with what it was made from. dbt can still be about to make it again.
+                self.update(&node.id, |s| {
+                    if s.status != Status::Queued {
+                        *s = NodeState::default();
+                    }
+                });
             }
         }
         for ((id, check), state) in &report.checks {
@@ -1196,7 +1266,8 @@ impl Runner {
     /// Takes back the result of every check that looks at something that this step changed, and says which ones.
     /// Otherwise a run that ends before they get their turn would leave an answer about something else.
     fn doubt(&self, plan: &Plan, step: &Step, touched: &BTreeSet<Name>, gone: &BTreeSet<Name>, crew: &mut Crew) -> Vec<(String, String)> {
-        let all = crew.hit(&self.project(), Some(step), touched, gone);
+        let tested = plan.setup.pipeline.follows_dbt(step);
+        let all = crew.hit(&self.project(), |node| plan.has(node, step), (touched, gone), tested);
         lock(&plan.doubted).extend(all.iter().cloned());
         let states = self.states();
         let known = |(node, check): &&(String, String)| {
@@ -1212,11 +1283,10 @@ impl Runner {
     fn count(&self, plan: &Plan, step: &Step, touched: &BTreeSet<Name>, (ms, report): (u64, &Report), crew: &mut Crew) {
         let (setup, own) = (&plan.setup, crew.own);
         let project = self.project();
-        let fine = |node: &Node| report.machines.get(&node.id).is_none_or(|fate| fate.status == Status::Built);
         let mine = |node: &Node| plan.has(node, step) || report.machines.contains_key(&node.id);
         let hit = |node: &Node| mine(node) || name_of(node).is_some_and(|name| touched.contains(&name));
         // What didn't work still has the rows that it had, or it isn't there.
-        let nodes: Vec<&Node> = project.nodes.iter().filter(|node| node.error.is_none() && fine(node) && hit(node)).collect();
+        let nodes: Vec<&Node> = project.nodes.iter().filter(|node| node.error.is_none() && report.is_fine(&node.id) && hit(node)).collect();
         spread(&mut crew.clients, &nodes, |client, node| {
             let rows = match &node.relation {
                 None => Ok(None),
@@ -1335,15 +1405,23 @@ impl<'a> Crew<'a> {
         postgres::halt(self.own.server(), &self.clients)
     }
 
-    /// The checks that look at something that's different or gone now, or that belong to what this step makes.
-    fn hit(&mut self, project: &Project, step: Option<&Step>, touched: &BTreeSet<Name>, gone: &BTreeSet<Name>) -> Vec<(String, String)> {
+    /// The checks that look at something that's different or gone now, or that belong to what this step just made. dbt only does its own
+    /// when it builds, so `tested` says whether those have had their turn.
+    fn hit(
+        &mut self,
+        project: &Project,
+        made: impl Fn(&Node) -> bool,
+        (touched, gone): (&BTreeSet<Name>, &BTreeSet<Name>),
+        tested: bool,
+    ) -> Vec<(String, String)> {
         let mut all = Vec::new();
-        for (node, check) in project.nodes.iter().flat_map(|node| node.checks.iter().map(move |check| (node, check))) {
+        let checks = project.nodes.iter().flat_map(|node| node.checks.iter().map(move |check| (node, check)));
+        for (node, check) in checks.filter(|(_, check)| !(tested && check.dbt.is_some())) {
             let hit = match self.uses(project, node, check) {
                 Some(names) => names.iter().any(|name| touched.contains(name) || gone.contains(name)),
                 None => !gone.is_empty(),
             };
-            if hit || step.is_some_and(|step| check.dbt.is_none() && made_by(node, &step.name)) {
+            if hit || (check.dbt.is_none() && made(node)) {
                 all.push((node.id.clone(), check.id.clone()));
             }
         }
@@ -1356,9 +1434,9 @@ impl<'a> Crew<'a> {
         for (id, check) in std::mem::take(&mut self.due) {
             // It can be gone, if a step made something else this time.
             let Some(node) = project.node(&id) else { continue };
+            let Some(found) = node.checks.iter().find(|own| own.id == check) else { continue };
             // dbt does its own checks.
-            let Some(found) = node.checks.iter().find(|own| own.id == check && own.dbt.is_none()) else { continue };
-            let waits = !last && self.uses(project, node, found).is_none_or(|names| names.iter().any(&comes));
+            let waits = found.dbt.is_some() || (!last && self.uses(project, node, found).is_none_or(|names| names.iter().any(&comes)));
             if waits {
                 self.due.insert((id, check));
             } else {
@@ -1447,18 +1525,18 @@ impl Factory for Runner {
         let project = self.project();
         let node = project.node(id).context("That machine isn't in the project")?;
         let setup = self.setup();
-        if setup.pipeline.dbt.is_some() {
-            // For a seed, dbt has nothing but the file with the rows.
-            let versions = [("As written", &node.raw), ("As it ran the last time", &node.compiled)];
-            let all = versions.into_iter().filter(|(_, text)| !text.trim().is_empty());
-            return Ok(all.map(|(label, text)| Code { label: label.into(), text: setup.secrets.hide(text) }).collect());
-        }
-        let commands: Vec<String> = node.makers.iter().map(|maker| maker.run.clone()).collect();
+        let in_dbt = setup.pipeline.only_dbt() || setup.pipeline.is_in_dbt(node);
+        // For a seed, dbt has nothing but the file with the rows.
+        let versions = [("As written", &node.raw), ("As it ran the last time", &node.compiled)];
+        let versions = versions.into_iter().filter(|(_, text)| in_dbt && !text.trim().is_empty());
+        let versions = versions.map(|(label, text)| (label.to_string(), text.clone()));
+        let own = |maker: &&Maker| setup.pipeline.step(&maker.step).is_none_or(|step| step.work == Work::Command);
+        let commands: Vec<String> = node.makers.iter().filter(own).map(|maker| maker.run.clone()).collect();
         let files = setup.pipeline.files_of(node);
         let files = files.iter().filter_map(|file| Some((file.path.display().to_string(), file.text()?.to_string())));
-        let view = (!node.compiled.is_empty()).then(|| ("As Postgres reads it".to_string(), node.compiled.clone()));
+        let view = (!in_dbt && !node.compiled.is_empty()).then(|| ("As Postgres reads it".to_string(), node.compiled.clone()));
         let command = (!commands.is_empty()).then(|| ("Command".to_string(), commands.join("\n")));
-        let all = files.chain(view).chain(command);
+        let all = versions.chain(files).chain(view).chain(command);
         Ok(all.map(|(label, text)| Code { label, text: setup.secrets.hide(&text) }).collect())
     }
 
@@ -1499,7 +1577,7 @@ impl Factory for Runner {
         let setup = self.setup();
         let files = setup.pipeline.steps.iter().flat_map(|step| &step.files).map(|file| self.root.join(&file.path));
         // dbt also reads who to be from somewhere else, and packages that someone installs aren't in the project.
-        let dbt = setup.pipeline.dbt.as_ref().map(|dbt| [profile_file(&self.root), Some(dbt.packages())]);
+        let dbt = setup.pipeline.dbt.as_ref().map(|dbt| [profile_file(&dbt.seat.site.root), Some(dbt.packages())]);
         files.chain([self.root.join(".env")]).chain(dbt.into_iter().flatten().flatten()).collect()
     }
 }

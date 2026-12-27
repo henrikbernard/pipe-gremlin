@@ -1375,6 +1375,7 @@ mod tests {
             Node { parents, makers: vec![maker], ..blank(name.to_string(), name.to_string(), kind) }
         });
         let project = Project {
+            dbt: None,
             name: String::new(),
             target: String::new(),
             way: crate::project::Way::Own,

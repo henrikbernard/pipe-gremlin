@@ -401,6 +401,7 @@ fn a_key_that_went_missing_does_not_wipe_the_history() {
 fn a_model_can_refuse_to_be_rebuilt_from_scratch() {
     let dir = history("full_refresh=false, incremental_strategy='append'");
     let engine = Engine::open(dir.path()).unwrap();
+    assert!(!engine.project().node("model.history").unwrap().lasts);
     run(&engine, RunRequest::default());
     run(&engine, RunRequest { full_refresh: true, ..RunRequest::default() });
     assert_eq!(cells(&engine, "model.history").len(), 4);
@@ -420,6 +421,7 @@ fn new_columns_wait_for_a_rebuild_from_scratch() {
     run(&engine, RunRequest::default());
     assert_eq!(state(&engine, "model.history").message, None);
     assert_eq!(engine.columns("model.history").unwrap().len(), 2);
+    assert!(engine.project().node("model.history").unwrap().lasts);
     run(&engine, RunRequest { full_refresh: true, ..RunRequest::default() });
     assert_eq!(engine.columns("model.history").unwrap().len(), 3);
 }

@@ -1,6 +1,6 @@
 // What the state of a machine means, and what the gremlin has to say about it.
 
-import type { Check, CheckState, NodeState, Project, ProjectNode, Run, States } from "./api";
+import type { Check, CheckState, Kind, NodeState, Project, ProjectNode, Run, States } from "./api";
 import { count, rowsText } from "./flow";
 
 export type Health = "idle" | "working" | "good" | "unchecked" | "warning" | "bad" | "blocked" | "changed" | "tainted";
@@ -26,14 +26,37 @@ export function healthText({ kind, makers }: ProjectNode, health: Health): strin
   return words[health] ?? HEALTH_TEXT[health];
 }
 
-/** Whether the project is someone's own code instead of dbt. */
+/** Whether the project has steps of someone's own. One of them can still be dbt. */
 export function isOwnCode(project: Project): boolean {
   return project.way === "own";
 }
 
-/** On Postgres, the dbt that someone has does the work. */
+/** On Postgres, the dbt that someone has does the work. This is for when that's all there is. */
 export function isDbtOnPostgres(project: Project): boolean {
   return project.way === "dbt-on-postgres";
+}
+
+/** Whether that dbt makes this machine, whatever else is in the project. */
+export function isInDbt(project: Project, node: ProjectNode): boolean {
+  return node.makers.some((maker) => maker.step === project.dbt);
+}
+
+/** A raw table that dbt needs, in a project where no step makes it. In a release, it's production's own. */
+export function isMissing(project: Project, node: ProjectNode): boolean {
+  return node.kind === "source" && !node.makers.length && isOwnCode(project);
+}
+
+/** What only starts over when someone asks for that. */
+export function lastsText(project: Project): string {
+  const has = (kind: Kind) => project.nodes.some((node) => node.lasts && node.kind === kind);
+  return [has("incremental") ? "incremental tables" : null, has("seed") ? "seeds" : null].filter((part) => part !== null).join(" and ");
+}
+
+/** Which steps make this table. When dbt does everything, that goes without saying. */
+export function makersText(project: Project, node: ProjectNode): string | null {
+  const steps = node.makers.map((maker) => maker.step);
+  if (!steps.length || node.kind === "step" || node.kind === "exposure" || isDbtOnPostgres(project)) return null;
+  return `Made by ${steps.length > 1 ? "the steps" : isInDbt(project, node) ? "dbt in the step" : "the step"} ${steps.join(" and ")}`;
 }
 
 /** What dbt does before or after everything else. */
@@ -131,7 +154,7 @@ export function remark(project: Project, states: States, run: Run, index = 0): R
     const halted = node.checks.some((c) => state?.checks[c.id]?.status === "error" && state.checks[c.id]!.stops);
     const worst = failed.find((f) => f.result.stops) ?? (halted ? undefined : failed[0]);
     const more = found.length > 1 ? ` (${(index % found.length) + 1} of ${found.length})` : "";
-    const crashed = node.kind === "step" || node.kind === "origin" ? "it stopped with an error" : node.makers.length && isOwnCode(project) ? "the step that makes it stopped with an error" : "it can't be built";
+    const crashed = node.kind === "step" || node.kind === "origin" ? "it stopped with an error" : node.makers.length && isOwnCode(project) && !isInDbt(project, node) ? "the step that makes it stopped with an error" : "it can't be built";
     const why = worst ? failureText(worst.check, worst.result.failures ?? 0) : node.error ? "it can't be built" : state?.status === "error" ? crashed : "a check couldn't run";
     return { node: node.id, text: `${node.name}: ${why}.${more}` };
   }

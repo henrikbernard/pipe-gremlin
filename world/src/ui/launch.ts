@@ -1,7 +1,7 @@
 // The launch pad's panel: where a release goes, what it would change, and the word that lets it go.
 import { api, type Entry, type Pad, type Project, type ProjectNode, type Release, type Run, type Target, type Wish } from "../api";
 import { count } from "../flow";
-import { isDbtOnPostgres, isOwnCode } from "../health";
+import { isOwnCode, lastsText } from "../health";
 import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, STAGE_TEXT, summary, targetRecipe, waitingText, working } from "../launch";
 import { cargoParts, examplesOf, type Examples } from "./cargo";
 import { h } from "./dom";
@@ -88,13 +88,19 @@ export class LaunchPanel {
     this.undoing = this.question = this.refused = null;
   }
 
-  private get ownCode(): boolean {
-    return this.view.project !== null && isOwnCode(this.view.project);
+  /** Whether starting from scratch takes an empty database. With any dbt in there, it's only about what dbt doesn't make anew by itself. */
+  private get startsEmpty(): boolean {
+    const { project } = this.view;
+    return project !== null && isOwnCode(project) && !project.dbt;
   }
 
   /** Whether a release can start from scratch, and that makes a difference. Nobody can tell what someone's own code adds up. */
   private get hasHistory(): boolean {
-    return this.ownCode || (this.view.project?.nodes.some((node) => node.kind === "incremental") ?? false);
+    return this.startsEmpty || this.lasts !== "";
+  }
+
+  private get lasts(): string {
+    return this.view.project ? lastsText(this.view.project) : "";
   }
 
   /** What's ticked. That doesn't count for something that you can't see. */
@@ -180,7 +186,7 @@ export class LaunchPanel {
       going && pad.file ? `${pad.file}${pad.fresh ? ", a new database" : ""}` : null,
       pad.live ? `release ${pad.live.number} is there now` : null,
       pad.from !== null ? `with the project files of release ${pad.from}` : null,
-      pad.full_refresh ? (this.ownCode ? "with every table from scratch" : "with incremental tables from scratch") : null,
+      pad.full_refresh ? (this.startsEmpty ? "with every table from scratch" : `with ${this.lasts || "incremental tables"} from scratch`) : null,
     ].filter((fact) => fact !== null);
     swap(this.head,
       h("div", { class: "panel-title" },
@@ -262,7 +268,7 @@ export class LaunchPanel {
     parts.push(
       h("div", { class: "options" },
         option("no_attacks", !this.wish.no_attacks, "Let the gremlin attack it, to see what the checks miss"),
-        this.hasHistory ? option("full_refresh", this.wish.full_refresh, this.ownCode ? "Make every table from scratch, without what production has collected" : "Build incremental tables from scratch") : null),
+        this.hasHistory ? option("full_refresh", this.wish.full_refresh, this.startsEmpty ? "Make every table from scratch, without what production has collected" : `Build ${this.lasts} from scratch`) : null),
       h("div", { class: "actions" }, h("button", { class: "primary", disabled: busy, onclick: () => this.events.onRehearse({ target: target.name, ...this.options }) }, `Rehearse a release for ${target.name}`)),
       note(`Gremlin first builds everything next to ${target.name} and shows you what would change. ${target.name} stays the way it is until you say so.`),
     );
@@ -276,7 +282,7 @@ export class LaunchPanel {
           h("h3", {}, "New data, every day"),
           note(`This builds the version that's live with today's raw data. It puts that in ${target.name} if every check passes, and never asks anything.`),
           recipe(`gremlin refresh --target ${shellWord(target.name)}`, `Let a scheduler like cron run this in the project folder${target.name.includes("%") ? ". To cron, % means something else, so write \\% there" : ""}`),
-          project && isDbtOnPostgres(project) ? note("A scheduler doesn't know the virtual environment that dbt is in. Give it GREMLIN_DBT, with the whole path to dbt.") : null,
+          project?.dbt ? note("A scheduler doesn't know the virtual environment that dbt is in. Give it GREMLIN_DBT, with the whole path to dbt.") : null,
         ].filter((part) => part !== null) : []));
     }
     return parts;

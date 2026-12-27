@@ -20,11 +20,12 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use gremlin::{
     attack::{Outcome, Report, State as Fate},
+    dbt::is_hook,
     engine::Engine,
     floor::{CheckStatus, Factory, Floor, Job, RaidRequest, RunRequest, RunState, Status, Stopped},
     pipeline,
     production::{Entry, What},
-    project::{Kind, Node, Project, Way},
+    project::{Check, Kind, Node, Project, Way},
     release::{Cargo, Change, Line, NO_TARGETS, Pad, Stage, State, Wish, shell_word},
     runner::Runner,
     server::{self, App},
@@ -95,7 +96,7 @@ struct DeployArgs {
     /// Go back to the version of this release instead of using the files on disk
     #[arg(long, value_name = "NUMBER")]
     from: Option<u64>,
-    /// Build incremental models from scratch. With gremlin.yml: start with an empty database instead of production's tables
+    /// Build incremental models and seeds from scratch. Without any dbt: start with an empty database instead of production's tables
     #[arg(long)]
     full_refresh: bool,
     /// Don't let the gremlin attack it first
@@ -114,7 +115,7 @@ struct RunArgs {
     /// Also rebuild everything that depends on the selected one
     #[arg(long, requires = "select")]
     downstream: bool,
-    /// Rebuild incremental models from scratch. With gremlin.yml: start with an empty database
+    /// Rebuild incremental models and seeds from scratch. With gremlin.yml and without --select: start with an empty database
     #[arg(long)]
     full_refresh: bool,
     /// Also bring in new raw data: the steps that do that in gremlin.yml, or the sources of a dbt project on Postgres
@@ -254,11 +255,16 @@ async fn asked_to_stop() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// The machine with this name. A step can have several, and then any of them stands for it.
+/// The machine with this name. A step can have several, and then any of them stands for it. Except for dbt, because that can also
+/// make just one.
 fn find(project: &Project, name: &str) -> Result<String> {
     let named = project.nodes.iter().find(|n| n.name == name || n.id == name);
-    let made = || project.nodes.iter().find(|n| n.makers.iter().any(|maker| maker.step == name));
-    named.or_else(made).map(|node| node.id.clone()).with_context(|| format!("There is no '{name}' in {}", project.name))
+    // A model can have the same name, and then this is how to say that it's about the step.
+    let step = name.strip_prefix("step.").unwrap_or(name);
+    let whole = || (project.dbt.as_deref() == Some(step)).then(|| format!("step.{step}"));
+    let made = || project.nodes.iter().find(|n| n.makers.iter().any(|maker| maker.step == name)).map(|node| node.id.clone());
+    let found = named.map(|node| node.id.clone()).or_else(whole).or_else(made);
+    found.with_context(|| format!("There is no '{name}' in {}", project.name))
 }
 
 fn run(args: RunArgs) -> Result<bool> {
@@ -275,7 +281,7 @@ fn run(args: RunArgs) -> Result<bool> {
     let plan = engine.plan(&request)?;
     let planned = plan.ids();
     let run = followed(&engine, || engine.execute(plan))?;
-    Ok(summary(&engine, &run, |node| planned.contains(&node.id)))
+    Ok(summary(&engine, &run, |node| planned.contains(&node.id), |_, _| false))
 }
 
 /// Runs a pipeline of someone's own code, or dbt on Postgres.
@@ -301,7 +307,7 @@ fn run_steps(args: RunArgs) -> Result<bool> {
         checks.into_iter().any(|check| matches!(check.status, CheckStatus::Failed | CheckStatus::Error))
     };
     let rest: HashSet<&str> = project.nodes.iter().filter(|node| whole && !mine(node) && bad(node)).map(|node| node.id.as_str()).collect();
-    Ok(summary(&runner, &run, |node| mine(node) || rest.contains(node.id.as_str())))
+    Ok(summary(&runner, &run, |node| mine(node) || rest.contains(node.id.as_str()), |node, check| scope.leaves(node, check)))
 }
 
 /// Whoever asks twice doesn't want to wait for it.
@@ -336,10 +342,10 @@ fn followed(floor: &Floor, work: impl FnOnce() -> Result<RunState>) -> Result<Ru
     })
 }
 
-/// Prints what the checks found. Returns false when something isn't right.
-fn summary(floor: &Floor, run: &RunState, planned: impl Fn(&Node) -> bool) -> bool {
+/// Prints what the checks found. Returns false when something isn't right. `left` says which ones are for a later run.
+fn summary(floor: &Floor, run: &RunState, planned: impl Fn(&Node) -> bool, left: impl Fn(&Node, &Check) -> bool) -> bool {
     let (project, states, mut good) = (floor.project(), floor.states(), true);
-    let (mut passed, mut failed, mut warned, mut broken, mut open) = (0, 0, 0, 0, 0);
+    let (mut passed, mut failed, mut warned, mut broken, mut open, mut later) = (0, 0, 0, 0, 0, 0);
     for node in project.nodes.iter().filter(|n| planned(n)) {
         let state = &states[&node.id];
         good &= !matches!(state.status, Status::Error | Status::Skipped);
@@ -361,6 +367,7 @@ fn summary(floor: &Floor, run: &RunState, planned: impl Fn(&Node) -> bool) -> bo
                     let why = result.message.as_deref().unwrap_or_default();
                     println!("✗ {}: {}{column} couldn't run. {why}", node.name, check.name);
                 }
+                CheckStatus::Waiting if state.status == Status::Built && left(node, check) => later += 1,
                 CheckStatus::Waiting if state.status == Status::Built && !run.stopped => {
                     open += 1;
                     good = false;
@@ -377,7 +384,12 @@ fn summary(floor: &Floor, run: &RunState, planned: impl Fn(&Node) -> bool) -> bo
     };
     let broken = if broken > 0 { format!(", {broken} couldn't run") } else { String::new() };
     let open = if open > 0 { format!(", {open} not checked") } else { String::new() };
-    println!("\nFinished in {:.1} s. {passed} checks passed, {failed} failed{warned}{broken}{open}.", run.ms as f64 / 1000.0);
+    let later = match (later, &project.dbt) {
+        (0, _) | (_, None) => String::new(),
+        (1, Some(step)) => format!(", 1 waits for the step {step}"),
+        (n, Some(step)) => format!(", {n} wait for the step {step}"),
+    };
+    println!("\nFinished in {:.1} s. {passed} checks passed, {failed} failed{warned}{broken}{open}{later}.", run.ms as f64 / 1000.0);
     good && !run.stopped
 }
 
@@ -396,8 +408,9 @@ fn next(events: &mut Receiver<Arc<str>>) -> Option<Json> {
 #[derive(Default)]
 struct Lines {
     names: BTreeMap<String, String>,
-    /// The raw tables of a dbt project. dbt only checks those.
-    raw: HashSet<String>,
+    /// The step where dbt does its work, and what it makes there. It only checks the raw tables.
+    dbt: Option<String>,
+    models: HashSet<String>,
     width: usize,
     shown: HashSet<String>,
     /// The step that's running, in a pipeline of someone's own code.
@@ -411,8 +424,10 @@ impl Lines {
         // New tables can turn up with every step.
         if let Some(nodes) = event["project"]["nodes"].as_array() {
             self.names = nodes.iter().filter_map(|n| Some((n["id"].as_str()?.into(), n["name"].as_str()?.into()))).collect();
-            let raw = |n: &&Json| n["kind"] == "source" && n["makers"].as_array().is_some_and(|makers| !makers.is_empty());
-            self.raw = nodes.iter().filter(raw).filter_map(|n| Some(n["id"].as_str()?.into())).collect();
+            self.dbt = event["project"]["dbt"].as_str().map(String::from);
+            let by_dbt =
+                |n: &&Json| n["makers"].as_array().is_some_and(|all| all.iter().any(|maker| maker["step"].as_str() == self.dbt.as_deref()));
+            self.models = nodes.iter().filter(by_dbt).filter_map(|n| Some(n["id"].as_str()?.into())).collect();
             self.width = self.width.max(self.names.values().map(|name| name.chars().count()).max().unwrap_or(0));
         }
         if let Some(step) = event["run"]["now"].as_str().filter(|step| self.step.as_deref() != Some(step)) {
@@ -432,9 +447,10 @@ impl Lines {
             Some("error") => ("✗", state["message"].as_str().unwrap_or_default().to_string()),
             _ => return,
         };
-        // dbt only checks the raw tables, and why something failed comes when it's done.
+        // Why something failed in dbt only comes when it's done, and what it only checks was there already.
         let early = matches!(state["status"].as_str(), Some("error" | "skipped")) && state["message"].is_null();
-        if self.step.as_deref() == Some(gremlin::dbt::BUILD) && (early || self.raw.contains(id)) {
+        let only_checks = !self.models.contains(id) && state["status"] != "skipped";
+        if self.step.is_some() && self.step == self.dbt && (early || only_checks) {
             return;
         }
         if self.shown.insert(id.into()) {
@@ -461,6 +477,11 @@ fn is_used(project: &Project, node: &Node) -> bool {
     all.any(|user| user.kind != Kind::View || users(user).is_empty() || is_used(project, user))
 }
 
+/// On Postgres, nobody can see what an ephemeral model does as long as nothing uses it, or what a hook does.
+fn is_hidden(project: &Project, node: &Node) -> bool {
+    project.dbt.is_some() && (node.kind == Kind::Ephemeral || is_hook(node))
+}
+
 /// Attacks every raw table that something uses. Returns false when broken data got through without anyone noticing, or when nobody can tell.
 fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Result<bool> {
     let until = minutes.map(|minutes| Instant::now() + Duration::from_secs(60 * u64::from(minutes)));
@@ -471,9 +492,7 @@ fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Resu
         let after: Vec<&Node> = project.after(&n.id).into_iter().map(|i| &project.nodes[i]).collect();
         // Breaking something that only helps to bring other raw data in shows nothing, such as a list of tables to fetch.
         let helps = !is_used(&project, n) && after.iter().any(|other| other.breakable && is_used(&project, other));
-        // With dbt on Postgres, nobody can see what an ephemeral model does as long as nothing uses it.
-        let shows = |other: &&Node| project.way != Way::DbtOnPostgres || other.kind != Kind::Ephemeral;
-        after.iter().any(shows) && !helps
+        after.iter().any(|other| !is_hidden(&project, other)) && !helps
     });
     let tables: Vec<&Node> = match &select {
         None => used,
@@ -482,6 +501,17 @@ fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Resu
             None => bail!("There is no '{name}' in {}", project.name),
         },
     };
+    if select.is_none() && project.way != Way::Dbt {
+        let (hidden, idle): (Vec<&Node>, Vec<&Node>) =
+            unused.iter().partition(|node| project.after(&node.id).into_iter().any(|i| is_hidden(&project, &project.nodes[i])));
+        let names = |nodes: &[&Node]| nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>().join(", ");
+        if !hidden.is_empty() {
+            println!("Left out, because no table shows what dbt does with it: {}.", names(&hidden));
+        }
+        if !idle.is_empty() {
+            println!("Left out, because nothing seems to use it once the data is in: {}.", names(&idle));
+        }
+    }
     if tables.is_empty() {
         let waits = |node: &&Node| node.kind == Kind::Source && !node.breakable && !project.after(&node.id).is_empty();
         match project.way {
@@ -492,6 +522,7 @@ fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Resu
             Way::DbtOnPostgres if project.nodes.iter().any(|node| waits(&node)) => {
                 bail!("The raw data isn't here yet, so there's nothing to break. \"gremlin run\" copies it.")
             }
+            Way::DbtOnPostgres if !unused.is_empty() => println!("So there's nothing to break."),
             _ => println!("There's no raw data that anything uses, so there's nothing to break."),
         }
     }
@@ -500,11 +531,8 @@ fn attack(folder: PathBuf, select: Option<String>, minutes: Option<u32>) -> Resu
         println!("For every attack, dbt builds everything after the broken table again, in a copy of the database. Ctrl+C stops it.");
     }
     if project.way == Way::Own && !tables.is_empty() {
-        println!("Every attack runs your own steps again, in a copy of the database. What they do outside it is real. Ctrl+C stops it.");
-        if select.is_none() && !unused.is_empty() {
-            let names: Vec<&str> = unused.iter().map(|node| node.name.as_str()).collect();
-            println!("Left out, because nothing uses it once the data is in: {}.", names.join(", "));
-        }
+        let (steps, they) = if project.dbt.is_some() { ("your own steps and dbt", "your steps") } else { ("your own steps", "they") };
+        println!("Every attack runs {steps} again, in a copy of the database. What {they} do outside it is real. Ctrl+C stops it.");
     }
     let (mut totals, mut unclear, mut unsure, mut late, mut quiet) = ([0; 4], 0, 0, 0, Vec::new());
     let any = !tables.is_empty();

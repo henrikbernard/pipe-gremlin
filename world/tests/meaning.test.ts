@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { NodeState, Project, ProjectNode, Run } from "../src/api";
 import { flowOf } from "../src/flow";
-import { healthOf, healthText, isDbtOnPostgres, isLeftOut, isOwnCode, problems, remark } from "../src/health";
+import { healthOf, healthText, isDbtOnPostgres, isInDbt, isLeftOut, isMissing, isOwnCode, lastsText, makersText, problems, remark } from "../src/health";
 
 const check = (name: string) => ({ id: name, name, column: "bike_id" });
 const node = (id: string, more: Partial<ProjectNode> = {}): ProjectNode => ({
   id, name: id, kind: "table", file: null, description: "", tags: [], parents: [], checks: [], columns: {}, error: null, revision: "",
-  group: null, makers: [], breakable: false, ...more,
+  group: null, makers: [], breakable: false, lasts: false, ...more,
 });
 const built = (checks: NodeState["checks"] = {}): NodeState => ({ status: "built", rows: 5, ms: 1, finished_at: 1, message: null, checks });
 const failed = (failures: number, stops = true) => ({ status: "failed" as const, failures, message: null, stops });
@@ -97,6 +97,42 @@ describe("a pipeline of someone's own code", () => {
   });
 });
 
+describe("a pipeline with dbt as one of its steps", () => {
+  const by = (...steps: string[]) => ({ makers: steps.map((step) => ({ step, run: step })) });
+  const [raw, shops, sales, daily] = [
+    node("raw.orders", by("load")), node("raw.shops", { kind: "source" }), node("sales", by("models")), node("reports.daily", by("tables", "report")),
+  ];
+  const project: Project = { name: "p", target: "workshop", way: "own", dbt: "models", notices: [], nodes: [raw, shops, sales, daily] };
+  const duck: Project = { name: "p", target: "dev", way: "dbt", notices: [], nodes: [shops, sales] };
+  const wrong: NodeState = { ...built(), status: "error", message: "boom" };
+
+  it("knows who makes what", () => {
+    expect(project.nodes.map((n) => isInDbt(project, n))).toEqual([false, false, true, false]);
+    expect(project.nodes.map((n) => makersText(project, n))).toEqual([
+      "Made by the step load", null, "Made by dbt in the step models", "Made by the steps tables and report",
+    ]);
+    // dbt can have a model for a table that a script writes in as well.
+    expect(makersText(project, node("a", by("models", "report")))).toBe("Made by the steps models and report");
+    // Something outside the project that uses the data.
+    expect(makersText(project, node("dashboard", { kind: "exposure", ...by("models") }))).toBeNull();
+    expect(makersText({ ...project, way: "dbt-on-postgres", dbt: "dbt" }, node("a", by("dbt")))).toBeNull();
+    expect([isInDbt(duck, node("a")), makersText(duck, node("a"))]).toEqual([false, null]);
+  });
+
+  it("only blames a step for what it makes itself", () => {
+    expect(remark(project, { "raw.orders": wrong }, idle).text).toBe("raw.orders: the step that makes it stopped with an error.");
+    expect(remark(project, { sales: wrong }, idle).text).toBe("sales: it can't be built.");
+  });
+
+  it("waits for a raw table that no step brings in", () => {
+    expect(project.nodes.map((n) => [isMissing(project, n), isLeftOut(project, n)])).toEqual([[false, false], [true, false], [false, false], [false, false]]);
+    expect(isMissing(duck, shops)).toBe(false);
+    const rest = { "raw.orders": built(), sales: built(), "reports.daily": built() };
+    expect(remark(project, rest, idle).text).toContain("1 machine hasn't been built yet");
+    expect(remark({ ...project, nodes: [raw, { ...shops, error: "no step makes it" }, sales, daily] }, rest, idle).text).toBe("raw.shops: it can't be built.");
+  });
+});
+
 describe("a dbt project on Postgres", () => {
   const makers = [{ step: "sources", run: "Copy raw.a" }];
   const raw = node("raw.a", { kind: "source", makers });
@@ -108,6 +144,14 @@ describe("a dbt project on Postgres", () => {
     expect(isDbtOnPostgres({ ...project, way: "dbt" })).toBe(false);
     expect(isOwnCode({ ...project, way: "own" })).toBe(true);
     expect(remark({ ...project, nodes: [unused] }, {}, idle).text).not.toContain("hasn't");
+  });
+
+  it("only makes some of its tables from scratch when someone asks for that", () => {
+    const text = (...nodes: ProjectNode[]) => lastsText({ ...project, nodes });
+    const [seed, table] = [node("s", { kind: "seed", lasts: true }), node("i", { kind: "incremental", lasts: true })];
+    expect([text(node("t"), seed, table), text(table), text(seed)]).toEqual(["incremental tables and seeds", "incremental tables", "seeds"]);
+    // On DuckDB, a seed is new every time. And some models never start over.
+    expect(text(node("s", { kind: "seed" }), node("i", { kind: "incremental" }))).toBe("");
   });
 
   it("doesn't wait for a raw table that nothing uses", () => {

@@ -10,6 +10,14 @@ use std::{
 
 use crate::postgres::{Catalog, Name, Thing};
 
+/// Whether this name is somewhere in the text. Without quotes, Postgres doesn't care about capitals.
+pub fn has_name(text: &str, name: &str) -> bool {
+    let (text, name) = (text.as_bytes(), name.as_bytes());
+    let Some(first) = name.first() else { return true };
+    // There can be a lot of text, and hardly anything in it starts with the right letter.
+    text.windows(name.len()).any(|part| part[0].eq_ignore_ascii_case(first) && part.eq_ignore_ascii_case(name))
+}
+
 /// The way some SQL calls a table.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Mention {
@@ -134,6 +142,11 @@ impl Said {
             asks = all(&|table| table.name.is_empty() && table.schema.as_ref().is_none_or(|schema| *schema == name.schema));
         }
         !asks.is_empty() && asks.into_iter().all(|only| only)
+    }
+
+    /// Whether a query in here takes something from this table.
+    pub fn takes(&self, name: &Name) -> bool {
+        self.asks.iter().any(|(table, _)| table.is(name))
     }
 
     /// Whether it says where all the rows of this table come from.
@@ -935,6 +948,16 @@ mod tests {
         let line =
             |flow: &Flow| format!("{} < {}", name(&flow.into), flow.from.iter().filter(table).map(name).collect::<Vec<_>>().join(" "));
         all.flows.iter().map(line).collect()
+    }
+
+    #[test]
+    fn finds_a_name_whatever_its_capitals() {
+        for text in ["select * from RAW.Orders", "select * from \"orders\"", "ORDERS"] {
+            assert!(has_name(text, "orders"), "{text}");
+        }
+        assert!(
+            has_name("select * from \"Orders\"", "Orders") && !has_name("select * from raw.order", "orders") && !has_name("", "orders")
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ Your pipeline doesn't have to use dbt. If it's scripts that fill tables and view
 
 ![A pipeline as a factory. A pump called SQL Server feeds three bronze tables. Belts go on from there to the silver tables and the views in marts, and every schema has its name on the ground.](cafe.webp)
 
-You can build it, check it, let the gremlin break copies of your raw data, and [release it to production](#releases) all at once, with a way back.
+You can build it, check it, let the gremlin break copies of your raw data, and [release it to production](#releases) all at once, with a way back. Does dbt do a part of the work? Then it's [one of the steps](#dbt-as-one-of-the-steps).
 
 You need Postgres 15 or newer, and Linux or macOS. [Harbour Café](../examples/harbour-cafe/README.md) is an example to try it with.
 
@@ -70,6 +70,7 @@ gremlin releases <path> --target prod  # everything that was released
 | `once: true` | Only runs in a new database, such as a script that makes the tables. When it changes, Gremlin starts over with a new database |
 | `uses` | The settings with another Postgres that this step needs, such as `uses: CRM_DB`. Every other step can't reach it |
 | `only: release` | It does something that can't be tried out, such as sending mail. It only runs in production, right after a deploy or a refresh |
+| `dbt` | The folder of a dbt project, instead of a command. [This is how](#dbt-as-one-of-the-steps) |
 
 The other steps run every time, one after another. When one fails, or a check on what it made does, everything after it waits. That goes for raw data too: if a check finds something wrong in it, the steps after it wait until you load it again or change the check.
 
@@ -84,6 +85,32 @@ A step that was stopped or failed halfway runs again the next time. If it's one 
 These are the four that dbt has, and they look for the same rows: `unique`, `not_null`, `accepted_values` and `relationships`. For anything else, write a query that finds the rows that are wrong, and say which table it's about. With `severity: warn`, a check only warns. For a query of your own, that's `checks/no_negative_amounts.sql: {table: silver.orders, severity: warn}`.
 
 A check waits until no later step writes in the tables that it looks at.
+
+### dbt as one of the steps
+
+Often a script loads the raw data and dbt does the rest. Then dbt gets a step of its own, with the folder of its project instead of a command:
+
+```yaml
+steps:
+  - name: load
+    run: python load.py
+    from: SQL Server
+  - name: models
+    dbt: transform           # the folder with dbt_project.yml. For the folder that gremlin.yml is in, that's "."
+  - name: report
+    run: python report.py
+```
+
+Gremlin starts your own dbt for that step, and dbt decides what it makes. Every model, seed and snapshot is a machine with its own tests, and the belts go on from the tables of one step to those of the next. You need dbt 1.8 or newer with `dbt-postgres`. If that isn't the `dbt` on your `PATH`, `GREMLIN_DBT` in the terminal says which one it is. What's good to know about [dbt on Postgres](postgres.md#trying-it) counts here too. This is different:
+
+- **The other steps bring in the raw data,** so Gremlin copies nothing. When dbt has a source that no step makes, its machine says so. A release does have it, because production does.
+- **`profiles.yml` says which schema dbt builds in, not on which server.** Gremlin takes the output that dbt takes by itself. For a release, that's the one with the same name as the target in `gremlin.yml`, or the only one there is. If it always has to be the same one, name it in the step, such as `target: warehouse`. A step that reads what dbt made has to look in that same schema.
+- **A `role` in `profiles.yml` doesn't count.** Everything that's new in production belongs to the login of the target, like what your other steps make. Gremlin says so before you confirm.
+- **Tests on models belong in dbt.** When one fails, dbt doesn't build what comes after it, and the steps after dbt wait. A check in `gremlin.yml` on a table of dbt's works too. It gets its turn when dbt is done, so it only stops the steps after it.
+- **dbt tests when it builds, and not again after that.** When a later step changes a table that dbt tested, what dbt said about it stands. Gremlin tells you which step and which tables that is. What has to be right at the end needs a check in `gremlin.yml`. And when you only run a step before dbt, such as with `--select load`, dbt's tests on what that brings in wait until dbt runs again.
+- **dbt reads its project before the first step runs.** A step can still write a model or a seed for it, and dbt takes that along when it gets its turn. But when another model refers to something that isn't there yet, dbt can't read the project at all. So put one there to begin with.
+- **There's one step like this in a pipeline,** and it's the whole project: `dbt build`. For all of it, use `--select models`, or `--select step.models` when there's a model with that name as well.
+- **Don't start dbt with `run`.** It would work in the database that `profiles.yml` names, also when that's the real one. So Gremlin refuses that, unless the server and the database in there come from the settings that lead to its own, such as `PGHOST` and `PGDATABASE`, or the ones after `database` in `gremlin.yml`. It also refuses it when it can't tell which `profiles.yml` that would be. With `only: release` it's fine, because then it has to be the real one.
 
 ## Attacks
 
@@ -100,6 +127,7 @@ You see what got through, down to the rows, and a check that would have noticed.
 Good to know:
 
 - **Your steps really run,** once for every attack and three times on good data. What they do outside the database is real too, such as writing a file, filling a foreign table, or changing something in a system that they `use`.
+- **dbt decides itself how far broken data gets.** Its tests count as checks, and it only builds what comes after the broken table, with incremental tables from scratch. [More about attacks with dbt](postgres.md#attacks). When only a hook uses a raw table, or a macro that looks something up in there, dbt doesn't say what comes of that. Then the gremlin leaves that table alone. When something else shows it too, it says that an attack can do more than you see.
 - **The last run is on good data,** so a file that a step writes from scratch ends up the way it was. What it added to a log stays in there, and so does a file that it only writes when something is wrong. The gremlin says which files those are and stays out of them. If you stop it halfway, that last run doesn't happen. Run the factory again then.
 - **Every attack starts with the same database, but not with the same files.** A step that remembers something in a file, such as the number of rows of the last time, takes that along to the next attack. Let it remember that in a table instead.
 - **Only raw data gets broken:** the tables that the steps with `from` bring in, and the ones that are only filled once, such as a fixed list of countries. The steps that fill them don't run themselves, and neither do the ones with `only: release`. So this doesn't show what your load does when a column disappears in the other system.
@@ -130,11 +158,11 @@ Good to know:
 3. **Swap.** Everything changes in one transaction. Whoever reads production sees all of the old version or all of the new one. A table that keeps its columns and rules stays where it is, and only the rows that differ go in and out, so nobody has to wait. The exception is a table with a foreign key, or one that a foreign key points at: whoever reads that, or anything else that has to make way, waits until its rows are in. A table with another shape is made next to the old one, and the two change places at the very end, which takes a moment.
 4. **Run what's left.** Steps with `only: release` run now, with production's own connection. If one fails, the release stays out. Gremlin says so and exits with 1.
 
-`--no-attacks` skips the attacks. They take five minutes at most, plus the one that it's working on then. `--full-refresh` starts with an empty database instead of a copy, so tables that collect rows start over.
+`--no-attacks` skips the attacks. They take five minutes at most, plus the one that it's working on then. `--full-refresh` starts with an empty database instead of a copy, so tables that collect rows start over. With dbt as one of the steps, it does what it does in dbt: incremental models start over, a seed can get other columns, and everything else goes on from what production has.
 
 **Only the difference between production and the rehearsal goes in.** Tables, views, functions and rows that your steps don't touch stay out of it.
 
-**Let your scheduler start `gremlin refresh --target prod`** instead of your own scripts. It runs the version that you confirmed last, not the files that you're editing, and only changes production when every step and every check is fine. Otherwise production keeps yesterday's tables, and the command exits with 1. If your scripts still run by themselves as well, they overwrite the release with whatever version they are.
+**Let your scheduler start `gremlin refresh --target prod`** instead of your own scripts. It runs the version that you confirmed last, not the files that you're editing, and only changes production when every step and every check is fine. Otherwise production keeps yesterday's tables, and the command exits with 1. If your scripts still run by themselves as well, they overwrite the release with whatever version they are. With dbt as one of the steps, the scheduler also has to know where dbt is, and a refresh stops when dbt would now make or read other tables than you confirmed. [With dbt alone](postgres.md#releases) that's the same, and that guide says more about it.
 
 ### What it needs
 
@@ -162,7 +190,7 @@ It doesn't take back what a step with `only: release` did, a schema, type or fun
 - **Rights that your steps give or take away go along,** such as `GRANT SELECT`. Only when the Postgres in `build_on` doesn't know who someone is, Gremlin can't see that they lost something. `ALTER DEFAULT PRIVILEGES` doesn't go along. Tables that are made again keep the rights that people have in production. When a new table can't be read by someone who can read everything around it, Gremlin says so.
 - **Comments on tables, views, columns and functions go along,** also when nothing else about them changes. A comment on a schema that's already there, a key or an index doesn't.
 - **Files that your steps write,** such as a list of what was loaded, are written in a copy of the project. They get to the project itself when the release goes out. Hidden files and `.env` aren't copied: there, your steps work with the real ones. The same goes for files over 50 MB, and for what comes after the first gigabyte or 20,000 files, unless the disk can copy those in an instant, as Btrfs and XFS do. If a step writes in the real one, Gremlin says so. If it throws one away, that only happens when the release goes out. A folder with more than 200,000 files is always the real one, and Gremlin says that too. A file that your steps write is no part of a version, also when there's code in it.
-- **What belongs to a version** is every file that git knows and code that it doesn't know yet, or without git all the code. Gremlin keeps that for every deploy, without `.env`.
+- **What belongs to a version** is every file that git knows and code that it doesn't know yet, or without git all the code. Gremlin keeps that for every deploy, without `.env`. With dbt as one of the steps, everything that dbt reads belongs to it as well, such as the packages that you installed, but never `profiles.yml`.
 - **A table that gets a new time in every row,** such as `_loaded_at`, changes as a whole every day. That takes longer, and the last three versions of all its rows stay in production for an undo.
 - **A materialized view of someone else** on a table that gets another shape is made again, with the rows that its query gives then. Gremlin says so before you confirm.
 - **Keys and indexes can keep their old name.** When only the name is different, the table stays as it is.
@@ -172,7 +200,7 @@ It doesn't take back what a step with `only: release` did, a schema, type or fun
 
 ## How Gremlin knows what a step does
 
-You don't have to list the tables. Before and after every step, Gremlin asks Postgres which tables were written and which were read. When a step reads several tables and writes several, the SQL in your code says which one went where. If that doesn't say it either, Gremlin draws a belt from everything that the step read, instead of hiding one.
+You don't have to list the tables. Before and after every step, Gremlin asks Postgres which tables were written and which were read. When a step reads several tables and writes several, the SQL in your code says which one went where. For dbt, its own project says that. If that doesn't say it either, Gremlin draws a belt from everything that the step read, instead of hiding one.
 
 There are some exceptions, because not everything that a step reads goes into what it writes:
 
@@ -200,7 +228,7 @@ For one step, it looks at no more than 2,000 files with code and 400 others. In 
 
 ## Your databases stay the way they are
 
-While a step runs, the setting in `database` leads to Gremlin's own database. The settings in `targets` and `build_on` lead nowhere. So does every other setting that looks like the way to a Postgres, unless the step `uses` it. The settings that Postgres' own programs use (`PGHOST` and so on) also lead to Gremlin's database.
+While a step runs, the setting in `database` leads to Gremlin's own database. The settings in `targets` and `build_on` lead nowhere. So does every other setting that looks like the way to a Postgres, unless the step `uses` it. With dbt as one of the steps, that goes for the settings that `profiles.yml` takes a server or a password from as well. The settings that Postgres' own programs use (`PGHOST` and so on) also lead to Gremlin's database.
 
 Gremlin itself never connects to the system behind `from`. Only your own load step does that, with the login that you give it. One that can only read is best.
 
@@ -209,6 +237,7 @@ It only connects to a target for a release. The rehearsal reads production in a 
 **What it can't stop:**
 
 - **A connection from somewhere else,** such as one that's written into the code, in a file of its own, or in the settings of a container. The step would really work in that database. Let every connection come from a setting before you use Gremlin.
+- **dbt, when your code tells it where `profiles.yml` is** in a way that Gremlin can't read, such as with a name that it puts together, and Gremlin doesn't see either that it starts dbt. Then dbt works in the database that's in that file. The same goes for a dbt that doesn't get the settings of the step, such as one in a container. Any other one only finds a `profiles.yml` that Gremlin looked at, or none, and then the step fails and says why. A step with `dbt` never works in another database.
 - **A connection in the database itself.** If your code makes a foreign server, or uses `dblink` with an address in it, that leads to wherever it says.
 - **Another way to read `.env`.** Gremlin refuses code that lets that file win from the settings it's given, such as `load_dotenv(override=True)` or `source .env`, when there's a way to a Postgres in there. The same goes for code that it can't read, or that's bigger than 4 MB. It knows the usual ways, not every possible one. It doesn't look for this in SQL, which has to start another program to do that, such as with `\!` in `psql`.
 - **A connection in parts** that `gremlin.yml` doesn't mention, such as `CRM_HOST` and `CRM_NAME`. Nothing says that those belong to a Postgres. If one of them is a target, put it in `targets`.
@@ -231,5 +260,6 @@ Your raw data ends up in the Postgres in `build_on`, and for a release so does p
 
 - Run two steps at the same time, or start a refresh by itself every day. Let cron or a systemd timer do that.
 - Release to another kind of database than Postgres.
+- Work with more than one dbt project in a pipeline, or bring in raw data for dbt that none of the steps loads.
 
 It was tested on Linux with Postgres 17, with production on Postgres 16 as well, and with made-up data in place of a SQL Server. With two tables of five million rows, a refresh in which one of them changed as a whole took about two minutes on a laptop, 15 seconds of that for the steps. Someone who kept reading from two of the tables that changed as a whole never waited longer than 50 milliseconds, including the time to connect. Nobody has tried it yet with a real SQL Server, on a Mac or with larger tables than that.

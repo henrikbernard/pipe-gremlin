@@ -646,6 +646,20 @@ impl Thing {
 /// Everything in a database that someone could read from.
 pub type Catalog = BTreeMap<Name, Thing>;
 
+/// These, and every view that shows something of them. One with rows of its own only changes when it's written.
+pub fn with_views(names: &BTreeSet<Name>, catalog: &Catalog) -> BTreeSet<Name> {
+    let mut all = names.clone();
+    loop {
+        let more = catalog.iter().filter(|(_, thing)| !thing.has_rows());
+        let more = more.filter(|(name, thing)| !all.contains(*name) && !thing.reads.is_disjoint(&all));
+        let more: Vec<Name> = more.map(|(name, _)| name.clone()).collect();
+        if more.is_empty() {
+            return all;
+        }
+        all.extend(more);
+    }
+}
+
 impl Name {
     fn of(row: &postgres::Row, at: usize) -> Result<Self> {
         Ok(Self { schema: row.try_get(at).map_err(refused)?, name: row.try_get(at + 1).map_err(refused)? })

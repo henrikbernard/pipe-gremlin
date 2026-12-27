@@ -3,8 +3,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs,
-    path::{Path, PathBuf},
+    fs::{self, File},
+    io::Read,
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         mpsc::{self, Sender},
@@ -21,13 +22,16 @@ use crate::{
     blueprint::{Blueprint, Link, PLAIN, make_all, pour},
     floor::{CheckState, CheckStatus, Shift, Shifts, Status},
     jinja::{Relation, asked, quote_ident},
-    pipeline::{Settings, table_id},
+    lineage::{Said, has_name},
+    pipeline::{Settings, Step, table_id},
     postgres::{self as pg, Address, Name, refused, try_all},
     process::{self, Output, Surroundings},
-    project::{Check, Kind, Maker, Node, Profile, Project, Site, blank, hash},
+    project::{Check, Kind, Maker, Node, Profile, Project, Site, blank, hash, profile_file},
     runner::database_name,
     warehouse::{Column, own_folder},
 };
+
+pub mod stray;
 
 /// The setting with a Postgres where Gremlin may make databases.
 pub const BUILD_ON: &str = "GREMLIN_DB";
@@ -41,7 +45,7 @@ pub const DATABASE: &str = "GREMLIN_DBT_DATABASE";
 pub const USER: &str = "GREMLIN_DBT_USER";
 pub const PASSWORD: &str = "DBT_ENV_SECRET_GREMLIN_PASSWORD";
 
-/// What the two steps are called: the one that copies the raw data, and the one that builds.
+/// What the two steps of a dbt project by itself are called: the one that copies the raw data, and the one that builds.
 pub const SOURCES: &str = "sources";
 pub const BUILD: &str = "dbt";
 
@@ -51,6 +55,10 @@ const PATIENCE: Duration = Duration::from_secs(600);
 const LAST_LINES: usize = 30;
 /// A command that's longer than this goes in a file. Linux takes 128 kB at most.
 const LONGEST: usize = 100_000;
+/// Nobody writes a model that's longer than this.
+const LARGEST: u64 = 4 << 20;
+/// What people see between two attempts.
+const AGAIN: &str = "That isn't in there any more, so now dbt reads the whole project again.";
 
 /// The last lines of what dbt said, without the ones where Python lists its own code. Those stay in the output.
 fn last_words(said: String) -> String {
@@ -63,27 +71,103 @@ fn last_words(said: String) -> String {
     lines[lines.len().saturating_sub(LAST_LINES)..].join("\n")
 }
 
+/// Whether dbt complains about something that a file doesn't have any more. It remembers what it read before and only looks at what's new,
+/// and it can get that wrong when two files change at once. Then it says so every time, until it reads everything again.
+fn is_over(said: &str, files: &Path) -> bool {
+    // Such as: Model 'model.shop.sales' (models/sales.sql) depends on a node named 'orders' which was not found.
+    let parts = |line: &str| {
+        let (thing, needs) = line.split_once(") depends on ")?;
+        let name = needs.split_once(" named '")?.1.split('\'').next()?;
+        Some((PathBuf::from(thing.rsplit_once(" (")?.1), name.to_string()))
+    };
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    let has = |text: &str, name: &str| {
+        text.match_indices(name).any(|(at, _)| !text[..at].ends_with(is_part) && !text[at + name.len()..].starts_with(is_part))
+    };
+    // A source has two names, and the file has them apart from each other.
+    let has = |text: &str, names: &str| names.split('.').all(|name| has(text, name));
+    // Someone else can have a say in what dbt tells, so this only looks at what can really be a file of the project.
+    let is_own = |file: &PathBuf| file.components().all(|part| matches!(part, Component::Normal(_)));
+    let read = |file: &Path| {
+        let mut text = Vec::new();
+        File::open(file).ok()?.take(LARGEST).read_to_end(&mut text).ok()?;
+        Some(String::from_utf8_lossy(&text).into_owned())
+    };
+    let all = said.lines().filter_map(parts).filter(|(file, _)| is_own(file)).map(|(file, name)| (files.join(file), name));
+    all.into_iter().any(|(file, name)| !file.is_file() || read(&file).is_some_and(|text| !has(&text, &name)))
+}
+
 /// Whether this is a dbt project on Postgres.
 pub fn is_here(root: &Path) -> bool {
     root.join("dbt_project.yml").is_file() && Project::profile(&Site::workshop(root)).is_ok_and(|profile| profile.engine == "postgres")
+}
+
+/// The folder where dbt looks for profiles.yml first. That's where it starts, and people start it in either of these.
+pub fn near(root: &Path, folder: &Path) -> PathBuf {
+    let own = root.join(folder);
+    if !own.join("profiles.yml").is_file() && root.join("profiles.yml").is_file() { root.into() } else { own }
 }
 
 /// Where dbt works: which version of the project it reads, for which target, and where everything goes that it makes.
 #[derive(Clone, Debug)]
 pub struct Seat {
     pub site: Site,
+    /// The folder that dbt starts in. The program itself can be somewhere in there.
+    pub root: PathBuf,
+    /// Where the dbt project is, seen from the whole pipeline. Empty when that's the same folder.
+    pub place: PathBuf,
     /// For everything that dbt writes, and for the profile that it gets from Gremlin.
     pub folder: PathBuf,
     /// The database that Gremlin makes for it.
     pub database: String,
+    /// What the step is called where dbt does its work.
+    pub step: String,
+    /// Whether the dbt project is the whole pipeline, so Gremlin brings in the raw data. In gremlin.yml, other steps do that.
+    pub alone: bool,
 }
 
 impl Seat {
     /// The files as they are now, in the database that someone builds in every day.
     pub fn workshop(root: &Path) -> Result<Self> {
         let database = database_name(root, &Project::name(root)?);
-        Ok(Self { site: Site::workshop(root), folder: own_folder(root)?.join("dbt"), database })
+        Ok(Self::alone(Site::workshop(root), own_folder(root)?.join("dbt"), database))
     }
+
+    /// A dbt project by itself.
+    pub fn alone(site: Site, folder: PathBuf, database: String) -> Self {
+        Self { root: site.root.clone(), site, place: PathBuf::new(), folder, database, step: BUILD.into(), alone: true }
+    }
+
+    /// One step of the pipeline in `root`. `files` has the version of it that this is about.
+    pub fn of_step(step: &Step, root: &Path, files: &Path, folder: PathBuf, database: String) -> Self {
+        let site = Site { files: files.join(&step.folder), target: step.target.clone(), ..Site::workshop(&near(root, &step.folder)) };
+        Self { site, root: root.into(), place: step.folder.clone(), folder, database, step: step.name.clone(), alone: false }
+    }
+
+    /// A file of the dbt project, seen from the whole pipeline.
+    fn seen(&self, file: String) -> String {
+        self.place.join(file).to_string_lossy().into_owned()
+    }
+
+    /// Says what's wrong when dbt can't go to a Postgres from here.
+    fn on_postgres(&self, profile: &Profile) -> Result<()> {
+        let Profile { name, target, engine, .. } = profile;
+        let step = &self.step;
+        match engine.as_str() {
+            "postgres" => Ok(()),
+            "" if profile_file(&self.site.root).is_none() => bail!(
+                "The step {step} needs a profiles.yml, because that says which schema dbt builds in. Put it next to dbt_project.yml, or in ~/.dbt."
+            ),
+            "" => bail!("The step {step} needs a profile called '{name}' in profiles.yml, on Postgres"),
+            _ => bail!("The step {step} has to build on Postgres, and '{target}' in profiles.yml is on {engine}"),
+        }
+    }
+}
+
+/// The command that a step stands for when dbt does the work, for people to read.
+pub fn run(place: &Path) -> String {
+    let more = if place == Path::new("") { String::new() } else { format!(" --project-dir {}", place.display()) };
+    format!("dbt build{more}")
 }
 
 /// The project the way dbt read it the last time.
@@ -93,8 +177,8 @@ pub struct Dbt {
     program: String,
     pub seat: Seat,
     pub profile: Profile,
-    /// The database with the raw data.
-    origin: Address,
+    /// The database with the raw data. None when other steps bring that in.
+    origin: Option<Address>,
     /// Where dbt looks for packages, seen from the project.
     packages: PathBuf,
     pub manifest: Arc<Manifest>,
@@ -122,10 +206,14 @@ pub struct Manifest {
     children: BTreeMap<String, Vec<String>>,
     /// The raw tables that the project also makes itself.
     shared: Vec<(String, Name)>,
+    /// The raw tables that nothing in the project uses.
+    pub unused: BTreeSet<String>,
     /// What the project calls its raw tables: the source, and the table in it.
     pub sources: BTreeMap<String, (String, String)>,
     /// The folder for tests that someone writes in SQL.
     pub tests: String,
+    /// Every table that a machine names by itself, in small letters.
+    pub names: BTreeMap<String, BTreeSet<String>>,
     /// Which dbt wrote this.
     pub written_by: String,
     pub notices: Vec<String>,
@@ -253,6 +341,11 @@ impl Report {
         report
     }
 
+    /// Whether this got made, as far as dbt had anything to do with it.
+    pub fn is_fine(&self, id: &str) -> bool {
+        self.machines.get(id).is_none_or(|fate| fate.status == Status::Built)
+    }
+
     fn is_bad(&self, id: &str) -> bool {
         let stops = |((node, _), check): (&(String, String), &CheckState)| node == id && check.stops;
         self.machines.get(id).is_some_and(|fate| fate.status == Status::Error) || self.checks.iter().any(stops)
@@ -297,10 +390,11 @@ fn hear(line: &str, news: Option<&Sender<Outcome>>) -> Option<String> {
     let status = if skips { Some("skipped") } else { about["node_status"].as_str().filter(|status| *status != "None") };
     if let (Some(news), Some(id), Some(status)) = (news, about["unique_id"].as_str(), status) {
         let execution_time = data["execution_time"].as_f64().unwrap_or_default();
-        // Such as SELECT 5000, or INSERT 50 for a seed. An incremental table has more than that.
+        // Such as SELECT 5000, or INSERT 50 for a seed and CREATE 50 for one from scratch. An incremental table has more than that.
         let answer = data["result_message"].as_str().or(data["status"].as_str()).and_then(|answer| answer.split_once(' '));
         let whole = matches!(about["materialized"].as_str(), Some("table" | "seed"));
-        let rows = answer.filter(|(what, _)| whole && matches!(*what, "SELECT" | "INSERT")).and_then(|(_, rows)| rows.parse().ok());
+        let rows =
+            answer.filter(|(what, _)| whole && matches!(*what, "SELECT" | "INSERT" | "CREATE")).and_then(|(_, rows)| rows.parse().ok());
         let _ = news.send(Outcome {
             rows,
             unique_id: id.into(),
@@ -317,7 +411,13 @@ fn hear(line: &str, news: Option<&Sender<Outcome>>) -> Option<String> {
 impl Dbt {
     /// Finds out where everything is. It hasn't been read yet then.
     pub fn new(seat: Seat, settings: &Settings) -> Result<Self> {
-        let (profile, origin) = (Project::profile_with(&seat.site, settings)?, Project::postgres(&seat.site, settings)?);
+        let profile = Project::profile_with(&seat.site, settings)?;
+        let origin = if seat.alone {
+            Some(Project::postgres(&seat.site, settings)?)
+        } else {
+            seat.on_postgres(&profile)?;
+            None
+        };
         // dbt starts as soon as someone opens the project, so the project itself can't decide which program that is.
         if settings.only_in_file(PROGRAM) {
             bail!(
@@ -338,7 +438,7 @@ impl Dbt {
 
     /// Who to be in the database with the raw data, if that's someone else than who logs in.
     pub fn role(&self) -> Option<&str> {
-        self.origin.role()
+        self.origin.as_ref()?.role()
     }
 
     /// The folder where someone installs packages.
@@ -346,16 +446,18 @@ impl Dbt {
         self.seat.site.files.join(&self.packages)
     }
 
-    /// Where the raw data comes from, to show to people.
+    /// Where the raw data comes from, to show to people. Empty when other steps bring it in.
     pub fn origin(&self) -> String {
-        format!("{} ({})", self.origin.setting("dbname").unwrap_or_default(), self.profile.target)
+        let Some(origin) = &self.origin else { return String::new() };
+        format!("{} ({})", origin.setting("dbname").unwrap_or_default(), self.profile.target)
     }
 
     /// Something else for every place that the raw data can come from, and for everyone who can look at it there.
     pub fn origin_print(&self) -> String {
-        let user = self.origin.setting("user").unwrap_or_default();
-        let database = self.origin.setting("dbname").unwrap_or_default();
-        hash(&[&self.origin.host(), self.origin.port(), database, user, self.origin.role().unwrap_or_default()])
+        let Some(origin) = &self.origin else { return String::new() };
+        let user = origin.setting("user").unwrap_or_default();
+        let database = origin.setting("dbname").unwrap_or_default();
+        hash(&[&origin.host(), origin.port(), database, user, origin.role().unwrap_or_default()])
     }
 
     /// Where dbt writes what it does in this database.
@@ -365,7 +467,7 @@ impl Dbt {
 
     /// Something that changes when a file or a setting does. It looks at when files were saved, because there can be many.
     fn print(&self, settings: &Settings, around: &Surroundings) -> Result<String> {
-        let own = [&self.program, &self.seat.database, &self.origin(), &self.origin_print()].map(String::clone);
+        let own = [&self.program, &self.seat.database, &self.seat.step, &self.origin(), &self.origin_print()].map(String::clone);
         let mut parts: Vec<String> = own.into_iter().chain([format!("{:?}", self.profile), format!("{around:?}")]).collect();
         // The packages themselves only change when someone installs them again.
         for path in Project::read_by_dbt(&self.seat.site.files, settings)?.into_iter().chain([self.packages.clone()]) {
@@ -393,27 +495,48 @@ impl Dbt {
         // Only what this dbt writes itself says which one it is. Whatever was there before doesn't.
         let _ = fs::remove_file(shelf.join("manifest.json"));
         self.write_profile()?;
-        let (output, shifts) = (Output::default(), Shifts::default());
-        output.listen(Box::new(|line| hear(line, None)));
-        let shift = shifts.start(false)?;
-        let (command, place) = (self.command("parse", database, ""), &self.seat.site.root);
-        let ending = process::run(&command, place, &told(harmless(around)), &output, &shift, Some(PATIENCE))?;
-        output.close();
-        if let Some(ending) = ending {
-            let said = last_words(output.end(10 * LAST_LINES));
+        let parse = || {
+            let (output, shifts) = (Output::default(), Shifts::default());
+            output.listen(Box::new(|line| hear(line, None)));
+            let shift = shifts.start(false)?;
+            let (command, place) = (self.command("parse", database, ""), &self.seat.root);
+            let ending = process::run(&command, place, &told(harmless(around)), &output, &shift, Some(PATIENCE))?;
+            output.close();
+            anyhow::Ok(ending.map(|ending| (ending, last_words(output.end(10 * LAST_LINES)))))
+        };
+        let mut wrong = parse()?;
+        if wrong.as_ref().is_some_and(|(_, said)| self.is_stuck(database, said)) {
+            wrong = parse()?;
+        }
+        if let Some((ending, said)) = wrong {
             if ending.ends_with("code 127.") {
                 bail!("{}", self.no_program());
             }
-            bail!("dbt can't read this project.\n{said}\n{ending}");
+            // Such as a ref to a seed that a script still has to write.
+            let hint = match !self.seat.alone && said.contains("which was not found") {
+                true => {
+                    "\nGremlin lets dbt read the project before the first step runs. If a step still has to write what's missing, put one in \
+                     the project to begin with."
+                }
+                false => "",
+            };
+            bail!("dbt can't read this project.\n{said}\n{ending}{hint}");
         }
         self.manifest = Arc::new(self.look(database, around)?);
         Ok(self)
     }
 
+    /// Whether another attempt helps, because dbt only stopped at something that it remembers wrong. By then it remembers nothing.
+    fn is_stuck(&self, database: &str, said: &str) -> bool {
+        is_over(said, &self.seat.site.files) && fs::remove_file(self.shelf(database).join("partial_parse.msgpack")).is_ok()
+    }
+
     fn no_program(&self) -> String {
-        let near = [".venv/bin/dbt", "venv/bin/dbt"].into_iter().find(|path| self.seat.site.root.join(path).is_file());
-        let hint = match near {
-            Some(path) => format!("There's one in this project. To use it, set {PROGRAM}={path}, or activate that environment first."),
+        let near = [".venv/bin/dbt", "venv/bin/dbt"].into_iter().flat_map(|path| [path.into(), self.seat.place.join(path)]);
+        let hint = match near.into_iter().find(|path| self.seat.root.join(path).is_file()) {
+            Some(path) => {
+                format!("There's one in this project. To use it, set {PROGRAM}={}, or activate that environment first.", path.display())
+            }
             None => format!(
                 "Gremlin runs your own dbt for a project on Postgres. Install it with \"pip install dbt-core dbt-postgres\", or say in the terminal how to \
                  start it, such as {PROGRAM}=\"uv run dbt\"."
@@ -441,8 +564,8 @@ impl Dbt {
         let files = &self.seat.site.files;
         let vars = Project::vars(files)? + &self.profile.target;
         let setting = |name: &str| around.get(name).cloned().unwrap_or_else(|| std::env::var(name).ok());
-        let mut manifest = Manifest::read(&json, (database, &shelf), &vars, &self.profile.target, &setting);
-        (manifest.tests, manifest.written_by) = (Project::tests(files)?, written_by);
+        let mut manifest = Manifest::read(&json, &self.seat, (database, &shelf), &vars, &self.profile, &setting);
+        (manifest.tests, manifest.written_by) = (self.seat.seen(Project::tests(files)?), written_by);
         let place = self.origin_print();
         manifest
             .nodes
@@ -531,28 +654,36 @@ impl Dbt {
     ) -> Result<Vec<Outcome>> {
         let command = self.build(database, order)?;
         let around = told(around);
-        let (send, receive) = mpsc::channel();
-        output.listen(Box::new(move |line| hear(line, Some(&send))));
-        let (ending, heard) = std::thread::scope(|scope| {
-            let hearing = scope.spawn(|| {
-                let mut heard: BTreeMap<String, Outcome> = BTreeMap::new();
-                for news in receive {
-                    tell(&news);
-                    heard.insert(news.unique_id.clone(), news);
-                }
-                heard
-            });
-            // The program itself can be somewhere in the project, so it always starts there.
-            let ending = process::run(&command, &self.seat.site.root, &around, output, shift, limit);
-            // Without this, it would go on listening forever.
-            output.close();
-            (ending, hearing.join().unwrap_or_default())
-        });
-        let ending = ending?;
+        let attempt = || {
+            let (send, receive) = mpsc::channel();
+            output.listen(Box::new(move |line| hear(line, Some(&send))));
+            std::thread::scope(|scope| {
+                let hearing = scope.spawn(|| {
+                    let mut heard: BTreeMap<String, Outcome> = BTreeMap::new();
+                    for news in receive {
+                        tell(&news);
+                        heard.insert(news.unique_id.clone(), news);
+                    }
+                    heard
+                });
+                // The program itself can be somewhere in the project, so it always starts there.
+                let ending = process::run(&command, &self.seat.root, &around, output, shift, limit);
+                // Without this, it would go on listening forever.
+                output.close();
+                anyhow::Ok((ending?, hearing.join().unwrap_or_default()))
+            })
+        };
+        let last = || last_words(output.end(10 * LAST_LINES).rsplit(AGAIN).next().unwrap_or_default().trim_start().into());
+        let (mut ending, mut heard) = attempt()?;
+        let never_began = ending.is_some() && heard.is_empty() && self.outcomes(database).is_none() && !shift.cancelled();
+        if never_began && self.is_stuck(database, &last()) {
+            output.say(AGAIN);
+            (ending, heard) = attempt()?;
+        }
         let shows = |outcome: &Outcome| outcome.is_bad() && self.manifest.places.contains_key(&outcome.unique_id);
         let Some(mut outcomes) = self.outcomes(database).filter(|_| !shift.cancelled()) else {
             let ending = ending.unwrap_or_else(|| "It never said what came of it.".into());
-            let why = format!("{}\n{ending}", last_words(output.end(10 * LAST_LINES)));
+            let why = format!("{}\n{ending}", last());
             // Something can go wrong in dbt itself after something else did. Then what it said meanwhile is all there is.
             if shift.cancelled() || !heard.values().any(shows) {
                 bail!(why);
@@ -567,7 +698,7 @@ impl Dbt {
         };
         // Something can also go wrong in a part that has no place here. Then the end is all that says so.
         if let Some(ending) = ending.filter(|_| !outcomes.iter().chain(heard.values()).any(shows)) {
-            bail!("{}\n{ending}", last_words(output.end(10 * LAST_LINES)));
+            bail!("{}\n{ending}", last());
         }
         // An older dbt only talks about hooks while it's working.
         let hooks = heard.into_values().filter(|news| news.unique_id.starts_with("operation."));
@@ -610,9 +741,10 @@ impl Dbt {
             return Ok(BTreeMap::new());
         }
         let place = self.origin();
-        let mut from = self.origin.connect(None).with_context(|| format!("Can't get into {place} for the raw data"))?;
+        let origin = self.origin.as_ref().context("Other steps bring in the raw data here")?;
+        let mut from = origin.connect(None).with_context(|| format!("Can't get into {place} for the raw data"))?;
         let mut into = server.connect(Some(database))?;
-        shift.on_stop(vec![pg::halt(&self.origin, std::slice::from_ref(&from)), pg::halt(server, std::slice::from_ref(&into))]);
+        shift.on_stop(vec![pg::halt(origin, std::slice::from_ref(&from)), pg::halt(server, std::slice::from_ref(&into))]);
         let result = self.copy(&mut from, &mut into, output, shift);
         shift.on_stop(Vec::new());
         result
@@ -778,13 +910,16 @@ fn accept(about: &Json, target: &str) -> Result<String> {
 struct Macros<'a> {
     all: &'a Json,
     known: HashMap<String, String>,
+    /// Every table that the code of a macro names.
+    names: HashMap<String, BTreeSet<String>>,
     /// What a setting is, in the terminal or in .env.
     setting: &'a dyn Fn(&str) -> Option<String>,
 }
 
 impl Macros<'_> {
-    /// The ones that come with dbt itself don't count. It only finds out about most of those while it's working.
-    fn of(&mut self, node: &Json) -> String {
+    /// Every macro that something uses, one way or another. The ones that come with dbt itself don't count. It only finds out about most
+    /// of those while it's working.
+    fn used(&self, node: &Json) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut queue: Vec<String> = strings(&node["depends_on"]["macros"]);
         if !node["test_metadata"].is_null() {
@@ -798,6 +933,12 @@ impl Macros<'_> {
         let own = |id: &String| !id.starts_with("macro.dbt.") && !id.starts_with("macro.dbt_postgres.");
         let mut all: Vec<String> = seen.into_iter().filter(own).collect();
         all.sort();
+        all
+    }
+
+    /// Something else as soon as one of those does something else.
+    fn of(&mut self, node: &Json) -> String {
+        let all = self.used(node);
         let macros = self.all;
         let setting = self.setting;
         let code = |id: &String| {
@@ -807,6 +948,23 @@ impl Macros<'_> {
         let prints: Vec<String> = all.iter().map(|id| self.known.entry(id.clone()).or_insert_with(|| code(id)).clone()).collect();
         hash(&prints.iter().map(String::as_str).collect::<Vec<_>>())
     }
+
+    /// Every table that a machine names together with its schema, also in a macro. Some of that never gets into the SQL that dbt runs,
+    /// such as where a model looks up a number.
+    fn names(&mut self, node: &Json, schema: &str) -> BTreeSet<String> {
+        let all = self.all;
+        let names = |code: &Json| {
+            let mut found = BTreeSet::new();
+            names_in(&without_comments(code.as_str().unwrap_or_default()), schema, &mut found);
+            found
+        };
+        let mut found = names(&node["raw_code"]);
+        for id in self.used(node) {
+            let code = &all[&id]["macro_sql"];
+            found.extend(self.names.entry(id).or_insert_with(|| names(code)).iter().cloned());
+        }
+        found
+    }
 }
 
 /// What the settings are that this code asks for, one way or another. dbt only fills those in while it's working.
@@ -814,11 +972,53 @@ fn settings_in(code: &str, setting: &dyn Fn(&str) -> Option<String>) -> String {
     asked(code).iter().map(|name| format!("{name} {:?}\n", setting(name))).collect()
 }
 
+/// Every table that some code names together with its schema, in small letters. `schema` is the one of the target.
+pub fn names_in(text: &str, schema: &str, found: &mut BTreeSet<String>) {
+    let text = text.to_lowercase().replace('"', "");
+    let (mut plain, mut rest) = (String::with_capacity(text.len()), text.as_str());
+    while let Some((before, after)) = rest.split_once("{{") {
+        let (inside, after) = after.split_once("}}").unwrap_or((after, ""));
+        plain.push_str(before);
+        match inside.trim_matches(['-', ' ', '\n', '\t']) {
+            "target.schema" | "schema" => plain.push_str(&schema.to_lowercase()),
+            // There can be a name in here as well.
+            _ => plain.extend([" ", inside, " "]),
+        }
+        rest = after;
+    }
+    plain.push_str(rest);
+    for word in plain.split(|c: char| !(c.is_alphanumeric() || "_$.".contains(c))) {
+        let parts: Vec<&str> = word.split('.').collect();
+        found.extend(parts.windows(2).filter(|two| two.iter().all(|part| !part.is_empty())).map(|two| two.join(".")));
+    }
+}
+
+/// Whether this table is one of those.
+pub fn is_in(names: &BTreeSet<String>, table: &Name) -> bool {
+    names.contains(&format!("{}.{}", table.schema, table.name).to_lowercase())
+}
+
+/// The code without what's only there to read.
+fn without_comments(code: &str) -> String {
+    let (mut left, mut rest) = (String::with_capacity(code.len()), code);
+    // What's in quotes is no comment, whatever it looks like.
+    let ends = [("{#", "#}"), ("/*", "*/"), ("--", "\n"), ("'", "'"), ("\"", "\"")];
+    while let Some((at, (start, end))) = ends.iter().filter_map(|pair| Some((rest.find(pair.0)?, pair))).min() {
+        let from = at + start.len();
+        let to = rest[from..].find(end).map_or(rest.len(), |length| from + length + end.len());
+        // The end of a line still keeps two words apart.
+        left.extend(if start == end { [&rest[..to], ""] } else { [&rest[..at], " "] });
+        rest = &rest[to..];
+    }
+    left + rest
+}
+
 /// Everything that dbt gets to know about where it is. Nothing else counts, so it doesn't read .env once more by itself.
 fn told(mut around: Surroundings) -> Surroundings {
     around.insert("PYTHON_DOTENV_DISABLED".into(), Some("1".into()));
-    // These would let it look for tables in another place than the one that it builds in.
-    around.extend(["DBT_DEFER", "DBT_FAVOR_STATE", "DBT_STATE", "DBT_DEFER_STATE"].map(|name| (name.to_string(), None)));
+    // These would let it look for tables in another place than the one that it builds in. New versions have another name for each of them.
+    let names = ["DEFER", "FAVOR_STATE", "STATE", "DEFER_STATE"];
+    around.extend(names.iter().flat_map(|name| [format!("DBT_{name}"), format!("DBT_ENGINE_{name}")]).map(|name| (name, None)));
     around
 }
 
@@ -858,11 +1058,20 @@ fn sent(shelf: &Path, thing: &Json) -> Option<String> {
 }
 
 impl Manifest {
-    fn read(json: &Json, (database, shelf): (&str, &Path), vars: &str, target: &str, setting: &dyn Fn(&str) -> Option<String>) -> Self {
+    fn read(
+        json: &Json,
+        seat: &Seat,
+        (database, shelf): (&str, &Path),
+        vars: &str,
+        Profile { target, schema, .. }: &Profile,
+        setting: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
         let empty = Map::new();
+        let builds = || Maker { step: seat.step.clone(), run: run(&seat.place), takes: Vec::new(), old: Vec::new() };
+        let copies = || Maker { step: SOURCES.into(), run: format!("Gremlin copies this from the database of {target}"), ..builds() };
         let project = said(&json["metadata"]["project_name"]);
         let all = |key: &str| json[key].as_object().unwrap_or(&empty);
-        let mut macros = Macros { all: &json["macros"], known: HashMap::new(), setting };
+        let mut macros = Macros { all: &json["macros"], known: HashMap::new(), names: HashMap::new(), setting };
         let mut manifest = Self::default();
         // A test comes along with every table that it's about, so that's not in here.
         let kinds = ["model.", "seed.", "snapshot.", "function.", "exposure."];
@@ -898,6 +1107,8 @@ impl Manifest {
             let id = table.as_ref().map_or_else(|| unique.clone(), table_id);
             let short = said(&thing["name"]);
             let name = match kind {
+                // The step that makes it only knows the table.
+                Kind::Source if !seat.alone => table.as_ref().map(Name::to_string).unwrap_or_default(),
                 Kind::Source => format!("{}.{short}", said(&thing["source_name"])),
                 // Such as shop-on-run-end-0, for the first one of the package shop.
                 Kind::Step => {
@@ -939,9 +1150,12 @@ impl Manifest {
             let raw = said(&thing["raw_code"]);
             let config = thing["config"].to_string();
             let about = [said(&thing["checksum"]["checksum"]), thing["loader"].to_string(), macros.of(thing)];
+            let file = said(&thing["original_file_path"]);
+            // In a package, it's seen from there.
+            let file = if own { seat.seen(file) } else { file };
             let node = Node {
-                file: Some(said(&thing["original_file_path"])),
-                listed: (source && own).then(|| said(&thing["original_file_path"])),
+                listed: (source && own).then(|| file.clone()),
+                file: Some(file),
                 description: said(&thing["description"]),
                 tags: strings(&thing["tags"]),
                 columns: columns
@@ -963,14 +1177,15 @@ impl Manifest {
                 }),
                 error,
                 // What nothing uses stays where it is. That's only clear once everything is in the list.
-                makers: vec![Maker {
-                    step: if source { SOURCES.into() } else { BUILD.into() },
-                    run: if source { format!("Gremlin copies this from the database of {target}") } else { "dbt build".into() },
-                    takes: Vec::new(),
-                    old: Vec::new(),
-                }],
+                makers: match source {
+                    false => vec![builds()],
+                    true if seat.alone => vec![copies()],
+                    true => Vec::new(),
+                },
                 // That's only clear once the rows are there.
                 breakable: false,
+                // A seed gets its rows again every time, but never another column.
+                lasts: matches!(kind, Kind::Incremental | Kind::Seed) && !thing["config"]["full_refresh"].is_boolean(),
                 ..blank(id.clone(), name, kind)
             };
             places.insert(unique.clone(), Place::Machine(id.clone()));
@@ -980,6 +1195,7 @@ impl Manifest {
             }
             manifest.selectors.entry(id.clone()).or_default().extend(selector.map(|text| (unique.clone(), text)));
             parents.insert(id.clone(), strings(&thing["depends_on"]["nodes"]));
+            manifest.names.insert(id.clone(), macros.names(thing, schema));
             nodes.insert(id, node);
         }
 
@@ -1059,11 +1275,12 @@ impl Manifest {
                 // It isn't about any table, so there's no gate for it. It's a machine of its own, because it can still fail.
                 checks.push((unique.clone(), Place::Machine(unique.clone())));
                 loose.push(Node {
-                    file: Some(said(&test["original_file_path"])),
+                    file: Some(seat.seen(said(&test["original_file_path"]))),
                     description: said(&test["description"]),
+                    compiled: sent(shelf, test).unwrap_or_default(),
                     raw: said(&test["raw_code"]),
                     fingerprint: print,
-                    makers: vec![Maker { step: BUILD.into(), run: "dbt build".into(), takes: Vec::new(), old: Vec::new() }],
+                    makers: vec![builds()],
                     ..blank(unique.clone(), full, Kind::Step)
                 });
                 continue;
@@ -1106,11 +1323,14 @@ impl Manifest {
         manifest.nodes = order.iter().filter_map(|id| nodes.remove(id)).chain(loose).collect();
         let raw = manifest.nodes.iter_mut().filter(|node| node.kind == Kind::Source && node.error.is_none());
         let left: Vec<&mut Node> = raw.filter(|node| !used.contains(&node.id) && node.checks.is_empty()).collect();
-        if !left.is_empty() {
+        if seat.alone && !left.is_empty() {
             let names: Vec<&str> = left.iter().map(|node| node.name.as_str()).collect();
             manifest.notices.push(format!("Nothing uses {}, so Gremlin doesn't copy that.", names.join(", ")));
         }
-        left.into_iter().for_each(|node| node.makers.clear());
+        for node in left {
+            node.makers.clear();
+            manifest.unused.insert(node.id.clone());
+        }
         places.extend(checks);
         manifest.places = places;
         manifest
@@ -1163,6 +1383,37 @@ impl Manifest {
         list.collect::<Vec<_>>().join(" ")
     }
 
+    /// What goes into a machine besides what dbt knows about, because its SQL names a table without a source. By machine, and only for
+    /// these tables. That's what Postgres saw dbt read, and that other steps make.
+    pub fn unsaid(&self, read: &BTreeSet<&Name>) -> BTreeMap<String, Vec<String>> {
+        let nodes: HashMap<&str, &Node> = self.nodes.iter().map(|node| (node.id.as_str(), node)).collect();
+        // The SQL of an ephemeral model is a part of what uses it, and that has its own belt already.
+        let knows = |node: &Node, id: &String| {
+            let mut left = vec![node];
+            while let Some(node) = left.pop() {
+                if node.parents.contains(id) {
+                    return true;
+                }
+                let inside = node.parents.iter().filter_map(|parent| nodes.get(parent.as_str()));
+                left.extend(inside.filter(|parent| parent.kind == Kind::Ephemeral));
+            }
+            false
+        };
+        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for node in self.nodes.iter().filter(|node| node.kind != Kind::Source) {
+            // Until dbt has run a hook, there's only what someone wrote.
+            let sql = if node.compiled.is_empty() && node.kind == Kind::Step { &node.raw } else { &node.compiled };
+            let mut said: Option<Said> = None;
+            for name in read.iter().filter(|name| has_name(sql, &name.name)) {
+                let id = table_id(name);
+                if !knows(node, &id) && said.get_or_insert_with(|| Said::of(sql)).takes(name) {
+                    found.entry(node.id.clone()).or_default().push(id);
+                }
+            }
+        }
+        found
+    }
+
     /// Every table and view that dbt makes.
     pub fn own(&self) -> BTreeSet<Name> {
         let own = self.nodes.iter().filter(|node| node.kind != Kind::Source);
@@ -1173,7 +1424,7 @@ impl Manifest {
     pub fn leads(&self) -> Vec<(String, String)> {
         let nodes: HashMap<&str, &Node> = self.nodes.iter().map(|node| (node.id.as_str(), node)).collect();
         let table = |id: &str| {
-            let node = nodes.get(id).filter(|node| !node.makers.is_empty())?;
+            let node = nodes.get(id).filter(|_| !self.unused.contains(id))?;
             node.relation.as_ref().map(|at| Name::new(&at.schema, &at.name).to_string())
         };
         let leads = self.places.iter().filter_map(|(unique, place)| {
@@ -1191,7 +1442,7 @@ impl Manifest {
 
     /// The raw tables that something is made from, or that dbt checks.
     pub fn raw(&self) -> Vec<(String, Name)> {
-        let sources = self.nodes.iter().filter(|node| node.kind == Kind::Source && node.error.is_none() && !node.makers.is_empty());
+        let sources = self.nodes.iter().filter(|node| node.kind == Kind::Source && node.error.is_none() && !self.unused.contains(&node.id));
         sources.filter_map(|node| Some((node.id.clone(), node.relation.as_ref().map(|at| Name::new(&at.schema, &at.name))?))).collect()
     }
 }
@@ -1234,16 +1485,36 @@ mod tests {
         manifest
     }
 
+    fn thing(name: &str, kind: &str, how: &str, from: &[&str]) -> Json {
+        json!({
+            "resource_type": kind, "package_name": "shop", "source_name": "raw", "name": name, "identifier": name, "alias": name, "schema": "main",
+            "fqn": ["shop", name], "raw_code": name, "config": {"materialized": how}, "depends_on": {"nodes": from},
+        })
+    }
+
+    fn read(all: &Json) -> Manifest {
+        let seat = Seat::alone(Site::workshop(Path::new("")), PathBuf::new(), "shop".into());
+        Manifest::read(all, &seat, ("shop", Path::new("")), "", &Profile::default(), &|_| None)
+    }
+
+    #[test]
+    fn knows_what_starts_over_when_someone_asks_for_that() {
+        let mut nodes = json!({
+            "always": thing("always", "model", "incremental", &[]), "asked": thing("asked", "model", "incremental", &[]),
+            "never": thing("never", "model", "incremental", &[]), "plain": thing("plain", "model", "table", &[]),
+            "seed": thing("seed", "seed", "seed", &[]), "past": thing("past", "snapshot", "snapshot", &[]),
+        });
+        nodes["always"]["config"]["full_refresh"] = true.into();
+        nodes["never"]["config"]["full_refresh"] = false.into();
+        let manifest = read(&json!({"metadata": {"project_name": "shop"}, "nodes": nodes}));
+        let lasts: Vec<&str> = manifest.nodes.iter().filter(|node| node.lasts).map(|node| node.name.as_str()).collect();
+        assert_eq!(lasts, ["asked", "seed"]);
+    }
+
     /// The sales are made from the orders, and from "inside" and "other" as well. A test compares them with "beside". What's inside
     /// and beside is only SQL. The other one has to be built again too, but not the twin, which stands next to the sales.
     #[test]
     fn an_order_changes_with_what_dbt_does_for_it() {
-        let thing = |name: &str, kind: &str, how: &str, from: &[&str]| {
-            json!({
-                "resource_type": kind, "package_name": "shop", "source_name": "raw", "name": name, "identifier": name, "alias": name, "schema": "main",
-                "fqn": ["shop", name], "raw_code": name, "config": {"materialized": how}, "depends_on": {"nodes": from},
-            })
-        };
         let changes = |edit: &dyn Fn(&mut Json)| {
             let mut all = json!({
                 "metadata": {"project_name": "shop"},
@@ -1259,7 +1530,7 @@ mod tests {
             });
             let only = ["orders", "other", "sales"].map(|name| format!("table.main.{name}"));
             let order = Order { only: Some(only.into()), ..Order::default() };
-            let print = |all: &Json| Manifest::read(all, ("shop", Path::new("")), "", "dev", &|_| None).print(&order);
+            let print = |all: &Json| read(all).print(&order);
             let before = print(&all);
             edit(&mut all["nodes"]);
             print(&all) != before
@@ -1269,6 +1540,67 @@ mod tests {
         let added = |from: &str| changes(&|nodes| nodes["new"] = thing("new", "model", "view", &[from]));
         assert_eq!(["orders", "sales", "twin", "inside"].map(added), [true, true, false, false]);
         assert!(changes(&|nodes| nodes["twin"]["depends_on"]["nodes"] = json!(["orders"])));
+    }
+
+    #[test]
+    fn finds_the_tables_that_code_names_by_itself() {
+        let names = |text: &str| {
+            let mut found = BTreeSet::new();
+            names_in(text, "Analytics", &mut found);
+            found.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(names("select * from Raw.Orders o join \"legacy\".\"Prices\" p on true"), ["legacy.prices", "raw.orders"]);
+        assert_eq!(names("insert into {{ target.schema }}.log select 1.5, now()"), ["1.5", "analytics.log"]);
+        assert_eq!(
+            names("{{- schema -}}.audit, {{ keep('ops.runs') }}, shop.raw.lines."),
+            ["analytics.audit", "ops.runs", "raw.lines", "shop.raw"]
+        );
+        assert_eq!(names("select a . b, {{ ref('orders') }}.id, .5, x."), Vec::<String>::new());
+        let left = |text: &str| names(&without_comments(text));
+        assert_eq!(left("{# a.a #} select b.b -- c.c\n from d.d /* e.e\n f.f */ join {{ look('g.g') }} --h.h"), ["b.b", "d.d", "g.g"]);
+        assert_eq!(left("select a.a {# never ends, b.b"), ["a.a"]);
+        // What's in quotes only looks like that.
+        assert_eq!(left("select coalesce(max(code), '--') from a.a join \"/*\".b on '{#' = c.c -- it's d.d"), ["a.a", "c.c"]);
+    }
+
+    #[test]
+    fn hears_when_dbt_only_remembers_something() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("sales.sql"), "select * from {{ ref('orders') }}").unwrap();
+        fs::write(folder.path().join("all.yml"), "exposures: [{name: board, depends_on: [ref('sales')]}]").unwrap();
+        let over = |line: &str| is_over(&format!("Compilation Error\n  {line}\n"), folder.path());
+        assert!(!over("Model 'model.shop.sales' (sales.sql) depends on a node named 'orders' which was not found"));
+        assert!(over("Model 'model.shop.sales' (sales.sql) depends on a node named 'prices' which was not found"));
+        assert!(over("Exposure 'exposure.shop.list' (all.yml) depends on a source named 'raw.prices' which was not found"));
+        assert!(over("Model 'model.shop.sales' (sales.sql) depends on a source named 'old.orders' which was not found"));
+        assert!(over("Model 'model.shop.old' (old.sql) depends on a node named 'orders' in package 'x' which was not found"));
+        assert!(!over("Model 'model.shop.sales' (sales.sql) has a problem") && !over("depends on nothing"));
+        // A longer name is another one.
+        fs::write(folder.path().join("sales.sql"), "select * from {{ ref('orders_v2') }}").unwrap();
+        assert!(over("Model 'model.shop.sales' (sales.sql) depends on a node named 'orders' which was not found"));
+        // Only the files of the project count, whatever else is in there.
+        fs::write(folder.path().join("secret"), "").unwrap();
+        for far in [folder.path().join("secret").display().to_string(), "../sales.sql".into()] {
+            assert!(!over(&format!("Model 'x' ({far}) depends on a node named 'y' which was not found")), "{far}");
+        }
+    }
+
+    /// A number that a model looks up is in its SQL, and not where it came from.
+    #[test]
+    fn remembers_which_tables_a_macro_names() {
+        let sql = |code: &str, uses: &[&str]| json!({"macro_sql": code, "depends_on": {"macros": uses}});
+        let all = json!({
+            "macro.shop.top": sql("{% macro top() %}{{ look('raw.prices') }}{% endmacro %}", &["macro.shop.look", "macro.dbt.run_query"]),
+            "macro.shop.look": sql("{% macro look(table) %} select max(price) from {{ table }} join {{ schema }}.rates {% endmacro %}", &[]),
+            "macro.dbt.run_query": sql("select * from other.things", &[]),
+            "macro.shop.unused": sql("select * from raw.unused", &[]),
+        });
+        let mut macros = Macros { all: &all, known: HashMap::new(), names: HashMap::new(), setting: &|_| None };
+        let model = json!({"raw_code": "select {{ top() }} from Raw.Orders", "depends_on": {"macros": ["macro.shop.top"]}});
+        let found = macros.names(&model, "main");
+        assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), ["main.rates", "raw.orders", "raw.prices"]);
+        let named = |schema: &str, name: &str| is_in(&found, &Name::new(schema, name));
+        assert!(named("raw", "prices") && named("raw", "Orders") && !named("raw", "unused") && !named("other", "things"));
     }
 
     #[test]
@@ -1307,9 +1639,9 @@ mod tests {
         manifest.children.insert(ids[0].clone(), vec!["model.other".into()]);
         let dbt = Dbt {
             program: "printf '%s\n'".into(),
-            seat: Seat { site: Site::workshop(folder.path()), folder: folder.path().join("it's here"), database: "x".into() },
+            seat: Seat::alone(Site::workshop(folder.path()), folder.path().join("it's here"), "x".into()),
             profile: Profile { target: "dev".into(), ..Profile::default() },
-            origin: Address::parse("postgres://localhost/x").unwrap(),
+            origin: None,
             packages: "dbt_packages".into(),
             manifest: Arc::new(manifest),
             print: String::new(),

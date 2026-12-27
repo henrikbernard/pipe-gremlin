@@ -13,7 +13,7 @@ use minijinja::{
 };
 use serde_json::{Map, Value as Json};
 
-use crate::{pipeline::Settings, project::Profile};
+use crate::{pipeline::Settings, process::Surroundings, project::Profile};
 
 /// Enough for very large generated models, but an endless loop still stops.
 const FUEL: u64 = 20_000_000;
@@ -501,6 +501,15 @@ pub fn render_profile_text(text: &str, file: &Settings) -> Result<String, String
     fill_in(text, move |name, default| match file.get(name) {
         Some(value) => Ok(value.into()),
         None => read_env(name, default),
+    })
+}
+
+/// Renders a value in profiles.yml for a program that gets these settings. `unset` is for one that nobody set.
+pub fn render_for(text: &str, around: &Surroundings, settings: &Settings, unset: &'static str) -> Result<String, String> {
+    let (around, settings) = (around.clone(), settings.clone());
+    fill_in(text, move |name, default| {
+        let value = around.get(name).cloned().unwrap_or_else(|| settings.get(name));
+        Ok(value.map(Value::from).or(default).unwrap_or_else(|| unset.into()))
     })
 }
 

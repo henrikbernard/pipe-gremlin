@@ -1,5 +1,5 @@
 //! A release of a pipeline on Postgres: its steps run on a copy of production, and what comes out goes there. That's someone's own
-//! code, or a dbt project. `dbt.rs` has what's different about that one.
+//! code, a dbt project, or both. `dbt.rs` has what's different about dbt.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,11 +24,12 @@ use super::{
 use crate::{
     attack::{self, postgres::digest},
     blueprint::{self, Blueprint, Count, Guarded, HASHES, Item, Leaning, Link, Print, Right, Routine, Table, View, make_all, plainly},
-    dbt::{Dbt, SOURCES, Seat},
+    dbt::{Dbt, SOURCES, Seat, is_in},
     files::{Library, is_code},
     floor::{RaidRequest, Shift, Status},
     jinja::quote_ident,
-    pipeline::{self, Pipeline, Settings, Traces, table_id},
+    lineage::has_name,
+    pipeline::{self, Pipeline, Settings, Step, Traces, table_id},
     postgres::{self, Address, Habits, Name, Own, refused},
     production::{
         self, Entry, UNTOUCHED, What,
@@ -49,7 +50,7 @@ struct Local {
     /// The files that the steps write themselves.
     written: BTreeSet<String>,
     memory: Memory,
-    /// For a dbt project: how it went about its work.
+    /// How dbt went about its work, if it did any.
     #[serde(default)]
     ways: Option<Ways>,
 }
@@ -87,7 +88,7 @@ pub(super) struct Rehearsal {
     /// The files of this version, and what stands for them.
     code: OnceLock<(BTreeSet<PathBuf>, String)>,
     plan: OnceLock<Plan>,
-    /// How dbt goes about its work. None for someone's own code.
+    /// How dbt goes about its work. None without any dbt.
     ways: Option<Ways>,
     // The last one, because everything else has to let go first.
     _places: Places,
@@ -119,6 +120,8 @@ struct Order {
     code: BTreeSet<PathBuf>,
     /// Code that the project has now, but that this version doesn't have.
     unreleased: BTreeSet<PathBuf>,
+    /// The files that the steps write themselves, as far as anyone knows.
+    written: BTreeSet<String>,
     /// The deploy that this version is from.
     earlier: Option<Entry>,
     memory: Memory,
@@ -167,8 +170,22 @@ fn pick(pipeline: &Pipeline, settings: &Settings, target: &str) -> Result<Addres
     bail!("gremlin.yml has no target called '{target}'. It has: {}.", names.join(", "))
 }
 
+/// What gremlin.yml says in this folder. If there's a step with dbt, nobody asks dbt anything yet.
 fn read_pipeline(folder: &Path, settings: &Settings) -> Result<Pipeline> {
     Pipeline::load(folder, settings, &mut Library::new(folder))
+}
+
+/// Every file that's part of a version of the pipeline in `root`, apart from those that the steps write themselves. `step` is the one
+/// with dbt, if there is one. What dbt reads isn't always in git.
+fn code_of(root: &Path, step: Option<&Step>, written: &BTreeSet<String>, settings: &Settings) -> Result<BTreeSet<PathBuf>> {
+    let mut code = files::code(root, written)?;
+    if let Some(step) = step {
+        let own = dbt::files_of(step, root, settings)?.into_iter();
+        code.extend(own.filter(|file| !written.contains(file.to_string_lossy().as_ref())));
+        let profiles = dbt::profiles(step);
+        code.retain(|file| !profiles.contains(file));
+    }
+    Ok(code)
 }
 
 /// What the version of the project in `files` is called, and where this target leads from there.
@@ -181,9 +198,9 @@ fn lead(root: &Path, files: &Path, settings: &Settings, target: &str) -> Result<
     Ok((pipeline.name, address))
 }
 
-/// Who does the work, in a sentence: "The steps throw", or "dbt throws".
-fn does(in_dbt: bool, what: &str) -> String {
-    if in_dbt { format!("dbt {what}s") } else { format!("The steps {what}") }
+/// Who does the work, in a sentence: "The steps throw", or "dbt throws" when that's all there is.
+fn does(only_dbt: bool, what: &str) -> String {
+    if only_dbt { format!("dbt {what}s") } else { format!("The steps {what}") }
 }
 
 pub(super) fn targets(root: &Path) -> Result<Vec<Output>> {
@@ -193,7 +210,8 @@ pub(super) fn targets(root: &Path) -> Result<Vec<Output>> {
     }
     let pipeline = read_pipeline(root, &settings)?;
     let outputs = pipeline.targets.iter().map(|(name, slot)| {
-        let (file, problem) = match slot.address(&settings) {
+        let can_go = |step: &Step| dbt::can_go(step, root, &settings, name);
+        let (file, problem) = match slot.address(&settings).and_then(|to| pipeline.dbt_step().map_or(Ok(()), can_go).map(|()| to)) {
             Ok(address) => (Some(place(&address)), None),
             Err(why) => (None, Some(format!("{why:#}"))),
         };
@@ -252,16 +270,28 @@ impl Order {
             let git_commit = dbt::commit(root, &code, settings);
             // What the workshop remembers is about other tables, because every target has its own.
             let memory = last_local(root, &wish.target, |_| true).map(|local| local.memory).unwrap_or_default();
-            return Ok(Self { target, from, code, unreleased, earlier, memory, git_commit, before });
+            return Ok(Self { target, from, code, unreleased, written: BTreeSet::new(), earlier, memory, git_commit, before });
         }
-        let (_, target) = lead(root, root, settings, &wish.target)?;
-        let memory = Runner::remembered(root);
+        let pipeline = read_pipeline(root, settings)?;
+        let (step, target) = (pipeline.dbt_step(), pick(&pipeline, settings, &wish.target)?);
+        let mut memory = Runner::remembered(root);
+        let last = last_local(root, &wish.target, |_| true);
+        if let Some(step) = step {
+            // In the workshop, dbt can make its tables in another schema. What it made for this target is what counts.
+            memory.traces.remove(&step.name);
+            let last = last.as_ref().and_then(|last| last.memory.traces.get_key_value(&step.name));
+            memory.traces.extend(last.map(|(name, trace)| (name.clone(), trace.clone())));
+        }
         let mut written = memory.files.written();
         // Another computer can have learned more about that than this one.
-        written.extend(last_local(root, &wish.target, |_| true).map(|local| local.written).unwrap_or_default());
-        let code = files::code(root, &written)?;
-        let git_commit = commit_of(root, root, &code.iter().cloned().collect::<Vec<_>>(), &|path| code.contains(Path::new(path)));
-        Ok(Self { target, from, code, unreleased, earlier, memory, git_commit, before })
+        written.extend(last.map(|local| local.written).unwrap_or_default());
+        let code = code_of(root, step, &written, settings)?;
+        let known = match step {
+            Some(step) => dbt::without_packages(root, &step.folder, &code, settings),
+            None => Some(code.iter().cloned().collect()),
+        };
+        let git_commit = known.and_then(|known| commit_of(root, root, &known, &|path| code.contains(Path::new(path))));
+        Ok(Self { target, from, code, unreleased, written, earlier, memory, git_commit, before })
     }
 
     /// The version with this number again. Without a number, it's the one that's live.
@@ -299,6 +329,8 @@ impl Order {
             );
         }
         let local = Local::read(&folder)?;
+        let pipeline = if dbt::is_it(&from) { None } else { Some(read_pipeline(&from, settings)?) };
+        let step = pipeline.as_ref().and_then(Pipeline::dbt_step);
         // Nobody looks at a refresh before it goes out, so it can only do the same again. The same as the last time, because someone can
         // have confirmed this version once more with other settings than at first.
         let mut before = None;
@@ -315,7 +347,7 @@ impl Order {
                     last.entry.number
                 );
             }
-            if dbt::is_it(&from) && last.ways.is_none() {
+            if (step.is_some() || dbt::is_it(&from)) && last.ways.is_none() {
                 bail!("Gremlin doesn't know any more how release {} went about its work. Deploy the project again.", last.entry.number);
             }
             before = Some(last);
@@ -327,9 +359,25 @@ impl Order {
         }
         // dbt only gets the files of this version, so there's nothing to keep from it.
         let mut unreleased = if dbt::is_it(&from) { BTreeSet::new() } else { files::code(root, &local.written)? };
-        unreleased.retain(|file| !code.contains(file));
+        let profiles: Vec<PathBuf> = step.into_iter().flat_map(dbt::profiles).collect();
+        unreleased.retain(|file| !code.contains(file) && !profiles.contains(file));
         let git_commit = deploy.git_commit.clone();
-        Ok(Self { target, from, code, unreleased, earlier: Some(deploy), memory, git_commit, before })
+        Ok(Self { target, from, code, unreleased, written: local.written, earlier: Some(deploy), memory, git_commit, before })
+    }
+
+    /// A copy of the project with the code of this version, where the steps can do what they want. dbt builds whatever it finds in its
+    /// folders, so what isn't in this version can't be in there.
+    fn bench(&self, root: &Path, settings: &Settings, room: &Path) -> Result<Bench> {
+        let bench = Bench::new(root, &self.from, &self.code, &self.unreleased, room)?;
+        let pipeline = read_pipeline(&bench.folder, settings)?;
+        let Some(step) = pipeline.dbt_step() else { return Ok(bench) };
+        let mut more = dbt::files_of(step, &bench.folder, settings)?;
+        more.retain(|file| !self.code.contains(file) && !self.written.contains(file.to_string_lossy().as_ref()));
+        if more.is_empty() {
+            return Ok(bench);
+        }
+        more.extend(self.unreleased.iter().cloned());
+        Bench::new(root, &self.from, &self.code, &more, room)
     }
 }
 
@@ -374,9 +422,9 @@ struct Words<'a> {
 
 impl Words<'_> {
     fn has(&self, name: &Name) -> bool {
-        // dbt says itself what it's about. Its command only looks like it does, when there's a table called "build".
-        let says = || self.pipeline.steps.iter().any(|step| step.mentions(name)) || self.checks.iter().any(|sql| sql.contains(&name.name));
-        self.known.contains(name) || self.pipeline.dbt.is_none() && says()
+        // What dbt is about is in the list already.
+        let says = || self.pipeline.steps.iter().any(|step| step.mentions(name)) || self.checks.iter().any(|sql| has_name(sql, &name.name));
+        self.known.contains(name) || says()
     }
 }
 
@@ -394,27 +442,35 @@ fn attempt(
     let mut real = target.connect(None).with_context(|| format!("Can't get into {}, where {} is", place(target), wish.target))?;
     shift.on_stop(vec![postgres::halt(target, std::slice::from_ref(&real))]);
     let before = order.before.as_ref().and_then(|before| Some((before.ways.as_ref()?, before.entry.number)));
-    let (bench, pipeline, base, folders) = if dbt::is_it(&order.from) {
-        let bench = Bench::alone(&pad.root, &order.from, &order.code, &room.path)?;
-        // A setting can lead dbt to another folder, and what's in there is no part of this version.
-        let folders = Project::folders(&bench.folder, settings)?;
-        if let Some(why) = before.and_then(|(then, number)| then.elsewhere(&folders, number)) {
-            bail!(why);
-        }
-        let base = base_name(&pad.root, &Project::name(&bench.folder)?);
-        let site = Site { root: pad.root.clone(), files: bench.folder.clone(), target: Some(wish.target.clone()), home: None };
-        let seat = Seat { site, folder: room.path.join("dbt"), database: format!("{base}_r{}", &room.id[..8]) };
-        (bench, Pipeline::of_dbt(seat, settings, None)?, base, folders)
-    } else {
-        let bench = Bench::new(&pad.root, &order.from, &order.code, &order.unreleased, &room.path)?;
-        let mut pipeline = read_pipeline(&bench.folder, settings)?;
-        pipeline.compare(&bench.folder, &order.memory.traces, &order.memory.files);
-        let base = base_name(&pad.root, &pipeline.name);
-        (bench, pipeline, base, BTreeSet::new())
+    let alone = dbt::is_it(&order.from);
+    let bench = match alone {
+        true => Bench::alone(&pad.root, &order.from, &order.code, &room.path)?,
+        false => order.bench(&pad.root, settings, &room.path)?,
     };
+    let own = if alone { None } else { Some(read_pipeline(&bench.folder, settings)?) };
+    let step = own.as_ref().and_then(Pipeline::dbt_step);
+    // A setting can lead dbt to another folder, and what's in there is no part of this version.
+    let place_of_dbt = if alone { Some(bench.folder.clone()) } else { step.map(|step| bench.folder.join(&step.folder)) };
+    let folders = place_of_dbt.map(|folder| Project::folders(&folder, settings)).transpose()?.unwrap_or_default();
+    if let Some(why) = before.and_then(|(then, number)| then.elsewhere(&folders, number)) {
+        bail!(why);
+    }
+    let base = base_name(&pad.root, &own.as_ref().map_or_else(|| Project::name(&bench.folder), |own| Ok(own.name.clone()))?);
+    let shelf = (room.path.join("dbt"), format!("{base}_r{}", &room.id[..8]));
+    let seat = step.map(|step| dbt::seat(step, (&pad.root, &bench.folder), settings, &wish.target, shelf.clone())).transpose()?;
+    let mut pipeline = match (own, seat) {
+        (Some(own), Some(seat)) => own.asked(seat, &bench.folder, settings, None)?,
+        (Some(own), None) => own,
+        (None, _) => {
+            let site = Site { root: pad.root.clone(), files: bench.folder.clone(), target: Some(wish.target.clone()), home: None };
+            Pipeline::of_dbt(Seat::alone(site, shelf.0, shelf.1), settings, None)?
+        }
+    };
+    pipeline.compare(&bench.folder, &order.memory.traces, &order.memory.files);
     shift.unless_stopped(Ok(()))?;
     let in_dbt = pipeline.dbt.as_deref();
-    let hides = || pipeline.hides(dbt::asks(&bench.folder, &order.code), settings);
+    let of_dbt = pipeline.dbt_step().map(|step| dbt::files_of(step, &bench.folder, settings)).transpose()?.unwrap_or_default();
+    let hides = || pipeline.hides(dbt::asks(&bench.folder, &of_dbt), settings);
     let ways = in_dbt.map(|dbt| anyhow::Ok(Ways::of(dbt, folders, hides()?))).transpose()?;
     let mut notes: Vec<String> = ways.as_ref().filter(|_| what == What::Deploy).and_then(Ways::misses).into_iter().collect();
     if let Some(((then, number), ways)) = before.zip(ways.as_ref()) {
@@ -423,7 +479,7 @@ fn attempt(
         }
         notes.extend(then.other_dbt(ways, number));
     }
-    // With someone's own code, starting from scratch takes an empty database. dbt knows a better way.
+    // With someone's own code, starting from scratch takes an empty database. dbt knows a better way, and that keeps the raw data.
     let from_nothing = wish.full_refresh && in_dbt.is_none();
     let server = pipeline.server(settings)?;
     let rooms = pad.root.join(".gremlin/rehearsals");
@@ -454,6 +510,13 @@ fn attempt(
     if replica {
         bail!("{} is a replica that follows another server, so nobody can write there. Name the server that it follows.", place(target));
     }
+    let role = in_dbt.filter(|_| !alone && what == What::Deploy).and_then(|dbt| dbt::role(&dbt.seat, settings));
+    if let Some(role) = role.filter(|role| *role != login) {
+        notes.push(format!(
+            "profiles.yml says that dbt works as the role {role}. In a pipeline with other steps, Gremlin doesn't do that: everything that's new \
+             here belongs to {login}."
+        ));
+    }
     let entries = journal(&mut out)?;
     let live = standing(&entries, &pipeline.name, &wish.target).last().map(|entry| (*entry).clone());
     if what == What::Refresh && live.as_ref().map(|live| live.version) != order.earlier.as_ref().map(|deploy| deploy.number) {
@@ -476,15 +539,15 @@ fn attempt(
 
     // Which of it belongs to this pipeline, or is something that it looks at.
     let traces = &order.memory.traces;
-    let mut made: BTreeSet<Name> = written(traces, in_dbt.is_some()).chain(was_made).collect();
+    let mut made: BTreeSet<Name> = written(traces, alone).chain(was_made).collect();
     let mut known: BTreeSet<Name> = traces.values().flat_map(|trace| &trace.reads).cloned().collect();
     if let Some(dbt) = in_dbt {
         made.extend(dbt.manifest.own());
         known.extend(dbt.manifest.raw().into_iter().map(|(_, name)| name));
         // This misses what a macro puts together itself. If that turns out to be there, everything starts over.
-        let named = dbt::named(&bench.folder, &order.code, &dbt.profile.schema);
+        let named = dbt::named(&bench.folder, &of_dbt, &dbt.profile.schema);
         let all = there.all.tables.keys().chain(there.all.views.keys());
-        known.extend(all.filter(|name| named.contains(&name.to_string().to_lowercase())).cloned());
+        known.extend(all.filter(|name| is_in(&named, name)).cloned());
     }
     known.extend(made.iter().cloned());
     let words = Words { pipeline: &pipeline, checks: pipeline.queries(), known };
@@ -563,8 +626,8 @@ fn attempt(
     let unknown = done.len() < once.len();
     let absent = |done: &BTreeMap<String, BTreeSet<Name>>| done.values().flatten().any(|name| !there.all.has(name));
     let stage = |own: &Arc<Own>, done: BTreeMap<String, BTreeSet<Name>>| Floor {
-        // dbt starts in the project itself, and hears where its files are.
-        root: if in_dbt.is_some() { pad.root.clone() } else { bench.folder.clone() },
+        // dbt always starts in the project itself, and hears where its files are.
+        root: if alone { pad.root.clone() } else { bench.folder.clone() },
         folder: room.path.clone(),
         own: own.clone(),
         word: room.id.clone(),
@@ -667,7 +730,7 @@ fn attempt(
     drop(copy);
     shift.unless_stopped(Ok(()))?;
 
-    let done = match in_dbt {
+    let done = match in_dbt.filter(|_| alone) {
         // The copy has production's own.
         Some(dbt) => BTreeMap::from([(SOURCES.to_string(), dbt.manifest.raw().into_iter().map(|(_, name)| name).collect())]),
         None if all_new || from_nothing => BTreeMap::new(),
@@ -724,6 +787,9 @@ fn attempt(
             later.join(", ")
         ));
     }
+    if what == What::Deploy {
+        more.extend(runner.untested());
+    }
     // What a step looked at without anything in it, or missed, has to be there after all.
     let touched = |name: &&Name| match (start.get(*name), after.get(*name)) {
         (Some(before), Some(now)) => {
@@ -770,7 +836,7 @@ fn attempt(
         for trace in runs.iter().filter_map(|step| traces.get(&step.name)) {
             moved.extend(trace.writes.iter().filter(|name| behind.contains(name) && !same(name)));
             if trace.reads.contains(view) && !moved.is_empty() {
-                problems.push(falls_behind(view, &moved, &behind, (&closed, &there.login), in_dbt.is_some()));
+                problems.push(falls_behind(view, &moved, &behind, (&closed, &there.login), alone));
                 break;
             }
         }
@@ -788,7 +854,7 @@ fn attempt(
         let old: Vec<&str> = old.iter().map(String::as_str).collect();
         more.push(format!(
             "{} read {}, which has other rows in production than its query gives now. The rehearsal made that again, so it used the new ones.",
-            if in_dbt.is_some() { "dbt" } else { "The steps" },
+            if alone { "dbt" } else { "The steps" },
             some(&old)
         ));
     }
@@ -864,10 +930,10 @@ fn attempt(
             Some(deploy) => {
                 (order.code.iter().filter(|file| !is_written(file)).cloned().collect(), deploy.files_hash.clone().unwrap_or_default())
             }
-            None if in_dbt.is_some() => (order.code.clone(), files::hash(&bench.folder, &order.code)?),
+            None if alone => (order.code.clone(), files::hash(&bench.folder, &order.code)?),
             None => {
                 // What the steps could have written, but didn't, belongs to this version after all.
-                let mut code = files::code(&pad.root, &written)?;
+                let mut code = code_of(&pad.root, pipeline.dbt_step(), &written, settings)?;
                 code.retain(|file| bench.folder.join(file).is_file());
                 let print = files::hash(&bench.folder, &code)?;
                 (code, print)
@@ -878,6 +944,7 @@ fn attempt(
     let scope = |name: &Name| !from_nothing && (there.all.tables.contains_key(name) || views.contains(name));
     let diff = Comparison {
         in_dbt,
+        alone,
         there: &there,
         before: &before,
         scope: &scope,
@@ -898,7 +965,9 @@ fn attempt(
         state.also = diff.others.clone();
         if let Some(dbt) = in_dbt {
             let ours = |name: &Name| diff.changes.contains_key(name) || diff.makes.contains(&name.to_string());
-            state.others = dbt::others(dbt, there.all.tables.keys().chain(there.all.views.keys()), &made, &ours);
+            // What the other steps talk about isn't left over.
+            let theirs = |name: &&Name| !pipeline.steps.iter().any(|step| step.mentions(name));
+            state.others = dbt::others(dbt, there.all.tables.keys().chain(there.all.views.keys()).filter(theirs), &made, &ours);
         }
         if !state.changes() && !diff.load.words.is_empty() {
             state.also.push("Only something small changes, like a comment.".into());
@@ -910,7 +979,7 @@ fn attempt(
             let (needs, it, stays) = if stay.len() == 1 { ("needs", "it", "It stays") } else { ("need", "them", "They stay") };
             state.notes.push(format!(
                 "{} again what {} {needs}, and that throws {it} away. {stays} in production, because this can be someone else's.",
-                does(in_dbt.is_some(), "make"),
+                does(alone, "make"),
                 some(&stay)
             ));
         }
@@ -931,7 +1000,7 @@ fn attempt(
                 }
                 for call in stay {
                     state.also.retain(|line| *line != goes_away(&call));
-                    let who = does(in_dbt.is_some(), "throw");
+                    let who = does(alone, "throw");
                     state.notes.push(format!("{who} away the function {call}, but it stays: something else in production needs it."));
                 }
             });
@@ -973,8 +1042,8 @@ fn attempt(
 }
 
 /// Everything that the steps wrote, going by what's known about them. The raw data of a dbt project was there already.
-fn written(traces: &Traces, in_dbt: bool) -> impl Iterator<Item = Name> {
-    traces.iter().filter(move |(step, _)| !in_dbt || *step != SOURCES).flat_map(|(_, trace)| trace.writes.clone())
+fn written(traces: &Traces, only_dbt: bool) -> impl Iterator<Item = Name> {
+    traces.iter().filter(move |(step, _)| !only_dbt || *step != SOURCES).flat_map(|(_, trace)| trace.writes.clone())
 }
 
 /// The role that a step gives rights to, when the server that it works on has never heard of it.
@@ -1088,6 +1157,8 @@ fn reshaped(begin: &Blueprint, end: &Blueprint, name: &Name, ours: bool) -> bool
 /// Two versions of everything: how it was in production, and how it is after the steps.
 struct Comparison<'a> {
     in_dbt: Option<&'a Dbt>,
+    /// Whether dbt does everything, without other steps.
+    alone: bool,
     there: &'a There,
     /// Production's side, in the words of the server that the steps ran on.
     before: &'a Blueprint,
@@ -1145,7 +1216,7 @@ impl Comparison<'_> {
         let mut found = Found::default();
         let mut client = cast.own.connect()?;
         let (there, before) = (&self.there.all, self.before);
-        let mut made: BTreeSet<Name> = written(&runner.memory().traces, self.in_dbt.is_some()).collect();
+        let mut made: BTreeSet<Name> = written(&runner.memory().traces, self.alone).collect();
         // An incremental table without any new rows belongs to it as well.
         made.extend(self.in_dbt.map(|dbt| dbt.manifest.own()).unwrap_or_default());
         found.makes = made.iter().filter(|name| now.has(name)).map(Name::to_string).collect();
@@ -1268,7 +1339,7 @@ impl Comparison<'_> {
         if count.from.hidden {
             problems.push(format!(
                 "{} the sequence {}, and the login {} isn't allowed to see how far that is in production. To allow it: GRANT SELECT ON SEQUENCE {} TO {}.",
-                does(self.in_dbt.is_some(), "use"),
+                does(self.alone, "use"),
                 count.name,
                 self.there.login,
                 count.name.sql(),
@@ -1374,7 +1445,7 @@ impl Comparison<'_> {
                 let left: Vec<&str> = left.iter().map(String::as_str).collect();
                 found.notes.push(format!(
                     "{} away {}, but that stays in production. Gremlin only removes tables, views and functions.",
-                    does(self.in_dbt.is_some(), "throw"),
+                    does(self.alone, "throw"),
                     some(&left)
                 ));
             }
@@ -1417,7 +1488,11 @@ impl Comparison<'_> {
             }
         }
         if now.promises {
-            let who = if self.in_dbt.is_some() { "A hook or a macro" } else { "A step" };
+            let who = match (self.in_dbt, self.alone) {
+                (Some(_), true) => "A hook or a macro",
+                (Some(_), false) => "A step, or a hook or a macro in dbt,",
+                (None, _) => "A step",
+            };
             found
                 .notes
                 .push(format!("{who} uses ALTER DEFAULT PRIVILEGES. That only counts in the rehearsal, so run it in production yourself."));
@@ -1737,7 +1812,7 @@ fn falls_behind(
     moved: &BTreeSet<&Name>,
     behind: &BTreeSet<&Name>,
     (closed, login): (&BTreeMap<Name, bool>, &str),
-    in_dbt: bool,
+    only_dbt: bool,
 ) -> String {
     let listed = |names: &[&Name]| {
         some(&names.iter().map(|name| name.to_string()).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>())
@@ -1753,9 +1828,9 @@ fn falls_behind(
     };
     format!(
         "{} {}, and {} {view}, which shows that. In the rehearsal, that view is a copy that can't follow, because it also shows {why}.{help}",
-        does(in_dbt, "change"),
+        does(only_dbt, "change"),
         listed(&moved.iter().copied().collect::<Vec<_>>()),
-        if in_dbt { "it reads" } else { "they read" }
+        if only_dbt { "it reads" } else { "they read" }
     )
 }
 
@@ -1877,9 +1952,10 @@ impl Rehearsal {
     /// Whether the files of the project are still those of this version.
     pub fn unchanged(&self, root: &Path) -> Result<bool> {
         let Some((code, hash)) = self.code.get() else { return Ok(true) };
-        let now = match self.pipeline.dbt {
-            Some(_) => dbt::files(root, &Settings::read(root))?,
-            None => files::code(root, &lock(&self.bench).written())?,
+        let settings = Settings::read(root);
+        let now = match self.pipeline.only_dbt() {
+            true => dbt::files(root, &settings)?,
+            false => code_of(root, self.pipeline.dbt_step(), &lock(&self.bench).written(), &settings)?,
         };
         Ok(now == *code && files::hash(root, &now)? == *hash)
     }

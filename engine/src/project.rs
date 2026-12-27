@@ -14,9 +14,11 @@ use serde_json::{Map, Value as Json};
 use walkdir::WalkDir;
 
 use crate::{
-    jinja::{Jinja, NOT_YET, Relation, Seen, Target, asked_by, only_settings, quote_ident, quote_text, render_profile_text},
+    jinja::{Jinja, NOT_YET, Relation, Seen, Target, asked_by, only_settings, quote_ident, quote_text, render_for, render_profile_text},
     pipeline::Settings,
     postgres::Address,
+    process::Surroundings,
+    warehouse::from_scratch,
     yaml,
 };
 
@@ -116,6 +118,8 @@ pub struct Node {
     pub makers: Vec<Maker>,
     /// Whether the gremlin can break a copy of it.
     pub breakable: bool,
+    /// Whether it only starts over when someone asks for that. With full_refresh in its config, it always does or it never does.
+    pub lasts: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -213,6 +217,9 @@ pub struct Project {
     pub name: String,
     pub target: String,
     pub way: Way,
+    /// The step where someone's own dbt does its work. None when there's no such step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dbt: Option<String>,
     /// Parents always come before children.
     pub nodes: Vec<Node>,
     /// Parts of the project that Gremlin noticed but can't use yet.
@@ -289,10 +296,25 @@ impl Project {
     /// The settings that anything in profiles.yml takes this from. That can also be there for another project.
     pub fn asked_for(root: &Path, file: &Settings, keys: &[&str]) -> Result<BTreeSet<String>> {
         let all = profile_file(root).map(|path| read_yaml(&path)).transpose()?.unwrap_or_default();
-        let inside = |value: &Json| value.as_object().into_iter().flatten().map(|(_, value)| value.clone()).collect::<Vec<_>>();
-        let outputs = inside(&all).into_iter().flat_map(|profile| inside(&profile["outputs"]));
-        let values = outputs.flat_map(|output| keys.iter().filter_map(|key| text(&output[key])).collect::<Vec<_>>());
+        let values = every_output(&all).flat_map(|output| keys.iter().filter_map(|key| text(&output[key])).collect::<Vec<_>>());
         Ok(values.flat_map(|value| asked_by(&value, file)).collect())
+    }
+
+    /// The server and the database of every Postgres in this profiles.yml, for a program that gets the settings in `around`. What comes
+    /// from a setting that nobody set is `unset`. None when nobody can tell.
+    pub fn places(file: &Path, around: &Surroundings, settings: &Settings, unset: &'static str) -> Option<Vec<(String, String)>> {
+        let all = read_yaml(file).ok()?;
+        let mut places = Vec::new();
+        for output in every_output(&all) {
+            let get = |keys: &[&str]| {
+                let value = keys.iter().find_map(|key| text(&output[key])).unwrap_or_default();
+                render_for(&value, around, settings, unset).ok()
+            };
+            if get(&["type"])? == "postgres" {
+                places.push((get(&["host"])?, get(&["dbname", "database"])?));
+            }
+        }
+        Some(places)
     }
 
     /// The variables of a project on Postgres, as they're written there. dbt also takes them from a file of their own.
@@ -522,10 +544,12 @@ impl Loader {
         for node in &mut nodes {
             node.fingerprint = fingerprint(node);
             node.revision = hash(&[&node.fingerprint, &node.raw]);
+            node.lasts = node.kind == Kind::Incremental && from_scratch(node, true) && !from_scratch(node, false);
         }
         let tests = self.folders("test-paths", "tests").first().map_or("tests".into(), |folder| self.relative(folder));
         let Notices { all, obstacles } = self.notices;
         Ok(Project {
+            dbt: None,
             name: self.name,
             target: self.profile.target.clone(),
             way: Way::Dbt,
@@ -1267,6 +1291,7 @@ pub fn blank(id: String, name: String, kind: Kind) -> Node {
         counts: Vec::new(),
         makers: Vec::new(),
         breakable: matches!(kind, Kind::Source | Kind::Seed),
+        lasts: false,
     }
 }
 
@@ -1645,12 +1670,21 @@ fn is_set(value: &Json) -> bool {
     }
 }
 
+/// The settings that tell dbt where profiles.yml is. A new version takes the first one, and an old one doesn't know that.
+pub const PROFILES_DIR: [&str; 2] = ["DBT_ENGINE_PROFILES_DIR", "DBT_PROFILES_DIR"];
+
 /// The profiles.yml that dbt would use.
 pub fn profile_file(root: &Path) -> Option<PathBuf> {
-    let mut places: Vec<PathBuf> = std::env::var_os("DBT_PROFILES_DIR").map(PathBuf::from).into_iter().collect();
+    let named = PROFILES_DIR.iter().filter_map(std::env::var_os).find(|folder| !folder.is_empty());
+    let mut places: Vec<PathBuf> = named.map(PathBuf::from).into_iter().collect();
     places.push(root.into());
     places.extend(std::env::home_dir().map(|h| h.join(".dbt")));
     places.iter().map(|p| p.join("profiles.yml")).find(|p| p.exists())
+}
+
+/// Every output in this profiles.yml, of any project.
+fn every_output(all: &Json) -> impl Iterator<Item = &Json> {
+    all.as_object().into_iter().flat_map(Map::values).filter_map(|profile| profile["outputs"].as_object()).flat_map(Map::values)
 }
 
 /// The part of profiles.yml that belongs to this project. None when there is no profiles.yml.

@@ -33,9 +33,9 @@ pub struct Raid {
     /// Where the raw table is in the project.
     target: usize,
     pub(super) raw: Raw,
-    /// What runs again every time: everything after the load. Nothing for a dbt project.
+    /// What runs again every time: everything after the load.
     steps: Vec<usize>,
-    /// What dbt builds again every time. None for someone's own code.
+    /// What dbt builds again every time. None when it doesn't get a turn.
     order: Option<Order>,
     /// The machines that broken data can get to that way.
     line: Vec<usize>,
@@ -70,10 +70,16 @@ impl Raid {
         self.steps.iter().map(|i| &self.setup.pipeline.steps[*i]).collect()
     }
 
+    /// Whether this step makes this machine again in a trial. A step does everything that it can, except for dbt.
+    fn makes(&self, step: &Step, node: &Node) -> bool {
+        let only = self.order.as_ref().and_then(|order| order.only.as_ref()).filter(|_| step.work == Work::Dbt);
+        made_by(node, &step.name) && only.is_none_or(|only| only.contains(&node.id))
+    }
+
     /// The machines that show what became of the broken data: whatever these steps make, and whatever shows something
-    /// of the raw table. Not only what the belts lead to, because Postgres knows better than any drawing.
+    /// of the raw table. Not only what the belts lead to, because Postgres knows better than any drawing. dbt knows that itself.
     fn watched(&self) -> Vec<&Node> {
-        let steps = self.steps();
+        let steps: Vec<&Step> = self.steps().into_iter().filter(|step| step.work == Work::Command).collect();
         let wanted = |i: usize, node: &Node| {
             i == self.target || self.line.contains(&i) || steps.iter().any(|step| made_by(node, &step.name)) && node.kind != Kind::Origin
         };
@@ -134,7 +140,13 @@ impl Raid {
                 bail!(EDITED);
             }
         }
-        let same = |step: &Step| now.step(&step.name).is_some_and(|now| now.news != News::Changed);
+        let same = |step: &Step| {
+            now.step(&step.name).is_some_and(|now| match step.work {
+                Work::Command => now.news != News::Changed,
+                // The rest of what dbt does is in its order.
+                _ => (now.work, &now.folder, &now.target, &now.uses) == (step.work, &step.folder, &step.target, &step.uses),
+            })
+        };
         match self.steps().into_iter().find(|step| !same(step)) {
             None => Ok(()),
             Some(step) => {
@@ -145,9 +157,23 @@ impl Raid {
 }
 
 /// The tables that can show something of this one once these steps have run again, and the steps that get to see it.
-fn reach(raw: &Name, steps: &[&Step], traces: &Traces, catalog: &Catalog) -> (BTreeSet<Name>, BTreeSet<String>) {
+fn reach(raw: &Name, steps: &[&Step], traces: &Traces, catalog: &Catalog, project: &Project) -> (BTreeSet<Name>, BTreeSet<String>) {
     let (mut tables, mut busy) = (with_views(&BTreeSet::from([raw.clone()]), catalog), BTreeSet::new());
     for step in steps {
+        if step.work == Work::Dbt {
+            // It says for every machine what that's made from. Parents come first.
+            let of_table = |node: &Node, tables: &BTreeSet<Name>| name_of(node).is_some_and(|name| tables.contains(&name));
+            let mut fed: HashSet<&str> = project.nodes.iter().filter(|node| of_table(node, &tables)).map(|node| node.id.as_str()).collect();
+            for node in &project.nodes {
+                let mut takes = node.makers.iter().filter(|maker| maker.step == step.name).flat_map(|maker| &maker.takes);
+                if takes.any(|id| fed.contains(id.as_str())) {
+                    fed.insert(&node.id);
+                    tables.extend(name_of(node));
+                }
+            }
+            tables = with_views(&tables, catalog);
+            continue;
+        }
         if let Some(trace) = traces.get(&step.name).filter(|trace| !trace.reads.is_disjoint(&tables)) {
             tables.extend(trace.writes.iter().cloned());
             tables = with_views(&tables, catalog);
@@ -327,7 +353,7 @@ struct Played {
     /// The step that got its turn, although it never gets to the end with good data.
     new: Option<String>,
     /// Someone saved a file while dbt worked, so nobody can tell which version of it this is about.
-    mixed: bool,
+    torn: bool,
     /// dbt never got to the checks on the raw table.
     mute: bool,
 }
@@ -359,9 +385,10 @@ impl Runner {
             bail!(why.clone());
         }
         let name = name_of(node).with_context(|| format!("There's no table to break at {}", node.name))?;
+        let setup = self.setup();
         if !node.breakable {
-            if self.setup().pipeline.dbt.is_some() {
-                bail!(dbt::unbreakable(node));
+            if node.kind == Kind::Source || setup.pipeline.is_in_dbt(node) {
+                bail!(dbt::unbreakable(node, setup.pipeline.only_dbt()));
             }
             if lock(&self.catalog).get(&name).is_some_and(|thing| thing.foreign) {
                 bail!("The rows of {} are in another system, so the gremlin stays away from them.", node.name);
@@ -375,9 +402,8 @@ impl Runner {
             }
             bail!("The gremlin only breaks raw data. {} is made from it.", node.name);
         }
-        let setup = self.setup();
-        // Gremlin copies the raw data of a dbt project itself.
-        let said = setup.pipeline.dbt.is_none().then(|| setup.pipeline.said_by_loads(node));
+        // Gremlin copies the raw data itself when there's only dbt.
+        let said = (!setup.pipeline.only_dbt()).then(|| setup.pipeline.said_by_loads(node));
         setup.own.with(|client| Raw::read(client, &name, said.as_ref()))
     }
 
@@ -427,19 +453,21 @@ impl Runner {
             seen: Mutex::default(),
             shift,
         };
-        match &setup.pipeline.dbt {
-            Some(dbt) => self.with_dbt(&mut raid, &dbt.manifest)?,
-            None => self.with_steps(&mut raid)?,
+        if setup.pipeline.only_dbt() {
+            self.with_dbt(&mut raid)?
+        } else {
+            self.with_steps(&mut raid)?
         }
         Ok(raid)
     }
 
-    /// Finds out what runs again every time in a pipeline of someone's own code, and how broken data goes through that.
+    /// Finds out what runs again every time in a pipeline with steps of someone's own, and how broken data goes through that.
     fn with_steps(&self, raid: &mut Raid) -> Result<()> {
         let (setup, project) = (raid.setup.clone(), raid.project.clone());
         let (node, raw, traces) = (&project.nodes[raid.target], &raid.raw, &raid.traces);
         let all = &setup.pipeline.steps;
-        for step in all.iter().filter(|step| !step.only_release) {
+        // What dbt made can be fine while something else in its project has changed. So that's about every machine by itself.
+        for step in all.iter().filter(|step| !step.only_release && step.work == Work::Command) {
             match traces.get(&step.name) {
                 Some(trace) if trace.is_done(step) => {}
                 // It hasn't seen the newest file yet that another step wrote for it. What it made is still what the rest works with.
@@ -454,27 +482,44 @@ impl Runner {
             }
         }
         let after = project.after(&node.id);
-        if after.is_empty() {
-            bail!("Nothing uses {}, so breaking it changes nothing.", node.name);
+        let shows = |node: &Node| node.error.is_none() && raid.shows(node);
+        let reports = |i: &usize| project.nodes[*i].kind == Kind::Exposure;
+        let vague = raid.is_vague(&lock(&self.catalog));
+        if !after.iter().any(|i| reports(i) || shows(&project.nodes[*i])) {
+            if vague {
+                bail!(raid.too_vague());
+            }
+            if after.is_empty() {
+                bail!("Nothing uses {}, so breaking it changes nothing.", node.name);
+            }
+            bail!("Nothing shows what's in {}, so breaking it changes nothing.", node.name);
         }
         let loads = setup.pipeline.loads(node);
         let first = *loads.first().context("No step brings this table in")?;
-        let steps: Vec<usize> = (first + 1..all.len()).filter(|i| !all[*i].rests() && !all[*i].only_release).collect();
+        let mut steps: Vec<usize> = (first + 1..all.len()).filter(|i| !all[*i].rests() && !all[*i].only_release).collect();
+        let order = self.order_after(raid, &steps)?;
+        if order.is_none() {
+            steps.retain(|i| all[*i].work != Work::Dbt);
+        }
         let runs: Vec<&Step> = steps.iter().map(|i| &all[*i]).collect();
         let writes = |step: &Step, name: &Name| traces.get(&step.name).is_some_and(|trace| trace.writes.contains(name));
 
         // What only gets there when the load itself runs would look as if nothing can happen to it.
-        let (tables, busy) = reach(&raw.name, &runs, traces, &lock(&self.catalog).clone());
+        let (tables, busy) = reach(&raw.name, &runs, traces, &lock(&self.catalog).clone(), &project);
         let reached = |node: &Node| match name_of(node) {
             Some(name) => tables.contains(&name),
             None => node.makers.iter().any(|maker| busy.contains(&maker.step)),
         };
         let (line, missed): (Vec<usize>, Vec<usize>) =
-            after.iter().copied().filter(|i| project.nodes[*i].error.is_none()).partition(|i| reached(&project.nodes[*i]));
+            after.iter().copied().filter(|i| shows(&project.nodes[*i])).partition(|i| reached(&project.nodes[*i]));
         let (ways, early, live) = {
             let catalog = lock(&self.catalog);
-            let plain = |node: &&Node| name_of(node).and_then(|name| catalog.get(&name)).is_some_and(|thing| !thing.has_rows());
-            let machines: Vec<&Node> = made_from(&project, &node.id).into_iter().filter(|node| node.error.is_none()).collect();
+            let plain = |node: &&Node| match name_of(node) {
+                Some(name) => catalog.get(&name).is_some_and(|thing| !thing.has_rows()),
+                None => matches!(node.kind, Kind::Ephemeral | Kind::Exposure),
+            };
+            let flows = |node: &&Node| node.error.is_none() && (raid.shows(node) || plain(node));
+            let machines: Vec<&Node> = made_from(&project, &node.id).into_iter().filter(flows).collect();
             let live = machines.iter().copied().filter(plain).map(|node| node.id.clone()).collect();
             let (ways, early) = in_real_life(&node.id, &machines, &live, all, &loads, &steps);
             (ways, early, live)
@@ -493,7 +538,8 @@ impl Runner {
             };
             bail!("Nothing that runs after {} came in does anything with it, so I can't tell what an attack does. {why}", node.name);
         }
-        let mut remarks = Vec::new();
+        let mut remarks = if order.is_some() { dbt::remarks(&setup.pipeline, &project, &after) } else { Vec::new() };
+        remarks.extend(vague.then(|| raid.also_vague()));
         if let Some(step) = runs.iter().find(|step| writes(step, &raw.name)) {
             if setup.own.with(|client| raw.is_empty(client, &setup.own.reads))? {
                 bail!(
@@ -524,6 +570,7 @@ impl Runner {
         let here = |name: &Name| lock(&self.catalog).get(name).is_none_or(|thing| !thing.foreign);
         let emptied = filled.into_iter().filter(|name| **name != raw.name && here(name) && loads.iter().any(|i| empties(&all[*i], name)));
         raid.raw.emptied = emptied.cloned().collect();
+        raid.order = order;
         (raid.steps, raid.line, raid.ways, raid.early, raid.live, raid.remarks) = (steps, line, ways, early, live, remarks);
         Ok(())
     }
@@ -569,7 +616,7 @@ impl Runner {
     /// Fails when someone changed a step since the raid began, also in gremlin.yml. The answer is whether someone saved a file
     /// of a dbt project since the last time, even if nothing comes out in another way.
     fn unless_edited(&self, raid: &Raid) -> Result<bool> {
-        let settings = self.settings(&raid.setup);
+        let settings = self.settings(&raid.setup, raid.setup.pipeline.dbt.is_some());
         let mut seen = lock(&raid.seen);
         let last = seen.as_ref().unwrap_or(&raid.setup.pipeline);
         let loaded = self.reread(&settings, last);
@@ -580,7 +627,7 @@ impl Runner {
                 now
             }
             // Someone is in the middle of something in gremlin.yml. The steps still do what they did.
-            Err(_) if raid.order.is_none() => self.now(&raid.setup).pipeline,
+            Err(_) if raid.order.is_none() => self.now(&raid.setup, raid.steps.first().copied().unwrap_or_default()).pipeline,
             Err(_) => bail!(EDITED),
         };
         raid.unless_edited(&settings, &now)?;
@@ -670,9 +717,14 @@ impl Runner {
         self.step_done();
 
         let silent = raid.silent();
-        let maker = if raid.order.is_some() { "model" } else { "step" };
+        let only_dbt = raid.setup.pipeline.only_dbt();
+        let makers = match &raid.order {
+            Some(_) if only_dbt => "models",
+            Some(_) => "steps or models",
+            None => "steps",
+        };
         let kept = format!(
-            "When nothing came in, everything after {} stayed the same. That's what happens when the {maker}s there keep what they got in earlier runs. Then I only break rows that they've seen before, and new ones with the same mistakes can still get through.",
+            "When nothing came in, everything after {} stayed the same. That's what happens when the {makers} there keep what they got in earlier runs. Then I only break rows that they've seen before, and new ones with the same mistakes can still get through.",
             target.name
         );
         let notes = |control: &Round, restless: &Restless, blind: &BTreeSet<(Way, String)>, remarks: &[String], left: usize| {
@@ -801,9 +853,9 @@ impl Runner {
             if trials.quiet {
                 trials.notes.retain(|note| *note != kept);
                 trials.notes.push(format!(
-                    "Whatever I did, nothing after {} changed, so this says nothing about your checks. That's what happens when a {maker} only takes rows that it hasn't seen before{}.",
+                    "Whatever I did, nothing after {} changed, so this says nothing about your checks. That's what happens when {makers} only take rows that they haven't seen before{}.",
                     target.name,
-                    if raid.order.is_some() { "" } else { ", or when it fills that table again itself" }
+                    if only_dbt { "" } else { ", or when they fill that table again themselves" }
                 ));
             }
         });
@@ -830,7 +882,7 @@ impl Stage<'_> {
     fn play(&self, place: &Own, damage: &Damage, restless: &Restless) -> Result<Option<Played>> {
         for _ in 0..TRIES {
             let played = self.play_once(place, damage, restless)?;
-            if !played.as_ref().is_some_and(|played| played.mixed) {
+            if !played.as_ref().is_some_and(|played| played.torn) {
                 return Ok(played);
             }
         }
@@ -856,22 +908,21 @@ impl Stage<'_> {
             played.round.looks = all.map(|node| (node.id.clone(), self.untouched(node))).collect();
             return Ok(Some(played));
         }
-        if let Some(order) = &raid.order {
-            return self.build(&mut crew, &start, order, damage, restless);
-        }
 
         let steps = raid.steps();
         let filled = place.catalog(&mut crew.clients[0])?;
         // A trigger can write in more than one table.
         let mut written = compare(&start, &filled).written;
         written.insert(raid.raw.name.clone());
-        let due = crew.hit(&raid.project, None, &with_views(&written, &filled), &BTreeSet::new());
+        let due = crew.hit(&raid.project, |_| false, (&with_views(&written, &filled), &BTreeSet::new()), false);
         crew.due.extend(due);
         let mut blocked = self.check(&mut crew, &steps, false, damage, &mut played)?;
         // The step that had its turn last.
         let mut last = setup.pipeline.loads(target).last().copied().unwrap_or_default();
         // These didn't get their turn, or didn't get to the end.
         let mut left: Vec<&Step> = Vec::new();
+        // And neither did these, although dbt itself did.
+        let mut waiting: HashSet<&str> = HashSet::new();
         for (i, step) in steps.iter().enumerate() {
             if shift.cancelled() {
                 return Ok(None);
@@ -888,16 +939,31 @@ impl Stage<'_> {
             }
             last = raid.steps[i];
             let limit = usual.map(|usual| usual * 10 + EXTRA);
-            if damage.is_any() {
+            let (in_dbt, tested) = (step.work == Work::Dbt, setup.pipeline.follows_dbt(step));
+            // dbt only leaves something behind in a folder of Gremlin's own.
+            if damage.is_any() && !in_dbt {
                 lock(self.dirt).steps.insert(step.name.clone());
             }
-            let turn = Turn { setup, at: raid.steps[i], output: &Output::default(), shift, limit, order: &Order::default(), tell: &|_| {} };
+            let order = raid.order.clone().filter(|_| in_dbt).unwrap_or_default();
+            let turn = Turn { setup, at: raid.steps[i], output: &Output::default(), shift, limit, order: &order, tell: &|_| {} };
             let act = self.runner.act(&turn, &mut crew, |now, _| raid.unless_edited(&now.settings, &now.pipeline))?;
             if !act.marks.is_empty() {
                 lock(self.dirt).add(&step.name, damage.is_any(), &act.marks, &lock(&self.runner.notebook).files);
                 self.runner.save()?;
             }
             self.watch(Some(&crew))?;
+            if in_dbt {
+                if shift.cancelled() {
+                    return Ok(None);
+                }
+                if self.runner.unless_edited(raid)? {
+                    return Ok(Some(Played { torn: true, ..Played::default() }));
+                }
+            }
+            if act.late {
+                let who = if setup.pipeline.only_dbt() { "dbt".into() } else { format!("The step {}", step.name) };
+                played.late.get_or_insert(format!("{who} took far longer than with good data, so I stopped it."));
+            }
             if let Some(why) = &act.failed {
                 let mine = |node: &&Node| made_by(node, &step.name) && node.kind != Kind::Origin;
                 let first = raid.line.iter().map(|i| &raid.project.nodes[*i]).find(mine);
@@ -912,16 +978,12 @@ impl Stage<'_> {
                     node,
                     step: Some(step.name.clone()),
                     stops: true,
-                    message: Some(setup.secrets.hide(why)),
+                    message: Some(act.secrets.hide(why)),
                     changed: raid.project.nodes.iter().filter(changed).map(|node| node.id.clone()).collect(),
                     ..Alarm::default()
                 });
-                if act.late {
-                    let why = format!("The step {} took far longer than with good data, so I stopped it.", step.name);
-                    played.late.get_or_insert(why);
-                }
                 // Nobody looks any more at what it did until then.
-                let due = crew.hit(&raid.project, Some(step), &act.touched, &act.change.gone);
+                let due = crew.hit(&raid.project, |node| raid.makes(step, node), (&act.touched, &act.change.gone), tested);
                 crew.due.extend(due);
                 left.push(steps[i]);
                 blocked = true;
@@ -929,16 +991,19 @@ impl Stage<'_> {
             }
             played.round.done.insert(step.name.clone());
             if !shift.cancelled() {
-                if damage.is_any() {
-                    played.odd = played.odd.take().or_else(|| self.odd(step, &act, damage));
-                } else {
+                if !damage.is_any() {
                     lock(self.dirt).steps.remove(&step.name);
                     self.learn(step, &act);
+                } else if !in_dbt {
+                    played.odd = played.odd.take().or_else(|| self.odd(step, &act, damage));
                 }
             }
-            let due = crew.hit(&raid.project, Some(step), &act.touched, &act.change.gone);
+            let due = crew.hit(&raid.project, |node| raid.makes(step, node), (&act.touched, &act.change.gone), tested);
             crew.due.extend(due);
-            blocked = self.check(&mut crew, &steps[i + 1..], false, damage, &mut played)?;
+            let stopped = in_dbt && self.hear(&act, &mut crew, &mut played);
+            let missing = raid.line.iter().map(|i| &raid.project.nodes[*i]).filter(|node| !act.report.is_fine(&node.id));
+            waiting.extend(missing.map(|node| node.id.as_str()));
+            blocked = self.check(&mut crew, &steps[i + 1..], false, damage, &mut played)? || stopped;
         }
         if !blocked && !shift.cancelled() {
             self.check(&mut crew, &[], true, damage, &mut played)?;
@@ -946,10 +1011,9 @@ impl Stage<'_> {
         if shift.cancelled() {
             return Ok(None);
         }
-        played.round.waiting = std::mem::take(&mut crew.due);
+        played.round.waiting.append(&mut crew.due);
         // Whatever still has to be made, and what's made from that. A step without a table knows best itself whether it had its turn.
         let project = &raid.project;
-        let mut waiting: HashSet<&str> = HashSet::new();
         for node in project.nodes.iter().filter(|node| left.iter().any(|step| made_by(node, &step.name))) {
             waiting.insert(&node.id);
             let after = project.after(&node.id).into_iter().map(|i| &project.nodes[i]);
@@ -974,7 +1038,8 @@ impl Stage<'_> {
         let raid = self.raid;
         let watched: HashSet<&str> = raid.watched().into_iter().map(|node| node.id.as_str()).collect();
         // Nothing here writes in these, or it had its turn before the broken data got there.
-        for node in raid.after().filter(|node| !watched.contains(node.id.as_str()) || raid.early.contains(&node.id)) {
+        let still = |node: &&Node| raid.shows(node) && (!watched.contains(node.id.as_str()) || raid.early.contains(&node.id));
+        for node in raid.after().filter(still) {
             round.looks.insert(node.id.clone(), self.untouched(node));
         }
         // When nothing stops, the others get their turn as well, and so does the next run.
