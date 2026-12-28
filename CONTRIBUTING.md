@@ -25,7 +25,7 @@ Scripts for Blender make everything that you see in the world. [The models in th
 
 1. Put the new version in `engine/Cargo.toml`, and what's new in `CHANGELOG.md`. That text also becomes the page of the release. `make check` puts the version in `Cargo.lock`.
 2. When that's on `main`, tag it: `git tag v0.1.0 && git push origin v0.1.0`.
-3. GitHub runs all the tests again, builds the program for every kind of computer, and installs and tries it on several of them. If everything works, there's a draft on [the releases page](https://github.com/henrikbernard/pipe-gremlin/releases).
+3. GitHub runs all the tests again, builds the program for every kind of computer, and installs and tries it on several of them. If everything works, there's a draft on [the releases page](https://github.com/henrikbernard/pipe-gremlin/releases). Sometimes GitHub has no Mac free and gives up on a job. Then choose "Re-run failed jobs" on the page of that run.
 4. Read the draft and publish it. From then on, the installer gets that version.
 
 `make download` makes the download for your own kind of computer and tries it, without a release. On Linux it needs Docker. A pull request that changes something in `download/` does that for all of them.

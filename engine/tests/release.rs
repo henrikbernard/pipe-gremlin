@@ -1455,7 +1455,10 @@ fn a_release_waits_until_another_program_is_done() {
 /// Ends this program at once, without any cleaning up. Unlike an abort, being killed leaves no core dump.
 fn die() -> ! {
     #[cfg(unix)]
-    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    if rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL).is_ok() {
+        // On a Mac, that takes a moment.
+        thread::sleep(Duration::from_secs(10));
+    }
     std::process::abort()
 }
 

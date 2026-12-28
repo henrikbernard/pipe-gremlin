@@ -515,14 +515,10 @@ fn stops_when_someone_asks() {
     let Some(shop) = shop() else { return };
     let runner = shop.open();
     run(&runner, all());
-    shop.write("models/marts/slow.sql", "select pg_sleep(60), count(*) from {{ ref('stg_orders') }}");
+    shop.write("models/marts/slow.sql", "select count(*) as n, pg_sleep(60)::text as nap from {{ ref('stg_orders') }}");
     let going = runner.clone();
     let working = thread::spawn(move || run(&going, all()));
-    let start = Instant::now();
-    while !runner.states().get("table.dbt_me_marts.slow").is_some_and(|state| state.status == Status::Running) {
-        assert!(start.elapsed() < Duration::from_secs(60), "{:?}", statuses(&runner));
-        thread::sleep(Duration::from_millis(20));
-    }
+    until_it_sleeps(&shop, "");
     let asked = Instant::now();
     runner.stop();
     assert!(working.join().unwrap().stopped);

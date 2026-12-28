@@ -4,7 +4,7 @@
 
 mod lab;
 
-use std::fs;
+use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
 
 use gremlin::{
     floor::{Factory, RunRequest, Status},
@@ -349,12 +349,13 @@ fn a_file_can_have_any_name() {
         ("last.sql", "CREATE OR REPLACE VIEW last AS SELECT n FROM marts;"),
     ];
     let Some(lab) = lab(&yml, &files) else { return };
-    let runner = ready(&lab);
-    let names: Vec<_> = fs::read_dir(lab.dir.path().join("out")).unwrap().map(|file| file.unwrap().file_name()).collect();
-    // Not every file system takes such a name.
-    if names.iter().all(|name| name.to_str().is_some()) {
+    // Not every file system takes such a name, and some change it. The one of a Mac doesn't take it.
+    let odd = lab.dir.path().join(OsStr::from_bytes(b"caf\xe9.txt"));
+    if fs::write(&odd, "").is_err() || !fs::read_dir(lab.dir.path()).unwrap().any(|file| file.unwrap().path() == odd) {
         return;
     }
+    fs::remove_file(odd).unwrap();
+    let runner = ready(&lab);
     run(&runner, all());
     assert!(built(&runner) && next(&runner) == "last marts");
     same(verdicts(&runner.project(), &raid(&runner, "table.public.raw", &["lost"])), &[("lost", "Missed: > last")]);
