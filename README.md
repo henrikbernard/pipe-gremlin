@@ -21,6 +21,8 @@ gremlin open <path>  # your own project
 
 It needs Linux with glibc 2.28 or newer, such as Debian 10, Ubuntu 20.04 or RHEL 8, or macOS 11 or newer. The processor has to be x86-64 or ARM64. There's no version for Windows or Alpine yet.
 
+Before a version comes out, GitHub installs it and tries it on AlmaLinux 8, Debian 12, Ubuntu 24.04, Fedora, Arch Linux, macOS 15 and macOS 26. It should work on macOS 11 to 14 as well, but nobody has tried that yet.
+
 You can also get a file from [the releases](https://github.com/henrikbernard/pipe-gremlin/releases), [check it](SECURITY.md#the-downloads) and put the program in there wherever you like. If a browser got it on a Mac, run `xattr -d com.apple.quarantine gremlin` once, because it isn't signed by Apple. Or [build it yourself](CONTRIBUTING.md#build-it-yourself).
 
 ## Walk around
