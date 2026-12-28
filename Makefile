@@ -1,4 +1,4 @@
-# Builds and checks the Rust engine and the 3D world. The Python app needs no build.
+# Builds and checks the Rust engine and the 3D world.
 CARGO ?= cargo
 PROJECT ?= examples/harbour-bikes
 

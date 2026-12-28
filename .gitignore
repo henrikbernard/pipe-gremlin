@@ -1,4 +1,4 @@
-# Pipe Gremlin runtime data, uploaded datasets & exports
+# Data of the old Python app, which can still be on your disk
 .pipe_gremlin_data/
 *.db
 *.db-wal
@@ -28,7 +28,6 @@ build/
 
 # Blender local outputs & backups
 art/look/
-blender/out/
 *.blend1
 *.blend2
 
