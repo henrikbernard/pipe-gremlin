@@ -5,35 +5,54 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Every release starts with this too.
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
-  gremlin:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_PASSWORD: throwaway
-        ports: ["5432:5432"]
-        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
-    env:
-      GREMLIN_TEST_DB: postgresql://postgres:throwaway@127.0.0.1:5432/postgres
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # Every attack throws a whole database away. This Postgres is a throwaway too, so it doesn't have to wait for the disk.
-      - name: Speed up Postgres
-        run: docker exec ${{ job.services.postgres.id }} psql -U postgres -q -c 'ALTER SYSTEM SET fsync = off' -c 'SELECT pg_reload_conf()'
+      # The tests start their own Postgres in Docker.
+      - name: Get Postgres
+        if: runner.os == 'Linux'
+        run: docker pull --quiet postgres:17
+
+      # A Mac has no Docker here. Every attack throws a whole database away, so this one doesn't wait for the disk either.
+      - name: Start Postgres
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          brew install --quiet postgresql@17
+          bin=$(brew --prefix postgresql@17)/bin
+          password=$(openssl rand -hex 16)
+          echo "$password" > "$RUNNER_TEMP/password"
+          "$bin/initdb" --pgdata "$RUNNER_TEMP/postgres" --username postgres --pwfile "$RUNNER_TEMP/password" --auth scram-sha-256 --encoding UTF8 --locale en_US.UTF-8
+          "$bin/pg_ctl" --pgdata "$RUNNER_TEMP/postgres" --log "$RUNNER_TEMP/postgres.log" --options '-c fsync=off -c max_connections=300' --wait start
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "GREMLIN_TEST_DB=postgresql://postgres:$password@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
 
       # One of the tests runs the example project without dbt.
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - run: python3 -m pip install -r examples/harbour-cafe/requirements.txt 'dbt-core>=1.12,<2' 'dbt-postgres>=1.11,<2'
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -47,12 +66,16 @@ jobs:
 
       # Compiling DuckDB takes most of the time, so keep it between runs.
       # A new Rust version can't use the old build, so it gets its own.
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             engine/target
           key: engine-${{ runner.os }}-rust-${{ steps.rust.outputs.version }}-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml') }}
+
+      - name: Check the scripts
+        if: runner.os == 'Linux'
+        run: shellcheck download/*.sh engine/tests/*.sh
 
       - name: Build and check the engine and the world
         run: make check

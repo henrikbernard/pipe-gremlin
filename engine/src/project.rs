@@ -243,6 +243,17 @@ impl Project {
         Loader::new(site, None)?.load()
     }
 
+    /// Says what Gremlin needs, when this folder has nothing in it that it knows.
+    pub fn expect(root: &Path) -> Result<()> {
+        if !root.join("dbt_project.yml").exists() {
+            bail!(
+                "There's no dbt_project.yml or gremlin.yml in {}, so there's no project here. To try Gremlin without one: gremlin example",
+                root.display()
+            );
+        }
+        Ok(())
+    }
+
     pub fn name(root: &Path) -> Result<String> {
         Ok(read_project(root)?.1)
     }

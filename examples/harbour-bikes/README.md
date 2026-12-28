@@ -1,9 +1,10 @@
 # Harbour Bikes
 
-A small dbt project for trying Pipe Gremlin: two months of made-up bike trips.
+A small dbt project for trying Pipe Gremlin: two months of made-up bike trips. `gremlin example` makes
+a copy of it and opens that. To open it again later, run this in its folder:
 
 ```bash
-gremlin open examples/harbour-bikes
+gremlin open
 ```
 
 ## Something is wrong, on purpose

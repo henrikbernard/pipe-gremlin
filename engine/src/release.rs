@@ -405,6 +405,7 @@ impl Pad {
         let yard = if pipeline::exists(&root) {
             Yard::Own
         } else {
+            Project::expect(&root)?;
             let room = Room::new(&root)?;
             let warehouse = Arc::new(Warehouse::without_workshop(&root, &room.path)?);
             Yard::Dbt { warehouse, spill: Mutex::new(Some(room)) }

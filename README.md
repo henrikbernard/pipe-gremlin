@@ -4,14 +4,26 @@ Your data pipeline becomes a factory. Raw tables are mines, models are machines,
 
 ![A dbt project as a factory. The gremlin stands next to a table with a red lamp and says that 51 of its rows have a station_id that matches nothing.](docs/world.webp)
 
-You need [Rust](https://rustup.rs) 1.90 or newer, Node.js 22 and a C++ compiler. The first build also compiles DuckDB, which takes several minutes.
+## Install it
+
+On Linux or a Mac:
 
 ```bash
-make open                                  # builds everything and opens the example
-engine/target/release/gremlin open <path>  # opens your own project
+curl -fsSL https://github.com/henrikbernard/pipe-gremlin/releases/latest/download/install.sh | sh
 ```
 
-The [example](examples/harbour-bikes/README.md) has a mistake in its data for you to find and fix.
+That puts one program in `~/.local/bin` and changes nothing else. Run it again for a newer version.
+
+```bash
+gremlin example      # a small project with a mistake in its data, for you to find and fix
+gremlin open <path>  # your own project
+```
+
+It needs Linux with glibc 2.28 or newer, such as Debian 10, Ubuntu 20.04 or RHEL 8, or macOS 11 or newer. The processor has to be x86-64 or ARM64. There's no version for Windows or Alpine yet.
+
+You can also get a file from [the releases](https://github.com/henrikbernard/pipe-gremlin/releases), [check it](SECURITY.md#the-downloads) and put the program in there wherever you like. If a browser got it on a Mac, run `xattr -d com.apple.quarantine gremlin` once, because it isn't signed by Apple. Or [build it yourself](CONTRIBUTING.md#build-it-yourself).
+
+## Walk around
 
 | Key | |
 | --- | --- |

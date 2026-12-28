@@ -2,6 +2,7 @@ pub mod attack;
 pub mod blueprint;
 pub mod dbt;
 pub mod engine;
+pub mod example;
 pub mod files;
 pub mod floor;
 pub mod jinja;

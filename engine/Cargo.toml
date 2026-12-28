@@ -29,6 +29,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 walkdir = "2"
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["fs", "process", "system"] }
 
 [dev-dependencies]

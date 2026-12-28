@@ -4,6 +4,14 @@
 
 If you discover a security vulnerability in Pipe Gremlin, please open a private security advisory on GitHub rather than filing a public issue.
 
+## The Downloads
+
+- GitHub's own computers build every download, from the code of the tag with that version. [The steps](.github/workflows/release.yml) are in this repository. They don't use anything that another run left behind.
+- The installer gets everything over `https`, and refuses a file with another checksum than the release says. That catches a damaged file. To be sure that a file really came from this repository, also when someone else could have changed the release, let the [GitHub CLI](https://cli.github.com) check it: `gh attestation verify gremlin-linux-x64.tar.gz --repo henrikbernard/pipe-gremlin`. That works for `install.sh` too.
+- The installer never uses `sudo` and never changes the settings of your shell. It leaves another program alone if that's called `gremlin` too.
+- The program isn't signed by Apple.
+- Gremlin never looks for updates and sends nothing to anyone. With a dbt project on Postgres it starts your own dbt, and that sends anonymous usage data to its makers unless you turned that off.
+
 ## What Gremlin Protects, and What It Can't
 
 - It listens on `127.0.0.1` only, and answers only to a random key that changes on every start. The key is in the printed link, after the `#`, so the browser never sends it as part of an address. The page keeps it for that tab only and not in a cookie, because browsers share cookies between all ports of a computer. Don't share the link: whoever has it can read your data and release to production. The browser that Gremlin opens itself goes through `.gremlin/open.html`, a page that only you can read, with a link that works only once. Links on a command line would be visible to other users of the computer.

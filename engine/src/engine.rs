@@ -97,6 +97,7 @@ struct Board {
 impl Engine {
     pub fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize().with_context(|| format!("There is no folder {}", root.display()))?;
+        Project::expect(&root)?;
         let site = Site::workshop(&root);
         let project = Project::load(&site)?;
         let warehouse = Arc::new(Warehouse::open(&root)?);

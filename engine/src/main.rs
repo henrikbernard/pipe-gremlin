@@ -22,6 +22,7 @@ use gremlin::{
     attack::{Outcome, Report, State as Fate},
     dbt::is_hook,
     engine::Engine,
+    example,
     floor::{CheckStatus, Factory, Floor, Job, RaidRequest, RunRequest, RunState, Status, Stopped},
     pipeline,
     production::{Entry, What},
@@ -46,11 +47,16 @@ enum Action {
         /// The folder with dbt_project.yml or gremlin.yml
         #[arg(default_value = ".")]
         project: PathBuf,
-        #[arg(long, default_value_t = 4747)]
-        port: u16,
-        /// Only print the link
-        #[arg(long)]
-        no_browser: bool,
+        #[command(flatten)]
+        window: Window,
+    },
+    /// Make a small project with a mistake in its data, and open that
+    Example {
+        /// The folder to put it in
+        #[arg(default_value = "harbour-bikes")]
+        folder: PathBuf,
+        #[command(flatten)]
+        window: Window,
     },
     /// Build a project and check its data, without the world
     Run(RunArgs),
@@ -74,6 +80,15 @@ enum Action {
     Refresh(TargetArgs),
     /// List everything that was released
     Releases(TargetArgs),
+}
+
+#[derive(Args)]
+struct Window {
+    #[arg(long, default_value_t = 4747)]
+    port: u16,
+    /// Only print the link
+    #[arg(long)]
+    no_browser: bool,
 }
 
 #[derive(Args)]
@@ -125,7 +140,8 @@ struct RunArgs {
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Action::Open { project, port, no_browser } => open(project, port, no_browser),
+        Action::Open { project, window } => open(project, window),
+        Action::Example { folder, window } => example(folder, window),
         Action::Run(args) => run(args),
         Action::Attack { project, select, minutes } => attack(project, select, minutes),
         Action::Deploy(args) => deploy(args),
@@ -147,7 +163,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn open(project: PathBuf, port: u16, no_browser: bool) -> Result<bool> {
+fn example(folder: PathBuf, window: Window) -> Result<bool> {
+    let fresh = example::unpack(&folder)?;
+    let folder = folder.canonicalize()?;
+    if fresh {
+        println!(
+            "The example is in {}. Something is wrong with its data, so you have something to fix. README.md says more.\n",
+            folder.display()
+        );
+    } else {
+        println!("The example was already in {}, so this is how you left it.\n", folder.display());
+    }
+    open(folder, window)
+}
+
+fn open(project: PathBuf, Window { port, no_browser }: Window) -> Result<bool> {
     let (workshop, pad): (Arc<dyn Factory>, _) = if pipeline::exists(&project) {
         let runner = Arc::new(Runner::open(&project)?);
         let pad = Arc::new(Pad::beside_own(&runner));
@@ -221,9 +251,9 @@ fn browse(link: &Path) -> bool {
 #[cfg(unix)]
 fn outlives_terminal() -> bool {
     static OUTLIVES: LazyLock<bool> = LazyLock::new(|| {
-        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let ignored = status.lines().find_map(|line| u64::from_str_radix(line.strip_prefix("SigIgn:")?.trim(), 16).ok());
-        ignored.is_some_and(|signals| signals & 1 != 0)
+        let mut now = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: Without a new action it only writes down what happens now, and it returns 0 when it did.
+        unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), now.as_mut_ptr()) == 0 && now.assume_init().sa_sigaction == libc::SIG_IGN }
     });
     *OUTLIVES
 }
