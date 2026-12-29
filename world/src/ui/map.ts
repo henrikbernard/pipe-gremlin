@@ -6,7 +6,7 @@ import { h } from "./dom";
 
 const css = (color: number) => `#${color.toString(16).padStart(6, "0")}`;
 
-export function miniMap(world: World): HTMLElement {
+export function miniMap(world: World, onChoose: (id: string) => void): HTMLElement {
   const [width, height] = [230, 150];
   const canvas = h("canvas", { class: "map", role: "img", "aria-label": "Map of the factory. Press / to find a machine by name.", title: "Click to go there" });
   const ratio = Math.min(devicePixelRatio, 2);
@@ -65,7 +65,7 @@ export function miniMap(world: World): HTMLElement {
     if (!place) return;
     const [x, z] = [(e.offsetX - view.x) / view.scale, (e.offsetY - view.z) / view.scale];
     const nearest = [place.pad, ...place.nodes].reduce((a, b) => (Math.hypot(b.x - x, b.z - z) < Math.hypot(a.x - x, a.z - z) ? b : a));
-    world.travel(nearest.id);
+    onChoose(nearest.id);
   });
   return canvas;
 }

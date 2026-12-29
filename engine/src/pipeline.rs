@@ -1352,6 +1352,8 @@ impl Wanted {
             needs: vec![node.into()],
             sql: Ok(self.sql.clone()),
             dbt: None,
+            rule: None,
+            file: None,
         }
     }
 }

@@ -1,8 +1,6 @@
 // Every colour in the world. The ground is quiet, so machines, belts and data stand out.
 export const COLORS = {
   sky: 0xd9d6c3,
-  /** The sky over a release. */
-  dusk: 0xb4c4d6,
   grass: 0x7c8a5a,
   grassDark: 0x66754a,
   dirt: 0x9a8a63,
@@ -26,6 +24,13 @@ export const COLORS = {
   eye: 0xffd54a,
   /** Lines and names on the ground. */
   chalk: 0xf6f1dd,
+} as const;
+
+/** The light in the workshop, over a release and over a change that someone tries: the air, the sky above it and the sun. */
+export const LIGHT = {
+  workshop: { air: COLORS.sky, sky: 0xe6ecf2, sun: 0xffe3b8 },
+  release: { air: 0xb4c4d6, sky: 0xc4d8f5, sun: 0xe4e6ff },
+  try: { air: 0xe3c3a4, sky: 0xffe2c8, sun: 0xffc488 },
 } as const;
 
 /** One colour per raw table. Items keep the colours of the tables they came from. */

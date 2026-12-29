@@ -429,6 +429,11 @@ impl Jinja {
         self.macros.contains(name) || BUILTIN_CHECK_NAMES.contains(&name)
     }
 
+    /// Whether this is one of dbt's own checks, and not the project's own version of it.
+    pub fn is_builtin(&self, name: &str) -> bool {
+        BUILTIN_CHECK_NAMES.contains(&name) && !self.macros.contains(name)
+    }
+
     pub fn add_ref(&self, name: &str, relation: Relation) {
         lock(&self.scope).refs.insert(name.into(), relation);
     }
@@ -482,10 +487,11 @@ impl Jinja {
         CALLS.set(0);
         RETURNED.set(None);
         let source = format!("{}{}", self.prelude, text);
-        let text = self.env.render_str(&source, ()).map(|s| s.trim().to_string()).map_err(|e| explain(&e))?;
+        let result = self.env.render_str(&source, ());
+        // Whatever goes wrong after that can be because of it.
         match lock(&self.scope).unsupported.take() {
             Some(why) => Err(why),
-            None => Ok(text),
+            None => result.map(|text| text.trim().to_string()).map_err(|e| explain(&e)),
         }
     }
 }
@@ -818,6 +824,8 @@ mod tests {
         let mut j = jinja();
         let this = Relation::table("w", "main", "t");
         let error = j.compile("select {% if graph.nodes %}1{% else %}2{% endif %}", &this, Map::new(), false).unwrap_err();
+        assert_eq!(error, format!("graph.nodes isn't {NOT_YET}"));
+        let error = j.compile("select {{ graph.nodes | length }}", &this, Map::new(), false).unwrap_err();
         assert_eq!(error, format!("graph.nodes isn't {NOT_YET}"));
         let error = j.compile("{{ run_query(sql='select 1') }}", &this, Map::new(), false).unwrap_err();
         assert!(error.contains("isn't supported"), "{error}");

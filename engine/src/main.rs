@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     io::{BufRead, ErrorKind, IsTerminal, Write},
+    iter,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -21,15 +22,19 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use gremlin::{
     attack::{Outcome, Report, State as Fate},
     dbt::is_hook,
+    desk::{self, Answer, Ask, Reached},
     engine::Engine,
     example,
-    floor::{CheckStatus, Factory, Floor, Job, RaidRequest, RunRequest, RunState, Status, Stopped},
+    floor::{CheckState, CheckStatus, Factory, Floor, Job, RaidRequest, RunRequest, RunState, Status, Stopped},
     pipeline,
     production::{Entry, What},
     project::{Check, Kind, Node, Project, Way},
     release::{Cargo, Change, Line, NO_TARGETS, Pad, Stage, State, Wish, shell_word},
+    rig::{self, News, Rig, Tally, Turn},
     runner::Runner,
     server::{self, App},
+    trail::{self, Stop, Trail, group},
+    warehouse::Rows,
 };
 
 /// Walk around inside your data pipeline: a dbt project, or code of your own that's described in gremlin.yml.
@@ -60,6 +65,27 @@ enum Action {
     },
     /// Build a project and check its data, without the world
     Run(RunArgs),
+    /// Show what the changes you made since the last run do to your checks and tables, without doing it
+    Try {
+        /// The folder with dbt_project.yml. Build it first with "gremlin run"
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// Build incremental models from scratch
+        #[arg(long)]
+        full_refresh: bool,
+    },
+    /// Find out where a problem starts: from the check that failed back to the data or the code that's behind it
+    Fix {
+        /// The folder with dbt_project.yml. Build it first with "gremlin run"
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// Only this model, seed, source or check. Without this, it's about the first thing that's wrong
+        #[arg(long, value_name = "NAME")]
+        select: Option<String>,
+        /// Only print a task for your coding agent
+        #[arg(long)]
+        task: bool,
+    },
     /// Let the gremlin break copies of your raw data, and see what your checks notice
     Attack {
         /// The folder with dbt_project.yml or gremlin.yml. Build it first with "gremlin run"
@@ -143,6 +169,8 @@ fn main() -> ExitCode {
         Action::Open { project, window } => open(project, window),
         Action::Example { folder, window } => example(folder, window),
         Action::Run(args) => run(args),
+        Action::Try { project, full_refresh } => attempt(project, full_refresh),
+        Action::Fix { project, select, task } => fix(project, select, task),
         Action::Attack { project, select, minutes } => attack(project, select, minutes),
         Action::Deploy(args) => deploy(args),
         Action::Undo(args) => undo(args),
@@ -178,14 +206,14 @@ fn example(folder: PathBuf, window: Window) -> Result<bool> {
 }
 
 fn open(project: PathBuf, Window { port, no_browser }: Window) -> Result<bool> {
-    let (workshop, pad): (Arc<dyn Factory>, _) = if pipeline::exists(&project) {
+    let (workshop, pad, rig): (Arc<dyn Factory>, _, _) = if pipeline::exists(&project) {
         let runner = Arc::new(Runner::open(&project)?);
         let pad = Arc::new(Pad::beside_own(&runner));
-        (runner, pad)
+        (runner, pad, None)
     } else {
         let engine = Arc::new(Engine::open(&project)?);
-        let pad = Arc::new(Pad::beside(&engine));
-        (engine, pad)
+        let (pad, rig) = (Arc::new(Pad::beside(&engine)), Arc::new(Rig::beside(&engine)));
+        (engine, pad, Some(rig))
     };
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let home = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -198,6 +226,7 @@ fn open(project: PathBuf, Window { port, no_browser }: Window) -> Result<bool> {
         let app = Arc::new(App {
             workshop: workshop.clone(),
             pad: pad.clone(),
+            rig,
             key: server::new_key()?,
             ticket: Mutex::new((!no_browser).then(|| ticket.clone())),
             address: listener.local_addr()?,
@@ -307,7 +336,7 @@ fn run(args: RunArgs) -> Result<bool> {
     for notice in &project.notices {
         eprintln!("Note: {notice}");
     }
-    let request = RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh, load: args.load };
+    let request = RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh, load: args.load, tried: None };
     let plan = engine.plan(&request)?;
     let planned = plan.ids();
     let run = followed(&engine, || engine.execute(plan))?;
@@ -318,7 +347,7 @@ fn run(args: RunArgs) -> Result<bool> {
 fn run_steps(args: RunArgs) -> Result<bool> {
     let runner = Arc::new(Runner::open(&args.project)?);
     let node = args.select.as_deref().map(|name| find(&runner.project(), name)).transpose()?;
-    let request = RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh, load: args.load };
+    let request = RunRequest { node, downstream: args.downstream, full_refresh: args.full_refresh, load: args.load, tried: None };
     let plan = runner.plan(&request)?;
     let (scope, whole) = (plan.scope(), args.select.is_none());
     stop_when_asked(runner.clone())?;
@@ -495,6 +524,279 @@ impl Lines {
             }
         }
     }
+}
+
+/// Tries the files as they are now. Returns false when that doesn't end well.
+fn attempt(folder: PathBuf, full_refresh: bool) -> Result<bool> {
+    if pipeline::exists(&folder) {
+        bail!("{}", rig::NOT_YET);
+    }
+    let wish = rig::Wish { full_refresh };
+    let engine = match desk::reach(&folder, &Ask::Try(wish.clone()), || println!("The world is open, so that's where this happens…"))? {
+        Reached::Open(engine) => Arc::new(*engine),
+        Reached::Told(answer) => {
+            let Answer::Try(state) = said(answer)? else { bail!("That's no answer to this") };
+            tell_edits(&state.edits);
+            tried(&state);
+            return ends_well(&state);
+        }
+    };
+    let rig = Rig::beside(&engine);
+    stop_when_asked(engine)?;
+    let mut events = rig.subscribe();
+    let state = thread::scope(|scope| {
+        scope.spawn(|| {
+            let (mut lines, mut stage) = (Lines::default(), String::new());
+            while let Some(event) = next(&mut events) {
+                lines.show(&event);
+                if event["type"] == "rig" {
+                    let rig = &event["rig"];
+                    let now = rig["stage"].as_str().unwrap_or_default();
+                    match now {
+                        "building" if !rig["id"].is_null() && rig["edits"].as_array().is_some_and(|edits| !edits.is_empty()) => {
+                            tell_edits(&serde_json::from_value::<Vec<rig::Edit>>(rig["edits"].clone()).unwrap_or_default());
+                            println!("Building what that touches, next to the workshop…");
+                        }
+                        "comparing" if stage != now => println!("Comparing it with the last run…"),
+                        "done" | "empty" => return,
+                        _ => {}
+                    }
+                    stage = now.into();
+                }
+            }
+        });
+        let _ending = Ending(|| if thread::panicking() { rig.discard() } else { rig.announce() });
+        rig.work(rig.start()?, &wish)
+    })?;
+    tried(&state);
+    ends_well(&state)
+}
+
+/// Shows where a problem starts, or writes that as a task for a coding agent.
+fn fix(folder: PathBuf, select: Option<String>, task: bool) -> Result<bool> {
+    if pipeline::exists(&folder) {
+        bail!("{}", trail::NOT_YET);
+    }
+    let trail = match desk::reach(&folder, &Ask::Trail(select.clone()), || ())? {
+        Reached::Open(engine) => engine.trail(select.as_deref())?.map(Box::new),
+        Reached::Told(answer) => {
+            let Answer::Trail(trail) = said(answer)? else { bail!("That's no answer to this") };
+            trail
+        }
+    };
+    match trail {
+        Some(trail) if task => print!("{}", trail.task(None)),
+        Some(trail) => followed_back(&trail),
+        // A script that only wants the task gets nothing then.
+        None => {
+            eprintln!("Nothing is wrong{}, as far as the last run knows.", select.map(|name| format!(" with {name}")).unwrap_or_default())
+        }
+    }
+    Ok(true)
+}
+
+/// What the Gremlin that has the project open said.
+fn said(answer: Answer) -> Result<Answer> {
+    match answer {
+        Answer::No(why) => bail!("{why}"),
+        answer => Ok(answer),
+    }
+}
+
+fn followed_back(trail: &Trail) {
+    println!("{}{}\n", trail.what, if trail.warns { ", which only warns" } else { "" });
+    if trail.edited {
+        println!("  Some files changed since the last run. This is about how they were then.");
+    }
+    trail.said.iter().for_each(|line| println!("  {line}"));
+    let place = |stop: &Stop| stop.column.as_ref().map_or(stop.name.clone(), |column| format!("{}.{column}", stop.name));
+    if trail.stops.len() > 1 {
+        println!("\nThe way back");
+        let width = trail.stops.iter().map(|stop| place(stop).chars().count()).max().unwrap_or(0);
+        for stop in &trail.stops {
+            let least = if stop.at_least { "at least " } else { "" };
+            let rows = stop.rows.zip(stop.total).map(|(rows, total)| format!("{least}{} of {} rows", group(rows), group(total)));
+            println!("{}", format!("  {:<width$}  {}", place(stop), rows.unwrap_or_default()).trim_end());
+        }
+    }
+    if let Some(rows) = trail.rows.as_ref().filter(|rows| !rows.rows.is_empty()) {
+        println!("\nRows in {}", trail.place);
+        let column = trail.stops.iter().rfind(|stop| stop.name == trail.place).and_then(|stop| stop.column.as_deref());
+        grid(rows, column).iter().for_each(|line| println!("  {line}"));
+    }
+    println!("\nFiles: {}", trail.files.join(", "));
+    if !trail.holds.is_empty() {
+        println!("Waiting for this: {}", some(&trail.holds, 12));
+    }
+    for other in trail.others.iter().take(8) {
+        println!("Also wrong: {} (--select {})", other.what, shell_word(&other.id));
+    }
+    if trail.others.len() > 8 {
+        println!("… and {} more.", trail.others.len() - 8);
+    }
+    println!("\n\"gremlin fix --task\" writes this as a task for your coding agent. \"gremlin try\" shows what a change does.");
+}
+
+/// Some rows in columns, as many as there's room for. The column that it's about is always there.
+fn grid(rows: &Rows, about: Option<&str>) -> Vec<String> {
+    const CELL: usize = 24;
+    const ROOM: usize = 100;
+    let short = |text: &str| {
+        let start: String = text.chars().take(CELL + 1).collect();
+        trail::tame(&if start.chars().count() > CELL { start.chars().take(CELL - 1).collect::<String>() + "…" } else { start })
+    };
+    let columns: Vec<Vec<String>> = (0..rows.columns.len())
+        .map(|i| {
+            iter::once(short(&rows.columns[i].name))
+                .chain(rows.rows.iter().map(|row| row[i].as_deref().map_or("-".into(), short)))
+                .collect()
+        })
+        .collect();
+    let width = |i: usize| columns[i].iter().map(|cell| cell.chars().count()).max().unwrap_or(0);
+    let is_it = |i: &usize| about.is_some_and(|about| about.split(", ").any(|name| name == rows.columns[*i].name));
+    let mut left = ROOM.saturating_sub((0..columns.len()).filter(is_it).map(|i| width(i) + 2).sum());
+    let fits: Vec<usize> = (0..columns.len())
+        .filter(|i| {
+            let fits = is_it(i) || width(*i) + 2 <= left;
+            left = if is_it(i) { left } else { left.saturating_sub(width(*i) + 2) };
+            fits
+        })
+        .collect();
+    let line =
+        |n: usize| fits.iter().map(|i| format!("{:<1$}", columns[*i][n], width(*i))).collect::<Vec<_>>().join("  ").trim_end().to_string();
+    let more = if fits.len() < columns.len() { "  …" } else { "" };
+    (0..=rows.rows.len()).map(|n| line(n) + if n == 0 { more } else { "" }).collect()
+}
+
+fn tell_edits(edits: &[rig::Edit]) {
+    let edited = |edit: &rig::Edit| {
+        let how = match edit.change {
+            Change::New => " (new)",
+            Change::Gone => " (gone)",
+            _ => "",
+        };
+        format!("{}{how}", edit.path)
+    };
+    println!("Changed since the last run: {}", some(&edits.iter().map(edited).collect::<Vec<_>>(), 12));
+}
+
+/// Prints what a change does.
+fn tried(state: &rig::State) {
+    let rows = |n: u64| if n == 1 { "1 bad row".into() } else { format!("{} bad rows", group(n)) };
+    let mut lines: Vec<(&str, &str, String)> = Vec::new();
+    for fault in &state.faults {
+        let how = match () {
+            () if fault.elsewhere => " now, also without your change",
+            () if fault.new || fault.waited => "",
+            () => " either",
+        };
+        lines.push(("✗", &fault.name, format!("can't be built{how}.{}", indented(&fault.message))));
+    }
+    for light in &state.lights {
+        let found = |state: &Option<CheckState>| state.as_ref().and_then(|state| state.failures).map(rows);
+        let now = light.now.as_ref();
+        let is = |status: CheckStatus| now.is_some_and(|now| now.status == status);
+        let trouble = now.filter(|_| is(CheckStatus::Error)).map(|now| indented(now.message.as_deref().unwrap_or_default()));
+        let finds = match (trouble, found(&light.now)) {
+            (Some(why), _) => format!("can't run.{why}"),
+            _ if is(CheckStatus::Passed) => "finds nothing".into(),
+            (None, Some(rows)) => format!("finds {rows}"),
+            (None, None) => "can't look".into(),
+        };
+        let warns = if now.is_some_and(|now| now.status == CheckStatus::Failed && !now.stops) { ", but only warns" } else { "" };
+        let what = match light.turn {
+            Turn::Fixed => format!("found {}, and now it's fine", found(&light.was).unwrap_or("something wrong".into())),
+            Turn::Back => "couldn't look, and now it's fine".into(),
+            Turn::New if is(CheckStatus::Passed) => "is new, and it's fine".into(),
+            Turn::New => format!("is new, and {finds}{warns}"),
+            Turn::Broken => format!("was fine, and now it {finds}{warns}"),
+            Turn::Still if light.elsewhere => format!("{finds} now{warns}, also without your change"),
+            Turn::Still if light.waited() => format!("couldn't look before, and now it {finds}{warns}"),
+            Turn::Still => format!("still {finds}{warns}"),
+            Turn::Gone => match light.missed {
+                Some(missed) if missed > 0 => format!("is gone. It would still find {}", rows(missed)),
+                _ => "is gone".into(),
+            },
+            Turn::Weaker => match light.missed {
+                Some(missed) if light.overlooks() => format!("{finds}{warns}. Before your change, it would find {}", rows(missed)),
+                _ if is(CheckStatus::Error) => finds,
+                _ if is(CheckStatus::Failed) => format!("{finds}, but only warns now"),
+                _ => "would only warn now".into(),
+            },
+            Turn::Changed if is(CheckStatus::Passed) => "isn't the same check any more, and it's fine".into(),
+            Turn::Changed => format!("isn't the same check any more, and {finds}"),
+        };
+        let doubt = if light.unsure { ". But I can't tell whether it finds as much as before" } else { "" };
+        let mark = match light.turn {
+            Turn::Fixed | Turn::Back => "✓",
+            _ if light.fails() || matches!(light.turn, Turn::Gone | Turn::Weaker) => "✗",
+            _ if is(CheckStatus::Passed) => "✓",
+            _ => "!",
+        };
+        lines.push((mark, &light.name, what + doubt));
+    }
+    if !lines.is_empty() {
+        println!("\nChecks");
+        let width = lines.iter().map(|(_, name, _)| name.chars().count()).max().unwrap_or(0);
+        lines.iter().for_each(|(mark, name, what)| println!("{mark} {name:<width$}  {what}"));
+    }
+    if !state.items.is_empty() {
+        println!("\nTables");
+        let items = state.items.iter().map(|item| {
+            let what = match &item.stuck {
+                // Why it can't be built is above. The others wait for something.
+                Some(_) if state.faults.iter().any(|fault| fault.node == item.cargo.node) => "can't be built any more".into(),
+                Some(why) => format!("isn't built any more.{}", indented(why)),
+                None => what_changes(&item.cargo),
+            };
+            (&item.cargo, if item.back { "built again" } else { news(item.cargo.change) }, what)
+        });
+        table(&items.collect::<Vec<_>>());
+        if state.same > 0 {
+            println!("  {} more stay the same.", state.same);
+        }
+    }
+    let outlets: Vec<String> = state
+        .outlets
+        .iter()
+        .map(|outlet| {
+            let what = match outlet.news {
+                News::Other => "gets other data",
+                News::Back => "gets new data again",
+                News::Stuck => "doesn't get any new data",
+            };
+            format!("  {} {what}", outlet.name)
+        })
+        .collect();
+    if !outlets.is_empty() {
+        println!("\nOutside the project\n{}", outlets.join("\n"));
+    }
+    println!();
+    for note in &state.notes {
+        println!("! {note}");
+    }
+    let Tally { passed, failed, warned, open } = state.tally;
+    let warned = if warned > 0 { format!(", {warned} only warn{}", if warned == 1 { "s" } else { "" }) } else { String::new() };
+    let open = if open > 0 { format!(", {open} couldn't look") } else { String::new() };
+    let check = if passed == 1 { "check passes" } else { "checks pass" };
+    println!("{passed} {check}, {failed} fail{warned}{open}.");
+    state.said.iter().for_each(|line| println!("{line}"));
+    if state.good() && !state.outdated {
+        println!("This was only a try. \"gremlin run\" makes it real.");
+    }
+}
+
+/// Whether the next run ends well with the files that are there now.
+fn ends_well(state: &rig::State) -> Result<bool> {
+    if state.outdated {
+        bail!("Some files changed while I was trying this, so that's not what the next run does. Try it again.");
+    }
+    Ok(state.good())
+}
+
+/// A message that follows a sentence. With more than one line, it goes under that.
+fn indented(text: &str) -> String {
+    if text.contains('\n') { format!("\n    {}", text.lines().collect::<Vec<_>>().join("\n    ")) } else { format!(" {text}") }
 }
 
 /// Whether anything is made from this, apart from other raw data. A view makes nothing, but people can look at one that nothing
@@ -723,11 +1025,11 @@ fn deploy(args: DeployArgs) -> Result<bool> {
 }
 
 /// Tells whoever listens that it's over. Otherwise nobody would hear about something that ended before it began.
-struct Ending<'a>(&'a Pad);
+struct Ending<F: Fn()>(F);
 
-impl Drop for Ending<'_> {
+impl<F: Fn()> Drop for Ending<F> {
     fn drop(&mut self) {
-        if thread::panicking() { self.0.discard() } else { self.0.announce() }
+        self.0();
     }
 }
 
@@ -765,7 +1067,7 @@ fn rehearsal<T>(pad: &Arc<Pad>, work: impl FnOnce() -> Result<T>) -> Result<T> {
                 }
             }
         });
-        let _ending = Ending(pad);
+        let _ending = Ending(|| if thread::panicking() { pad.discard() } else { pad.announce() });
         patiently(pad, work)
     })
 }
@@ -811,17 +1113,7 @@ fn show(state: &State) {
     if matches!(state.stage, Stage::Ready | Stage::Settled) {
         println!();
         let changed: Vec<&Cargo> = state.cargo.iter().filter(|item| item.change != Change::Same).collect();
-        let (name, kind) = (|c: &&Cargo| c.name.chars().count(), |c: &&Cargo| word(c.kind).len());
-        let (names, kinds) = (changed.iter().map(name).max().unwrap_or(0), changed.iter().map(kind).max().unwrap_or(0));
-        for item in &changed {
-            let (mark, words) = match item.change {
-                Change::New => ("+", "new"),
-                Change::Shuffled => ("~", "other order"),
-                Change::Gone => ("-", "goes away"),
-                _ => ("~", "changed"),
-            };
-            println!("{mark} {:<names$}  {:<kinds$}  {words:<11}  {}", item.name, word(item.kind), what_changes(item));
-        }
+        table(&changed.iter().map(|item| (*item, news(item.change), what_changes(item))).collect::<Vec<_>>());
         let same = state.cargo.len() - changed.len();
         match (changed.len(), same) {
             (0, _) if state.stage == Stage::Settled => println!("All {same} tables and views are the same as in production."),
@@ -850,6 +1142,29 @@ fn show(state: &State) {
         }
     }
     remarks(state);
+}
+
+/// What happens to every one of these tables, in columns.
+fn table(items: &[(&Cargo, &str, String)]) {
+    let names = items.iter().map(|(item, ..)| item.name.chars().count()).max().unwrap_or(0);
+    let kinds = items.iter().map(|(item, ..)| word(item.kind).len()).max().unwrap_or(0);
+    for (item, words, what) in items {
+        let mark = match item.change {
+            Change::New => "+",
+            Change::Gone => "-",
+            _ => "~",
+        };
+        println!("{mark} {:<names$}  {:<kinds$}  {words:<11}  {what}", item.name, word(item.kind));
+    }
+}
+
+fn news(change: Change) -> &'static str {
+    match change {
+        Change::New => "new",
+        Change::Shuffled => "other order",
+        Change::Gone => "goes away",
+        _ => "changed",
+    }
 }
 
 fn word(kind: Kind) -> &'static str {
@@ -1081,18 +1396,6 @@ fn alarms(project: &Project, report: &Report) -> String {
     };
     let comma = if check.is_some() { "" } else { "," };
     if alarms.len() > 1 { format!("{what}{comma} and {} more", alarms.len() - 1) } else { what }
-}
-
-fn group(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 #[cfg(test)]

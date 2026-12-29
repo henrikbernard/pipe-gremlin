@@ -31,6 +31,9 @@ export function isOwnCode(project: Project): boolean {
   return project.way === "own";
 }
 
+/** Whether Gremlin can follow a problem back to where it starts, and try a change. */
+export const canFix = (project: Project) => project.way === "dbt";
+
 /** On Postgres, the dbt that someone has does the work. This is for when that's all there is. */
 export function isDbtOnPostgres(project: Project): boolean {
   return project.way === "dbt-on-postgres";
@@ -141,7 +144,8 @@ export interface Remark {
   node?: string;
 }
 
-export function remark(project: Project, states: States, run: Run, index = 0): Remark {
+/** `follow` says whether pressing F is about this project right now. */
+export function remark(project: Project, states: States, run: Run, index = 0, follow = true): Remark {
   const found = problems(project, states);
   const anything = project.nodes.some((n) => (states[n.id]?.status ?? "new") !== "new");
   if (run.running) return { text: run.raid ? `${progressIn(run)}.` : run.now ? `Running ${run.now}. ${run.done} of ${run.total} done.` : `${run.done} of ${run.total} steps done.` };
@@ -156,10 +160,10 @@ export function remark(project: Project, states: States, run: Run, index = 0): R
     const more = found.length > 1 ? ` (${(index % found.length) + 1} of ${found.length})` : "";
     const crashed = node.kind === "step" || node.kind === "origin" ? "it stopped with an error" : node.makers.length && isOwnCode(project) && !isInDbt(project, node) ? "the step that makes it stopped with an error" : "it can't be built";
     const why = worst ? failureText(worst.check, worst.result.failures ?? 0) : node.error ? "it can't be built" : state?.status === "error" ? crashed : "a check couldn't run";
-    return { node: node.id, text: `${node.name}: ${why}.${more}` };
+    return { node: node.id, text: `${node.name}: ${why}.${more}${follow && canFix(project) ? " Press F and I'll show you where it starts." : ""}` };
   }
   const changed = project.nodes.find((n) => states[n.id]?.status === "changed");
-  if (changed) return { node: changed.id, text: `${changed.name} has changed since it was built. Press R to rebuild.` };
+  if (changed) return { node: changed.id, text: `${changed.name} has changed since it was built. ${canFix(project) ? "Press T to see what that does, or R to rebuild." : "Press R to rebuild."}` };
   const waiting = project.nodes.filter((n) => states[n.id]?.status !== "built" && !isLeftOut(project, n)).length;
   if (waiting) return { text: `${waiting === 1 ? "1 machine hasn't" : `${count(waiting)} machines haven't`} been built yet. Press R to run the factory.` };
   const checks = project.nodes.flatMap((n) => n.checks.map((c) => states[n.id]?.checks[c.id]?.status));

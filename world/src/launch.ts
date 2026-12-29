@@ -47,7 +47,7 @@ export function rowsOf({ change, before, after }: Cargo): string {
   return before === null || before === after ? rowsText(after) : `${count(before)} → ${rowsText(after)}`;
 }
 
-const inWords = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+export const inWords = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
 
 /** The names of tables, or the first few of them. */
 export function namesText(tables: string[]): string {
@@ -73,8 +73,7 @@ export function targetRecipe(project: Project): { code: string; where: string } 
 
 /** What's different about one table or view, one thing per line. */
 export function differences(item: Cargo): string[] {
-  const { before, after, arriving, leaving } = item;
-  const columns = (list: { name: string }[]) => `${list.length === 1 ? "the column" : "the columns"} ${inWords(list.map((c) => c.name))}`;
+  const { before, after } = item;
   if (item.change === "same") {
     if (item.kind !== "view") return ["Production has exactly this already."];
     // Its rows come from somewhere else, and those can change.
@@ -84,10 +83,16 @@ export function differences(item: Cargo): string[] {
   if (item.change === "new") return [after === null ? "Production doesn't have this yet." : `Production doesn't have this yet. It gets ${rowsText(after)}.`];
   if (item.change === "shuffled") return ["The same rows, in another order."];
   if (item.change === "gone") return [`The new version throws this away${before === null ? "" : `, with ${rowsText(before)}`}. An undo brings it back.`];
+  return changesIn(item);
+}
+
+/** What's different between two versions of the same table or view. */
+export function changesIn(item: Cargo): string[] {
+  const { before, after, arriving, leaving } = item;
+  const columns = (list: { name: string }[]) => `${list.length === 1 ? "the column" : "the columns"} ${inWords(list.map((c) => c.name))}`;
   const lines: (string | false)[] = [
     before !== null && after !== null && before !== after && `It goes from ${count(before)} to ${rowsText(after)}.`,
-    arriving !== null && leaving !== null && arriving + leaving > 0
-      && `${rowsText(arriving)} ${arriving === 1 ? "is" : "are"} new, and ${rowsText(leaving)} ${leaving === 1 ? "goes" : "go"}. A row that changes counts as both.`,
+    arriving !== null && leaving !== null && comings(arriving, leaving),
     item.added.length > 0 && `It gets ${columns(item.added)}.`,
     item.gone.length > 0 && `It loses ${columns(item.gone)}. Whatever reads that breaks.`,
     ...item.retyped.map(([name, was, becomes]) => `${name} was ${was} and becomes ${becomes}.`),
@@ -97,6 +102,13 @@ export function differences(item: Cargo): string[] {
   ];
   const found = lines.filter((line) => line !== false);
   return found.length ? found : ["The query behind it is different."];
+}
+
+/** The rows that come and go. */
+function comings(arriving: number, leaving: number): string | false {
+  if (!leaving) return arriving > 0 && `It gets ${count(arriving)} new ${arriving === 1 ? "row" : "rows"}.`;
+  if (!arriving) return `It loses ${rowsText(leaving)}.`;
+  return `${rowsText(arriving)} ${arriving === 1 ? "is" : "are"} new, and ${rowsText(leaving)} ${leaving === 1 ? "goes" : "go"}. A row that changes counts as both.`;
 }
 
 /** What production gets, in one sentence. */
@@ -152,9 +164,11 @@ export function rocketOn(pad: Pad, run: Run | null): Rocket {
 }
 
 /** What the name plates of the machines that change something say while you look at a release. */
-export function platesOf(pad: Pad): Map<string, string> {
-  const word = (item: Cargo) => (item.change === "changed" && item.before !== item.after ? "" : CHANGE_TEXT[item.change].toLowerCase());
-  return new Map(changed(pad).map((item) => [item.node, [rowsOf(item), word(item)].filter(Boolean).join(" · ")]));
+export const platesOf = (pad: Pad) => new Map(changed(pad).map((item) => [item.node, plateOf(item)]));
+
+export function plateOf(item: Cargo): string {
+  const word = item.change === "changed" && item.before !== item.after ? "" : CHANGE_TEXT[item.change].toLowerCase();
+  return [rowsOf(item), word].filter(Boolean).join(" · ");
 }
 
 /** What Gremlin did to production. */

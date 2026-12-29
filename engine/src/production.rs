@@ -478,7 +478,7 @@ pub fn functions(conn: &Connection, database: &str) -> Result<BTreeSet<Place>> {
 
 /// Leaves out what says nothing about the query: where something was in its text, and names that are in there
 /// twice.
-fn boil_down(tree: &mut Json) {
+pub(crate) fn boil_down(tree: &mut Json) {
     visit(tree, &mut |node| {
         let named = node.contains_key("qualified_name");
         let again = |key: &str| named && ["catalog", "catalog_name", "schema", "schema_name"].contains(&key);
@@ -579,7 +579,7 @@ fn unparse(conn: &Connection, tree: &Json) -> Result<String> {
 
 /// The tree of a query. "a || b || c" is one step deeper than "a || b", and DuckDB goes on for a thousand of
 /// those. A tree like that needs a lot of stack, so a release does all of its work on a thread that has it.
-fn parse(conn: &Connection, sql: &str) -> Result<Json> {
+pub(crate) fn parse(conn: &Connection, sql: &str) -> Result<Json> {
     let sql = query_of(sql);
     // A PIVOT, for example, only works inside something else.
     for sql in [sql, &format!("SELECT * FROM ({sql}\n)")] {
@@ -666,6 +666,19 @@ pub fn reads_by_name(conn: &Connection, sql: &str, database: &str, places: &BTre
         _ => None,
     });
     full.filter(|(first, place)| first.eq_ignore_ascii_case(database) && places.contains(place)).map(|(_, place)| place).collect()
+}
+
+/// Which of these tables a query reads in this database without ref(): by their full name, or without saying in which database they are.
+pub fn reads_past_ref(conn: &Connection, sql: &str, database: &str, places: &BTreeSet<Place>) -> BTreeSet<Place> {
+    let Ok(mut tree) = parse(conn, sql) else { return reads_by_name(conn, sql, database, places) };
+    let found = tables_in(&mut tree).into_iter().filter_map(|names| match &names[..] {
+        [first, schema, name] => first.eq_ignore_ascii_case(database).then(|| place(schema, name)),
+        [first, name] if first.eq_ignore_ascii_case(database) => Some(place("main", name)),
+        [schema, name] => Some(place(schema, name)),
+        [name] => Some(place("main", name)),
+        _ => None,
+    });
+    found.filter(|place| places.contains(place)).collect()
 }
 
 /// A table that a query in a rehearsal reads from somewhere else than these databases. `makes` has what this
@@ -1700,7 +1713,7 @@ mod tests {
         let file = dir.path().join("large");
         fs::write(&file, "x").unwrap();
         let shifts = crate::floor::Shifts::default();
-        let shift = shifts.start(true).unwrap();
+        let shift = shifts.start(crate::floor::Purpose::Release).unwrap();
         assert_eq!(hash_file(&file, &shift).unwrap(), hex(&Sha256::digest("x")));
         let stopping = std::thread::spawn(move || shifts.stop());
         while !shift.cancelled() {

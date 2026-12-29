@@ -1,5 +1,5 @@
 // What the gremlin did to a copy of a raw table, and whether anybody noticed.
-import { api, type Advice, type Attack, type Evidence, type Project, type ProjectNode, type Report, type Run, type Trial } from "../api";
+import { api, type Advice, type Attack, type Evidence, type Place, type Project, type ProjectNode, type Report, type Run, type Trial } from "../api";
 import { count } from "../flow";
 import { isOwnCode, progressIn } from "../health";
 import { happened, RESULT_TEXT, sorted, triesOf, troubleIn, verdictText, type Try } from "../trial";
@@ -18,8 +18,8 @@ export interface AttackView {
   node: ProjectNode;
   trial: Trial | undefined;
   run: Run;
-  /** The id of the release that this is about, and whatever happened to that is over. Null for the workshop. */
-  release: string | null;
+  /** Null for the workshop. Whatever happened to a release is over. */
+  place: Place;
   /** While something is going on, nothing else can start. */
   busy: boolean;
   /** Changes when the table could have other columns, or when it's another table altogether. */
@@ -64,10 +64,10 @@ export class AttackList {
     return this.list.querySelector(`[data-attack="${CSS.escape(id)}"]`);
   }
 
-  private async fetch({ node, release }: AttackView, asked: string): Promise<void> {
+  private async fetch({ node, place }: AttackView, asked: string): Promise<void> {
     let [attacks, trouble]: [Attack[], string | null] = [[], null];
     try {
-      attacks = await api.attacks(node.id, release);
+      attacks = await api.attacks(node.id, place);
     } catch (error) {
       trouble = (error as Error).message;
     }
@@ -79,7 +79,7 @@ export class AttackList {
   }
 
   private redraw(): void {
-    const { project, node, trial, run, release, busy } = this.view!;
+    const { project, node, trial, run, place, busy } = this.view!;
     const here = run.running && run.raid === node.id;
     const tries = triesOf(this.attacks, trial);
     const stale = trial?.reports.some((r) => r.outdated) ?? false;
@@ -89,10 +89,10 @@ export class AttackList {
     const some = been && left.length > 0 && !stale;
     const label = here ? progressIn(run) : some ? `Try the other ${count(left.length)}` : been ? "Try everything again" : `Break a copy in ${count(left.length)} ways`;
     const intro = [
-      been || here ? null : release ? note("The gremlin didn't attack this one.") : note(`Would your checks notice if ${node.name} arrived broken? ${isOwnCode(project) ? OWN_CODE : "The gremlin breaks a copy, builds everything after it in a throwaway database and looks at what comes out. Your data and your factory stay as they are."}`),
+      been || here ? null : place ? note("The gremlin didn't attack this one.") : note(`Would your checks notice if ${node.name} arrived broken? ${isOwnCode(project) ? OWN_CODE : "The gremlin breaks a copy, builds everything after it in a throwaway database and looks at what comes out. Your data and your factory stay as they are."}`),
       stale && !busy ? h("p", { class: "stale" }, "The project has changed since the gremlin was here. Try again to see what your checks notice now.") : null,
       this.trouble ? note(this.trouble) : null,
-      this.attacks.length && !release ? h("div", { class: "actions" }, h("button", { class: left.length || stale ? "primary" : null, disabled: busy, onclick: () => this.events.onAttack(node.id, some ? left : []) }, label)) : null,
+      this.attacks.length && !place ? h("div", { class: "actions" }, h("button", { class: left.length || stale ? "primary" : null, disabled: busy, onclick: () => this.events.onAttack(node.id, some ? left : []) }, label)) : null,
     ];
     swap(this.intro, ...intro.filter((part) => part !== null));
 
@@ -117,7 +117,7 @@ export class AttackList {
   }
 
   private card({ attack, report, unclear, result }: Try, verdict: string, old: boolean): HTMLElement {
-    const { project, node, release, busy } = this.view!;
+    const { project, node, place, busy } = this.view!;
     const open = this.opened === attack.id;
     const said = report && troubleIn(report);
     const toggle = () => {
@@ -133,7 +133,7 @@ export class AttackList {
         said ? h("pre", { class: "message" }, said) : null,
         h("div", { class: "actions" },
           report && happened(report) ? h("button", { disabled: busy, onclick: () => this.events.onWatch(node.id, attack.id) }, "Show on the map") : null,
-          release ? null : h("button", { disabled: busy, onclick: () => this.events.onAttack(node.id, [attack.id]) }, report || unclear ? "Try again" : "Try only this one"),
+          place ? null : h("button", { disabled: busy, onclick: () => this.events.onAttack(node.id, [attack.id]) }, report || unclear ? "Try again" : "Try only this one"),
         ),
         ...(report ? this.proof(project, attack, report) : []),
       ) : null,
@@ -141,12 +141,12 @@ export class AttackList {
   }
 
   private proof(project: Project, attack: Attack, report: Report): HTMLElement[] {
-    const { release, version } = this.view!;
-    const key = JSON.stringify({ ...report, outdated: false, version: release ? version : "" });
+    const { place, version } = this.view!;
+    const key = JSON.stringify({ ...report, outdated: false, version: place ? version : "" });
     const found = this.evidence.get(key);
     if (found === undefined) {
       this.evidence.set(key, "Looking at the evidence…");
-      api.evidence(report.node, report.id, release)
+      api.evidence(report.node, report.id, place)
         .then((evidence) => this.evidence.set(key, evidence), (error: Error) => this.evidence.set(key, error.message))
         .then(() => this.view && this.redraw());
     }

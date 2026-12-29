@@ -20,7 +20,7 @@ use serde_json::{Map, Value as Json};
 
 use crate::{
     blueprint::{Blueprint, Link, PLAIN, make_all, pour},
-    floor::{CheckState, CheckStatus, Shift, Shifts, Status},
+    floor::{CheckState, CheckStatus, Purpose, Shift, Shifts, Status},
     jinja::{Relation, asked, quote_ident},
     lineage::{Said, has_name},
     pipeline::{Settings, Step, table_id},
@@ -498,7 +498,7 @@ impl Dbt {
         let parse = || {
             let (output, shifts) = (Output::default(), Shifts::default());
             output.listen(Box::new(|line| hear(line, None)));
-            let shift = shifts.start(false)?;
+            let shift = shifts.start(Purpose::Workshop)?;
             let (command, place) = (self.command("parse", database, ""), &self.seat.root);
             let ending = process::run(&command, place, &told(harmless(around)), &output, &shift, Some(PATIENCE))?;
             output.close();
@@ -1302,6 +1302,8 @@ impl Manifest {
                 needs: near.iter().map(|(_, id)| id.clone()).filter(|other| *other != id).collect(),
                 sql,
                 dbt: Some(print),
+                rule: None,
+                file: None,
             };
             checks.push((unique.clone(), Place::Check(id.clone(), unique.clone())));
             nodes.get_mut(&id).expect("It's in the list").checks.push(check);

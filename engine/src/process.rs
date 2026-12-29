@@ -270,10 +270,10 @@ mod tests {
     use std::{thread, time::Instant};
 
     use super::*;
-    use crate::floor::Shifts;
+    use crate::floor::{Purpose, Shifts};
 
     fn say(command: &str) -> (Option<String>, String) {
-        let (output, shift) = (Output::default(), Shifts::default().start(false).unwrap());
+        let (output, shift) = (Output::default(), Shifts::default().start(Purpose::Workshop).unwrap());
         let settings = [("GIVEN".to_string(), Some("here".to_string())), ("HOME".to_string(), None)].into();
         let ending = run(command, Path::new("/"), &settings, &output, &shift, None).unwrap();
         (ending, output.text())
@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn has_only_so_much_time() {
-        let (output, shift, start) = (Output::default(), Shifts::default().start(false).unwrap(), Instant::now());
+        let (output, shift, start) = (Output::default(), Shifts::default().start(Purpose::Workshop).unwrap(), Instant::now());
         let within = |command: &str, limit| run(command, Path::new("/"), &BTreeMap::new(), &output, &shift, Some(limit)).unwrap();
         // Also when it says that everything went well.
         let late = within("trap 'exit 0' TERM; echo hi; sleep 60 & wait", Duration::from_secs(1));
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn can_be_stopped() {
         let shifts = Shifts::default();
-        let shift = shifts.start(false).unwrap();
+        let shift = shifts.start(Purpose::Workshop).unwrap();
         let output = Output::default();
         let start = Instant::now();
         thread::scope(|scope| {

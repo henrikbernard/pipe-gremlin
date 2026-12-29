@@ -1,5 +1,21 @@
 # Changes
 
+## Not released yet
+
+For dbt projects on DuckDB, Gremlin now helps you to fix things:
+
+- Press `F` at a red lamp, or run `gremlin fix`, to see where a problem starts: in which table, which column and which rows. It also writes a task for your coding agent.
+- Press `T`, or run `gremlin try`, to see what a change does to your checks, your tables and the dashboards behind them, before you run it for real.
+- When you undo a change in your files, the lamps go back to what the last run said. And a seed only counts as changed when there's something else in it.
+
+[Fixing a problem](https://github.com/henrikbernard/pipe-gremlin/blob/main/docs/fixing.md) says how.
+
+Fixed:
+
+- After walking from one raw table to the next, a click on **Break a copy** could still break a copy of the first one. **Details**, after watching two attacks, could show the first one too.
+- When a link to a database led to another file halfway through a rehearsal, that rehearsal could wait forever.
+- When you went back to the workshop while a rehearsal was only just starting, it still took you to the release a moment later.
+
 ## 0.1.0
 
 The first version that you can download.

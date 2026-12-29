@@ -18,6 +18,13 @@ pub fn has_name(text: &str, name: &str) -> bool {
     text.windows(name.len()).any(|part| part[0].eq_ignore_ascii_case(first) && part.eq_ignore_ascii_case(name))
 }
 
+/// Whether some SQL uses this word itself, so not only in a comment or a text. With () behind it, it has to be a function.
+pub fn uses_word(sql: &str, word: &str) -> bool {
+    let (word, is_call) = word.strip_suffix("()").map_or((word, false), |word| (word, true));
+    let is_it = |after: &[Token]| after[0].is(word) && (!is_call || after.get(1) == Some(&Token::Sign('(')));
+    split(sql).iter().any(|tokens| (0..tokens.len()).any(|at| is_it(&tokens[at..])))
+}
+
 /// The way some SQL calls a table.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Mention {
@@ -958,6 +965,13 @@ mod tests {
         assert!(
             has_name("select * from \"Orders\"", "Orders") && !has_name("select * from raw.order", "orders") && !has_name("", "orders")
         );
+    }
+
+    #[test]
+    fn knows_which_words_are_really_in_there() {
+        let sql = "select now (), Current_Date, 'random()' as a, b.today /* uuid() */ from b -- today()";
+        assert!(["now()", "now", "current_date", "today", "b"].iter().all(|word| uses_word(sql, word)));
+        assert!(!["random()", "uuid()", "today()", "current", "current_date()"].iter().any(|word| uses_word(sql, word)));
     }
 
     #[test]

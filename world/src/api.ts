@@ -262,6 +262,114 @@ export interface Pad {
   last: Entry | null;
 }
 
+/** A place where a trail passes: a machine, and the column that it's about there. */
+export interface Stop {
+  node: string;
+  name: string;
+  column: string | null;
+  /** How many rows there have what's wrong, and how many there are. */
+  rows: number | null;
+  total: number | null;
+  /** Whether there can be more of them, because the gremlin only followed some of the rows. */
+  at_least: boolean;
+}
+
+/** From a red light back to where it starts. */
+export interface Trail {
+  /** The machine that isn't right, and the check that says so. Without a check, it can't be built. */
+  node: string;
+  check: string | null;
+  what: string;
+  /** Whether it only warns, so that nothing waits for it. */
+  warns: boolean;
+  /** The way back, starting with that machine. */
+  stops: Stop[];
+  /** The machines that should have had a value but don't, back to the first of them. */
+  lacks: Stop[];
+  /** The machine to look at, and whether it starts there for sure. If not, that's just as far as the trail goes. */
+  cause: string;
+  found: boolean;
+  said: string[];
+  /** Some of the rows that it's about, and the name of the machine that they are in. */
+  rows: Rows | null;
+  place: string;
+  /** The names of what waits for this. */
+  holds: string[];
+  /** What else is wrong: the id of the check, or of the machine that can't be built. */
+  others: { id: string; what: string }[];
+  files: string[];
+  raw: string[];
+  /** Whether someone edited the project since the run that this is about. */
+  edited: boolean;
+}
+
+/** What a change does to one table or view. */
+export interface Item extends Cargo {
+  /** It isn't new, but the last run didn't get as far as building it. */
+  back: boolean;
+  /** Why it isn't built any more, although the last run did that. */
+  stuck: string | null;
+}
+
+/** What a change does to one check. */
+export interface Light {
+  node: string;
+  check: string;
+  /** What people call it. */
+  name: string;
+  /** With `changed`, it isn't the same check any more, but it's fine, just like before. */
+  turn: "fixed" | "broken" | "still" | "back" | "new" | "gone" | "weaker" | "changed";
+  /** What it said before and what it says now. Null when it isn't there. */
+  was: CheckState | null;
+  now: CheckState | null;
+  /** How many bad rows its old version would find now, if that isn't used any more. */
+  missed: number | null;
+  /** The values that are in its list now, and weren't before. */
+  allows: string[];
+  /** Whether it was fine in the last run, but not with the same files now. */
+  elsewhere: boolean;
+  /** Whether it's another check now, and nobody can tell if it finds as much as the old one. */
+  unsure: boolean;
+}
+
+/** A machine that can't be built. */
+export interface Fault {
+  node: string;
+  name: string;
+  message: string;
+  /** Whether it worked before, or wasn't there. */
+  new: boolean;
+  /** Whether nobody could tell before, because something in front of it was wrong. */
+  waited: boolean;
+  /** Whether it worked in the last run, but not with the same files now. */
+  elsewhere: boolean;
+}
+
+export type Verdict = "same" | "fixed" | "fine" | "weaker" | "red" | "broken";
+
+/** Everything there is to know about the change that someone tried. */
+export interface Rig {
+  stage: "empty" | "building" | "comparing" | "done";
+  id: string;
+  full_refresh: boolean;
+  /** The files that aren't what they were in the last run. */
+  edits: { path: string; change: Cargo["change"] }[];
+  verdict: Verdict | null;
+  said: string[];
+  faults: Fault[];
+  lights: Light[];
+  items: Item[];
+  /** How many tables and views stay the same. */
+  same: number;
+  /** What it means for whatever uses the data outside the project. */
+  outlets: { node: string; name: string; news: "other" | "back" | "stuck" }[];
+  tally: { passed: number; failed: number; warned: number; open: number };
+  notes: string[];
+  /** Whether someone edited the project since then. */
+  outdated: boolean;
+  until: number | null;
+}
+
 export interface Wish {
   target: string;
   from?: number | null;
@@ -269,15 +377,20 @@ export interface Wish {
   no_attacks?: boolean;
 }
 
+/** Which factory something happens in: the real one, the release on the launch pad, or the change that someone tries. */
+export type Where = "workshop" | "release" | "try";
+
 export type ServerEvent =
-  | { type: "all"; workshop: Factory; pad: Pad; release: Factory | null }
+  /** `rig` is null when Gremlin can't try changes in this kind of project yet. */
+  | { type: "all"; workshop: Factory; pad: Pad; release: Factory | null; rig: Rig | null; try: Factory | null }
   | { type: "pad"; pad: Pad }
-  | ({ type: "snapshot"; release: boolean } & Factory)
-  | { type: "node"; release: boolean; id: string; state: NodeState }
-  | { type: "run"; release: boolean; run: Run }
-  | { type: "attack"; release: boolean; report: Report; notes: string[] }
+  | { type: "rig"; rig: Rig }
+  | ({ type: "snapshot"; floor: Where } & Factory)
+  | { type: "node"; floor: Where; id: string; state: NodeState }
+  | { type: "run"; floor: Where; run: Run }
+  | { type: "attack"; floor: Where; report: Report; notes: string[] }
   /** Someone changed the files, and there's nothing wrong with them. */
-  | { type: "files"; release: boolean }
+  | { type: "files"; floor: Where }
   /** With `files` it's about what's in them, so another version of them can solve it. */
   | { type: "trouble"; message: string; files?: boolean };
 
@@ -338,27 +451,36 @@ async function ask<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 const query = (values: Record<string, string>) => new URLSearchParams(values).toString();
-/** A question about the workshop, or about a release. That one has to be named, because there can be another one by now. */
-const about = (release: string | null, values: Record<string, string>) => query(release === null ? values : { ...values, release });
+/** What a question is about. A release and a try have to be named, because there can be another one by now. Null for the workshop. */
+export type Place = { release: string } | { attempt: string } | null;
+const about = (place: Place, values: Record<string, string>) => query({ ...values, ...place });
 const post = <T = object>(path: string, body: object) =>
   ask<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 export const api = {
-  rows: (node: string, release: string | null) => ask<Rows>(`/api/rows?${about(release, { node })}`),
-  code: (node: string, release: string | null) => ask<Code[]>(`/api/code?${about(release, { node })}`),
-  output: (node: string, release: string | null) => ask<Code[]>(`/api/output?${about(release, { node })}`),
-  columns: (node: string, release: string | null) => ask<(string | null)[][]>(`/api/columns?${about(release, { node })}`),
-  failures: (node: string, check: string, release: string | null) => ask<Rows>(`/api/failures?${about(release, { node, check })}`),
-  run: (options: { node?: string; downstream?: boolean; full_refresh?: boolean; load?: boolean } = {}) => post("/api/run", options),
+  rows: (node: string, place: Place) => ask<Rows>(`/api/rows?${about(place, { node })}`),
+  code: (node: string, place: Place) => ask<Code[]>(`/api/code?${about(place, { node })}`),
+  output: (node: string, place: Place) => ask<Code[]>(`/api/output?${about(place, { node })}`),
+  columns: (node: string, place: Place) => ask<(string | null)[][]>(`/api/columns?${about(place, { node })}`),
+  failures: (node: string, check: string, place: Place) => ask<Rows>(`/api/failures?${about(place, { node, check })}`),
+  /** Where a problem starts, and the same as a task for a coding agent. It's about a machine or a check, or else about whatever is
+   * wrong first. Nulls when nothing is. */
+  trail: (id: string | null, place: Place) => ask<{ trail: Trail; task: string } | { trail: null; task: null }>(`/api/trail?${about(place, id === null ? {} : { about: id })}`),
+  /** With `tried`, this only runs when the files are still the ones of that try. */
+  run: (options: { node?: string; downstream?: boolean; full_refresh?: boolean; load?: boolean; tried?: string } = {}) => post("/api/run", options),
   stop: () => post("/api/stop", {}),
-  attacks: (node: string, release: string | null) => ask<Attack[]>(`/api/attacks?${about(release, { node })}`),
-  evidence: (node: string, attack: string, release: string | null) => ask<Evidence>(`/api/evidence?${about(release, { node, attack })}`),
+  attacks: (node: string, place: Place) => ask<Attack[]>(`/api/attacks?${about(place, { node })}`),
+  evidence: (node: string, attack: string, place: Place) => ask<Evidence>(`/api/evidence?${about(place, { node, attack })}`),
   /** Every attack there is when none are named. */
   attack: (node: string, attacks: string[] = []) => post("/api/attack", { node, attacks }),
   targets: () => ask<Target[]>("/api/targets"),
   releases: (target: string) => ask<Release[]>(`/api/releases?${query({ target })}`),
-  /** Some of the rows that a release would change. */
-  changes: (node: string, release: string) => ask<{ before: Rows; now: Rows }>(`/api/changes?${about(release, { node })}`),
+  /** Some of the rows that a release would change, or that are different in a try. */
+  changes: (node: string, place: NonNullable<Place>) => ask<{ before: Rows; now: Rows }>(`/api/${"release" in place ? "changes" : "differences"}?${about(place, { node })}`),
+  /** Tries the files as they are now. */
+  attempt: (options: { full_refresh?: boolean } = {}) => post("/api/try", options),
+  /** Throws the try away. The files stay the way they are. */
+  discard: () => post("/api/discard", {}),
   rehearse: (wish: Wish) => post("/api/rehearse", wish),
   launch: (id: string, name: string) => post<Entry>("/api/launch", { id, name }),
   undo: (target: string, id: string, name: string) => post<Entry>("/api/undo", { target, id, name }),

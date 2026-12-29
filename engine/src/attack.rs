@@ -233,6 +233,10 @@ struct Link {
 }
 
 impl Digest {
+    pub(crate) fn rows(&self) -> u64 {
+        self.rows
+    }
+
     /// Whether nothing at all is different.
     pub fn is_same(&self, other: &Self) -> bool {
         Difference::between(self, other) == Difference::default()
@@ -384,19 +388,22 @@ impl Restless {
     }
 
     /// Whether it has another number of rows after every run. Then nothing can be said about it.
-    fn counts(&self, id: &str) -> bool {
+    pub(crate) fn counts(&self, id: &str) -> bool {
         self.0.get(id).is_some_and(|what| what.rows)
     }
 
-    /// In words, for people who wonder why something isn't mentioned.
-    pub fn notes(&self, project: &Project) -> Vec<String> {
+    /// Which columns have other values in the later one of two versions of this table, apart from what changes by itself. They're
+    /// empty when other rows are there, and there's nothing when it's all the same.
+    pub(crate) fn news(&self, id: &str, before: &Digest, now: &Digest) -> Option<BTreeSet<String>> {
+        Difference::between(before, now).without(self.0.get(id)).map(|difference| difference.columns)
+    }
+
+    /// In words, for people who wonder why something isn't mentioned. `cause` is what we'd like to know the effect of.
+    pub fn notes(&self, project: &Project, cause: &str) -> Vec<String> {
         let name = |id: &str| project.node(id).map_or(id.to_string(), |n| n.name.clone());
         let notes = self.0.iter().filter_map(|(id, what)| {
             if what.rows {
-                return Some(format!(
-                    "{} has another number of rows after every run, so I can't tell what an attack does to it.",
-                    name(id)
-                ));
+                return Some(format!("{} has another number of rows after every run, so I can't tell what {cause} does to it.", name(id)));
             }
             let columns: Vec<_> = what.columns.iter().map(|c| format!("{}.{c}", name(id))).collect();
             match columns.as_slice() {
@@ -1079,11 +1086,11 @@ fn only(conn: &Connection, one: &str, other: &str, skip: &BTreeSet<String>) -> R
 
 /// How many rows are only in the first table, and how many are only in the second. Nothing when that would
 /// take too long.
-pub fn turnover(conn: &Connection, before: &str, now: &str) -> Result<Option<(u64, u64)>> {
+pub fn turnover(conn: &Connection, before: &str, now: &str, skip: &BTreeSet<String>) -> Result<Option<(u64, u64)>> {
     if count(conn, before)?.max(count(conn, now)?) > COMPARABLE {
         return Ok(None);
     }
-    let [gone, new] = only(conn, before, now, &BTreeSet::new())?;
+    let [gone, new] = only(conn, before, now, skip)?;
     Ok(Some((count(conn, &gone)?, count(conn, &new)?)))
 }
 

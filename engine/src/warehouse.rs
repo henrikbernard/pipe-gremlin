@@ -15,6 +15,7 @@ use duckdb::{Config, Connection, OptionalExt};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    floor::Occupied,
     jinja::{Relation, quote_ident, quote_text},
     project::{CONTROL, DESK, Kind, NOTEBOOK, Node, TRIAL, WORKSHOP, leads_to},
 };
@@ -181,7 +182,7 @@ pub struct Column {
     pub kind: String,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Rows {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Option<String>>>,
@@ -212,11 +213,7 @@ impl Warehouse {
         let folder = own_folder(root)?;
         let conn = Connection::open_with_flags(folder.join(format!("{WORKSHOP}.duckdb")), config()?).map_err(|e| {
             let text = e.to_string();
-            if text.contains("lock") {
-                anyhow!("Another Gremlin already has this project open. Close it first.")
-            } else {
-                anyhow!("Can't open Gremlin's workshop database: {text}")
-            }
+            if text.contains("lock") { Occupied.into() } else { anyhow!("Can't open Gremlin's workshop database: {text}") }
         })?;
         // From a trial that was cut short. Only now, because this Gremlin is the only one in here.
         sweep(&folder);

@@ -13,13 +13,16 @@ Press `R` to run the factory. `station_visits` breaks, because bikes were return
 that isn't in `seeds/stations.csv`. Everything after it waits, so the van crew never gets a route
 based on missing data.
 
+Press `F`, and the gremlin takes you to the trips where that starts.
+
 To fix it, leave the world open and add the missing station to the end of `seeds/stations.csv`:
 
 ```csv
 ST-25,Lighthouse Pier,55.70120,12.60510,18
 ```
 
-The factory notices as soon as you save. Press `R` again.
+The factory notices as soon as you save. Press `T` to see what your change does, and `R` to run it
+for real.
 
 `stg_bikes` also has a warning: three bikes have never been serviced. Warnings don't stop anything.
 

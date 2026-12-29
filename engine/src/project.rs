@@ -9,8 +9,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
     pipeline::Settings,
     postgres::Address,
     process::Surroundings,
+    production::hex,
     warehouse::from_scratch,
     yaml,
 };
@@ -31,6 +33,11 @@ pub const DESK: &str = "gremlin_desk";
 /// The catalog names of the throwaway databases in which the gremlin breaks things.
 pub const TRIAL: &str = "gremlin_trial";
 pub const CONTROL: &str = "gremlin_control";
+/// The catalog names of the databases of a try: what the project makes now, what it made in the last run, and what it makes
+/// when it's built once more.
+pub const RIG: &str = "gremlin_try";
+pub const RIG_BEFORE: &str = "gremlin_before";
+pub const RIG_AGAIN: &str = "gremlin_again";
 /// The catalog name of the database in which a release is built and checked.
 pub const RELEASE: &str = "gremlin_release";
 /// The catalog name of the empty database that shows what production will make of a release.
@@ -42,7 +49,7 @@ pub const JOURNAL: &str = "gremlin";
 /// Ephemeral models are pasted into each other, so their SQL can grow beyond all reason.
 const MAX_SQL: usize = 2_000_000;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Source,
@@ -137,9 +144,35 @@ pub struct Check {
     /// Only when dbt itself does this check. It changes whenever dbt would look for something else.
     #[serde(skip)]
     pub dbt: Option<String>,
+    /// What it looks for, if it's one of dbt's own checks on a column.
+    #[serde(skip)]
+    pub rule: Option<Rule>,
+    /// The file with its SQL, if someone wrote that by hand.
+    #[serde(skip)]
+    pub file: Option<String>,
+}
+
+/// What dbt's own checks look for in a column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rule {
+    NotNull,
+    Unique,
+    /// It only has these values.
+    Known(Vec<String>),
+    /// Every value is also in a column of this machine.
+    Match {
+        node: String,
+        field: String,
+    },
 }
 
 impl Check {
+    /// What people call it, with the machine and the column that it looks at.
+    pub fn title(&self, machine: &str) -> String {
+        let column = self.column.as_ref().map(|column| format!(".{column}")).unwrap_or_default();
+        format!("{} on {machine}{column}", self.name)
+    }
+
     /// True when Gremlin can't do this check yet, although dbt can.
     pub fn unsupported(&self) -> bool {
         self.sql.as_ref().is_err_and(|why| why.contains(NOT_YET))
@@ -426,10 +459,14 @@ impl Project {
         Ok(all)
     }
 
-    /// The same project, but with one raw table swapped for a copy that can be broken, and with
-    /// everything after it built in the trial database. The rest still comes from the workshop.
+    /// The same project, but with a part of it built in another database. The rest still comes from the usual one.
+    pub fn load_aside(site: &Site, swap: Swap) -> Result<Self> {
+        Loader::new(site, Some(swap))?.load()
+    }
+
+    /// The same, for a raw table that's swapped for a copy that can be broken, and everything after it.
     pub fn load_trial(site: &Site, swap: Swap) -> Result<Self> {
-        let mut project = Loader::new(site, Some(swap))?.load()?;
+        let mut project = Self::load_aside(site, swap)?;
         // A trial starts from nothing every time, so there's no history to protect.
         for node in &mut project.nodes {
             node.config.remove("full_refresh");
@@ -463,10 +500,13 @@ impl Project {
     }
 }
 
-/// What a trial changes about a project, by node id.
+/// What's somewhere else than the rest of the project, by node id.
 pub struct Swap {
-    pub target: String,
-    pub after: HashSet<String>,
+    /// The database that it's in.
+    pub to: &'static str,
+    /// The raw table that's swapped for a copy, if there is one.
+    pub target: Option<String>,
+    pub built: HashSet<String>,
 }
 
 /// What Gremlin noticed but can't use yet.
@@ -790,9 +830,8 @@ impl Loader {
             node.describe(prop);
             node.tags = tags(&config);
             node.file = Some(self.relative(&path));
-            // The contents stay on disk, but editing the file must mark the seed as changed.
-            let meta = fs::metadata(&path)?;
-            node.raw = format!("{}:{:?}", meta.len(), meta.modified().ok());
+            // The rows stay on disk, but editing the file must mark the seed as changed.
+            node.raw = imprint(&path)?;
             node.path = path;
             node.config = config;
             nodes.push(node);
@@ -850,6 +889,7 @@ impl Loader {
                 error.get_or_insert(why.clone());
             }
             let mut node = blank(format!("model.{name}"), name, kind);
+            node.listed = props.files.get(&node.name).cloned();
             node.describe(prop);
             node.parents = parent_names(&seen);
             node.relation = relation.ok();
@@ -942,14 +982,15 @@ impl Loader {
         if let Some(copy) = self.broken_copy(&id, &alias) {
             return Ok(copy);
         }
-        let in_trial = self.swap.as_ref().is_some_and(|swap| swap.after.contains(&id));
-        Ok(Relation::table(if in_trial { TRIAL } else { &self.home }, &schema, &alias))
+        let aside = self.swap.as_ref().filter(|swap| swap.built.contains(&id));
+        Ok(Relation::table(aside.map_or(&self.home, |swap| swap.to), &schema, &alias))
     }
 
     /// Where the gremlin puts its broken version of a raw table, if this is the one it's after.
     fn broken_copy(&self, id: &str, name: &str) -> Option<Relation> {
         // No model can be built in this schema, so nothing else is called the same.
-        self.swap.as_ref().filter(|swap| swap.target == id).map(|_| Relation::table(TRIAL, NOTEBOOK, name))
+        let swap = self.swap.as_ref().filter(|swap| swap.target.as_deref() == Some(id))?;
+        Some(Relation::table(swap.to, NOTEBOOK, name))
     }
 
     /// Turns the names that files mention into node ids.
@@ -1100,7 +1141,8 @@ impl Loader {
                     self.notices.lack(format!("{} doesn't read any model, so it isn't run.", self.relative(&path)));
                     continue;
                 };
-                nodes[*owner].checks.push(Check { id, name, column: None, blocking, needs, sql, dbt: None });
+                let file = Some(self.relative(&path));
+                nodes[*owner].checks.push(Check { id, name, column: None, blocking, needs, sql, dbt: None, rule: None, file });
             }
         }
         Ok(())
@@ -1178,14 +1220,18 @@ impl Loader {
         let suffix = column.as_ref().map(|c| format!("_{}", c.trim_matches('"'))).unwrap_or_default();
         let id = format!("test.{}_{short}{suffix}", test.replace('.', "_"));
 
-        let (mut needs, mut call) = (vec![node.id.clone()], String::from("model=gremlin_model"));
+        let (mut needs, mut call, mut to) = (vec![node.id.clone()], String::from("model=gremlin_model"), None);
         if let Some(column) = &column {
             call += &format!(", column_name={}", jinja_literal(&Json::String(column.clone())));
         }
         for (key, value) in &args {
             match argument(value) {
                 Some(value) => {
-                    needs.extend(resolve(&self.jinja.scan(&format!("{{{{ {value} }}}}")).0));
+                    let read = resolve(&self.jinja.scan(&format!("{{{{ {value} }}}}")).0);
+                    if key == "to" {
+                        to = read.first().cloned();
+                    }
+                    needs.extend(read);
                     call += &format!(", {key}={value}");
                 }
                 None => trouble = trouble.or(Some(format!("{key} has Jinja in the middle of a text, and that isn't {NOT_YET}."))),
@@ -1193,6 +1239,14 @@ impl Loader {
         }
 
         let macro_name = format!("test_{test}");
+        let rule = || match test.as_str() {
+            "not_null" => Some(Rule::NotNull),
+            "unique" => Some(Rule::Unique),
+            "accepted_values" => Some(Rule::Known(args.get("values")?.as_array()?.iter().filter_map(text).collect())),
+            "relationships" => Some(Rule::Match { node: to?, field: args.get("field").and_then(text)? }),
+            _ => None,
+        };
+        let rule = if column.is_some() && self.jinja.is_builtin(&macro_name) { rule() } else { None };
         let sql = if let Some(why) = trouble {
             Err(why)
         } else if let Some((package, _)) = test.split_once('.') {
@@ -1221,6 +1275,8 @@ impl Loader {
             needs,
             sql,
             dbt: None,
+            rule,
+            file: None,
         })
     }
 }
@@ -1811,7 +1867,8 @@ fn read_profile(root: &Path, name: &str, wanted: Option<&str>, file: &Settings, 
             if leads_to(&path).starts_with(leads_to(&root.join(".gremlin"))) {
                 bail!("profiles.yml points at {}, which is Gremlin's own folder", path.display());
             }
-            if [WORKSHOP, DESK, TRIAL, CONTROL, RELEASE, DRAFT, SAVED].iter().any(|own| alias.eq_ignore_ascii_case(own)) {
+            let own = [WORKSHOP, DESK, TRIAL, CONTROL, RIG, RIG_BEFORE, RIG_AGAIN, RELEASE, DRAFT, SAVED];
+            if own.iter().any(|own| alias.eq_ignore_ascii_case(own)) {
                 bail!(
                     "profiles.yml has a database called '{alias}', but that's the name of one of Gremlin's own. Give yours another name."
                 );
@@ -1899,6 +1956,15 @@ fn walk(folder: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(found)
+}
+
+/// Stands for what's in a seed. When there's a lot in it, that's only its size and its date.
+fn imprint(path: &Path) -> Result<String> {
+    let about = fs::metadata(path)?;
+    // dbt draws the line at the same size.
+    let small = about.len() <= 1 << 20;
+    let read = small.then(|| fs::read(path).ok()).flatten();
+    Ok(read.map_or_else(|| format!("{}:{:?}", about.len(), about.modified().ok()), |bytes| hex(&Sha256::digest(&bytes))))
 }
 
 fn stem(path: &Path) -> String {

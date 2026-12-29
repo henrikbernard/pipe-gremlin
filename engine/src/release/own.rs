@@ -1533,25 +1533,16 @@ impl Found {
                 seen.and_then(|seen| seen.table.as_ref().map(Table::columns).or(seen.view.as_ref().map(View::columns))).unwrap_or_default()
             };
             let was = there.prints.get(&name).map(|print| print.rows);
+            let kind = match made.iter().find(|(own, _)| *own == name) {
+                _ if is_view => Kind::View,
+                Some((_, kind @ (Kind::Seed | Kind::Incremental | Kind::Snapshot))) => *kind,
+                _ => Kind::Table,
+            };
             let mut item = Cargo {
-                node: table_id(&name),
-                name: name.to_string(),
-                kind: match made.iter().find(|(own, _)| *own == name) {
-                    _ if is_view => Kind::View,
-                    Some((_, kind @ (Kind::Seed | Kind::Incremental | Kind::Snapshot))) => *kind,
-                    _ => Kind::Table,
-                },
-                change,
                 before: was,
                 after: print.as_ref().map(|print| print.rows).or(was.filter(|_| change == Change::Same)),
-                arriving: None,
-                leaving: None,
-                added: Vec::new(),
-                gone: Vec::new(),
-                retyped: Vec::new(),
-                values: Vec::new(),
-                tiny: false,
                 lost,
+                ..Cargo::new(table_id(&name), name.to_string(), kind, change)
             };
             if is_view && item.before.is_none() && left().is_some() {
                 item.before = old.as_ref().and_then(|_| postgres::quick_count(&mut real, &reads, &name.sql()).ok());

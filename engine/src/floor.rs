@@ -22,6 +22,7 @@ use tokio::sync::broadcast;
 use crate::{
     attack::{self, Attack, Details, Outcome, Report, Verdict},
     project::{Node, Project},
+    trail::{self, Trail},
     warehouse::{Rows, lock},
 };
 
@@ -109,6 +110,9 @@ pub struct RunRequest {
     pub full_refresh: bool,
     /// Also bring in new raw data, for a pipeline on Postgres.
     pub load: bool,
+    /// The try that this does for real, if someone looked at one. Then the files have to be the same as in there. Only the server looks
+    /// at this.
+    pub tried: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -121,38 +125,54 @@ pub struct RaidRequest {
     pub attacks: Vec<String>,
 }
 
+/// What a factory is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    #[default]
+    Workshop,
+    /// Built next to production.
+    Release,
+    /// Only what changed since the last run, to see what that does.
+    Try,
+}
+
 /// Interrupts something. It's called again and again until that has really stopped.
 pub type Halt = Box<dyn Fn() + Send + Sync>;
 
 struct Busy {
     cancel: Arc<AtomicBool>,
     halts: Vec<Halt>,
-    /// Whether it's about a release. The workshop stands still then.
-    release: bool,
+    /// Where it happens. When that's somewhere else, the workshop stands still.
+    purpose: Purpose,
 }
 
-/// One thing at a time: a run, a raid or a release.
+/// One thing at a time: a run, a raid, a release or a try.
 #[derive(Clone, Default)]
 pub struct Shifts(Arc<Mutex<Roster>>);
 
 #[derive(Default)]
 struct Roster {
     job: Option<Busy>,
+    /// How many times something started in the workshop.
+    runs: u64,
     /// This Gremlin is on its way out.
     closed: bool,
 }
 
 impl Shifts {
-    pub fn start(&self, release: bool) -> Result<Arc<Shift>> {
+    pub fn start(&self, purpose: Purpose) -> Result<Arc<Shift>> {
         let mut roster = lock(&self.0);
-        match &roster.job {
+        match roster.job.as_ref().map(|job| job.purpose) {
             _ if roster.closed => return Err(anyhow!(Stopped).context("Gremlin is closing")),
-            Some(Busy { release: true, .. }) => bail!("Gremlin is busy with a release"),
-            Some(_) => bail!("The factory is already running"),
+            Some(Purpose::Release) => bail!("Gremlin is busy with a release"),
+            Some(Purpose::Try) => bail!("Gremlin is busy trying a change"),
+            Some(Purpose::Workshop) => bail!("The factory is already running"),
             None => {}
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        roster.job = Some(Busy { cancel: cancel.clone(), halts: Vec::new(), release });
+        roster.runs += u64::from(purpose == Purpose::Workshop);
+        roster.job = Some(Busy { cancel: cancel.clone(), halts: Vec::new(), purpose });
         Ok(Arc::new(Shift { shifts: self.clone(), cancel }))
     }
 
@@ -173,11 +193,23 @@ impl Shifts {
     }
 
     /// Does something while the workshop stands still, and nothing starts until it's done. Does nothing when
-    /// there's a run. A release has its own copy of the project, so that doesn't matter.
+    /// there's a run. A release and a try have their own copy of the project, so those don't matter.
     pub fn between<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
         let roster = lock(&self.0);
-        let idle = roster.job.as_ref().is_none_or(|job| job.release);
+        let idle = roster.job.as_ref().is_none_or(|job| job.purpose != Purpose::Workshop);
         idle.then(work)
+    }
+
+    /// Does something that takes a while and only makes sense when the workshop stands still all that time. A run doesn't wait for
+    /// it. Nothing comes of it when there was one.
+    pub fn during<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        let runs = || {
+            let roster = lock(&self.0);
+            roster.job.as_ref().is_none_or(|job| job.purpose != Purpose::Workshop).then_some(roster.runs)
+        };
+        let before = runs()?;
+        let done = work();
+        (runs() == Some(before)).then_some(done)
     }
 
     /// Stops what's going on, and lets nothing new start.
@@ -198,6 +230,18 @@ impl std::fmt::Display for Stopped {
 }
 
 impl std::error::Error for Stopped {}
+
+/// Only one Gremlin at a time can work on a project.
+#[derive(Debug)]
+pub struct Occupied;
+
+impl std::fmt::Display for Occupied {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Another Gremlin already has this project open. Close it first.")
+    }
+}
+
+impl std::error::Error for Occupied {}
 
 /// The right to use the factory, for as long as this exists.
 pub struct Shift {
@@ -328,6 +372,10 @@ pub trait Factory: Deref<Target = Floor> + Send + Sync {
     fn failing_rows(&self, node: &str, check: &str, limit: usize) -> Result<Rows>;
     /// Everything the gremlin can do to a raw table.
     fn attacks(&self, id: &str) -> Result<Vec<Attack>>;
+    /// Where a problem starts: the one of this machine or check, or else the first one in the project. Nothing when all is well there.
+    fn trail(&self, _: Option<&str>) -> Result<Option<Trail>> {
+        bail!("{}", trail::NOT_YET)
+    }
     /// Files to keep an eye on, besides the usual ones.
     fn sources(&self) -> Vec<PathBuf> {
         Vec::new()
@@ -336,8 +384,7 @@ pub trait Factory: Deref<Target = Floor> + Send + Sync {
 
 pub struct Floor {
     pub root: PathBuf,
-    /// Whether this is a release that's being made. Otherwise it's the workshop.
-    pub release: bool,
+    pub purpose: Purpose,
     pub(crate) project: RwLock<Arc<Project>>,
     pub(crate) states: Mutex<BTreeMap<String, NodeState>>,
     pub(crate) trials: Mutex<BTreeMap<String, Trials>>,
@@ -347,10 +394,17 @@ pub struct Floor {
 }
 
 impl Floor {
-    pub fn new(root: PathBuf, release: bool, project: Project, saved: BTreeMap<String, NodeState>, shifts: Shifts, events: Events) -> Self {
+    pub fn new(
+        root: PathBuf,
+        purpose: Purpose,
+        project: Project,
+        saved: BTreeMap<String, NodeState>,
+        shifts: Shifts,
+        events: Events,
+    ) -> Self {
         Self {
             root,
-            release,
+            purpose,
             states: Mutex::new(carry_over(&project, saved)),
             project: RwLock::new(Arc::new(project)),
             trials: Mutex::default(),
@@ -360,13 +414,18 @@ impl Floor {
         }
     }
 
-    /// Goes on with another version of the project, and keeps what still holds.
-    pub fn renew(&self, project: Project) {
+    /// Goes on with another version of the project, and keeps what still holds of these results, or else of the ones that it has.
+    pub fn renew(&self, project: Project, results: Option<BTreeMap<String, NodeState>>) {
         let mut states = lock(&self.states);
-        *states = carry_over(&project, std::mem::take(&mut states));
+        let known = results.unwrap_or_else(|| std::mem::take(&mut states));
+        *states = carry_over(&project, known);
         *self.project.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(project);
         drop(states);
         self.publish(self.snapshot());
+    }
+
+    pub fn is_release(&self) -> bool {
+        self.purpose == Purpose::Release
     }
 
     pub fn project(&self) -> Arc<Project> {
@@ -378,7 +437,7 @@ impl Floor {
     }
 
     pub fn publish(&self, mut event: serde_json::Value) {
-        event["release"] = self.release.into();
+        event["floor"] = json!(self.purpose);
         let _ = self.events.send(event.to_string().into());
     }
 
@@ -386,7 +445,7 @@ impl Floor {
         let project = self.project();
         json!({
             "type": "snapshot",
-            "release": self.release,
+            "floor": self.purpose,
             "project": *project,
             "states": *lock(&self.states),
             "run": *lock(&self.run),
@@ -504,7 +563,7 @@ pub fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 /// Keeps the results that still hold after the project changed on disk.
-fn carry_over(project: &Project, mut old: BTreeMap<String, NodeState>) -> BTreeMap<String, NodeState> {
+pub(crate) fn carry_over(project: &Project, mut old: BTreeMap<String, NodeState>) -> BTreeMap<String, NodeState> {
     let keep = |node: &Node, mut state: NodeState| {
         let retried = state.tried == node.fingerprint;
         if state.status == Status::Built && state.fingerprint != node.fingerprint {

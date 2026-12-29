@@ -2,10 +2,11 @@
 import { api, type Entry, type Pad, type Project, type ProjectNode, type Release, type Run, type Target, type Wish } from "../api";
 import { count } from "../flow";
 import { isOwnCode, lastsText } from "../health";
-import { changed, CHANGE_TEXT, EMPTY, lastText, namesText, padHealth, progressText, rowsOf, shellWord, shortName, STAGE_TEXT, summary, targetRecipe, waitingText, working } from "../launch";
-import { cargoParts, examplesOf, type Examples } from "./cargo";
+import { changed, EMPTY, lastText, namesText, padHealth, progressText, shellWord, shortName, STAGE_TEXT, summary, targetRecipe, waitingText, working } from "../launch";
+import { CargoList } from "./cargo";
 import { h } from "./dom";
 import { note, recipe, swap } from "./parts";
+import { Sheet } from "./sheet";
 
 export interface LaunchEvents {
   onRehearse(wish: Wish): void;
@@ -38,20 +39,14 @@ export interface LaunchView {
 
 const HOLES = 5;
 
-export class LaunchPanel {
-  readonly root = h("aside", { class: "panel", "aria-label": "Launch pad", tabindex: "-1", hidden: true });
-  private readonly head = h("header", { class: "panel-head" });
-  private readonly body = h("div", { class: "panel-content", tabindex: "0" });
-  private readonly foot = h("footer", { class: "panel-foot" });
+export class LaunchPanel extends Sheet {
   private view: LaunchView = { pad: EMPTY, run: null, project: null, busy: false, shown: false, broken: [] };
   private targets: Target[] | string = "Looking for targets…";
   private chosen: string | null = null;
   /** What was released to a target, or why that isn't known. */
   private readonly releases = new Map<string, Release[] | string>();
   private readonly wish = { full_refresh: false, no_attacks: false };
-  /** The table that's unfolded, and what's known about the rows in it. */
-  private opened: string | null = null;
-  private readonly examples = new Map<string, Examples | string>();
+  private readonly cargo: CargoList;
   private allHoles = false;
   /** The release that you're about to undo, and why the last try didn't work out. */
   private undoing: Release | null = null;
@@ -62,25 +57,18 @@ export class LaunchPanel {
   private question: { key: string; root: HTMLElement } | null = null;
 
   constructor(private readonly events: LaunchEvents) {
-    this.root.append(this.head, this.body, this.foot);
+    super("Launch pad", () => events.onClose());
+    this.cargo = new CargoList(() => this.draw(), (node) => events.onMachine(node));
   }
 
-  get open(): boolean {
-    return !this.root.hidden;
-  }
-
-  show(): void {
-    this.root.hidden = false;
-    this.draw();
-    this.root.focus({ preventScroll: true });
+  override show(): void {
+    super.show();
     void this.look();
   }
 
-  close(): void {
-    if (!this.open) return;
-    this.root.hidden = true;
+  override close(): void {
     this.reconsider();
-    this.events.onClose();
+    super.close();
   }
 
   /** Whoever changes their mind has to type the name again. */
@@ -113,9 +101,8 @@ export class LaunchPanel {
     this.view = view;
     const { pad } = view;
     if (pad.id !== before.id) {
-      this.opened = null;
+      this.cargo.forget();
       this.allHoles = false;
-      this.examples.clear();
     }
     if (pad.target) this.chosen = pad.target;
     // This may also have happened in another tab.
@@ -168,7 +155,7 @@ export class LaunchPanel {
     void this.recall(target);
   }
 
-  private draw(): void {
+  protected draw(): void {
     const { pad } = this.view;
     this.drawHead();
     const body = working(pad) ? this.steps() : pad.stage === "ready" ? this.manifest() : pad.stage === "empty" ? [...this.outcome(), ...this.departures()] : this.outcome();
@@ -189,10 +176,7 @@ export class LaunchPanel {
       pad.full_refresh ? (this.startsEmpty ? "with every table from scratch" : `with ${this.lasts || "incremental tables"} from scratch`) : null,
     ].filter((fact) => fact !== null);
     swap(this.head,
-      h("div", { class: "panel-title" },
-        h("div", {}, h("p", { class: "kind" }, "Launch pad"), h("h2", {}, going ? `Release for ${pad.target}` : "Take it to production")),
-        h("button", { class: "plain close", "aria-label": "Close", title: "Close (Esc)", onclick: () => this.close() }, "✕"),
-      ),
+      this.title("Launch pad", going ? `Release for ${pad.target}` : "Take it to production"),
       h("p", { class: "state", "data-health": padHealth(pad) }, h("span", { class: "dot" }), h("strong", {}, STAGE_TEXT[pad.stage])),
       ...(facts.length ? [h("p", { class: "hint" }, facts.join(" · "))] : []),
       ...(pad.id ? [h("div", { class: "actions" }, h("button", { onclick: () => this.events.onFloor(!shown) }, shown ? "Back to the workshop" : "Show this release on the map"))] : []),
@@ -316,15 +300,7 @@ export class LaunchPanel {
     const holes = this.allHoles ? pad.holes : pad.holes.slice(0, HOLES);
     const parts: (HTMLElement | null)[] = [
       h("p", { class: "summary-line" }, summary(pad)),
-      cargo.length ? h("div", { class: "folds" }, ...cargo.map((item) => {
-        const open = this.opened === item.node;
-        return h("section", { class: "fold", "data-change": item.change },
-          h("button", { class: "fold-head", "aria-expanded": String(open), onclick: () => this.unfold(open ? null : item.node) },
-            h("span", { class: "dot" }), h("span", {}, shortName(item.name)), h("strong", {}, [item.change === "changed" ? "" : CHANGE_TEXT[item.change], rowsOf(item)].filter(Boolean).join(" · "))),
-          open ? h("div", { class: "fold-body" }, ...cargoParts(item, this.examples.get(item.node) ?? "Looking at the rows…"),
-            // What goes away isn't on the map any more.
-            item.change === "gone" ? null : h("div", { class: "actions" }, h("button", { onclick: () => this.events.onMachine(item.node) }, "Go to this machine"))) : null);
-      })) : note(`From now on, a refresh uses this version of the project.`),
+      cargo.length ? this.cargo.draw(cargo, { release: pad.id }) : note(`From now on, a refresh uses this version of the project.`),
       pad.also.length ? h("h3", {}, "Besides tables and views") : null,
       pad.also.length ? h("ul", { class: "lines" }, ...pad.also.map((text) => h("li", {}, text))) : null,
       pad.attacks ? h("h3", {}, "What the checks would miss", h("span", { class: pad.holes.length ? "badge badge-trial" : "badge" }, String(pad.holes.length))) : null,
@@ -339,24 +315,6 @@ export class LaunchPanel {
       pad.others.length ? note(`These are in the same place and stay the way they are: ${pad.others.map(shortName).join(", ")}.`) : null,
     ];
     return parts.filter((part) => part !== null);
-  }
-
-  private unfold(node: string | null): void {
-    this.opened = node;
-    const item = this.view.pad.cargo.find((other) => other.node === node);
-    // What couldn't be fetched may work the next time.
-    if (item && typeof this.examples.get(item.node) !== "object") {
-      const { id } = this.view.pad;
-      this.examples.delete(item.node);
-      examplesOf(item, id)
-        .catch((error: Error) => error.message)
-        .then((found) => {
-          if (this.view.pad.id !== id) return;
-          this.examples.set(item.node, found);
-          this.draw();
-        });
-    }
-    this.draw();
   }
 
   private footer(): HTMLElement | null {
@@ -406,7 +364,8 @@ export class LaunchPanel {
     input.addEventListener("keydown", (e) => {
       if (e.key === "Escape") this.root.focus({ preventScroll: true });
     });
-    const root = h("form", { class: "ask", onsubmit: async (e: Event) => {
+    // With the key in it, it never looks the same as another question: its field and its button belong together.
+    const root = h("form", { class: "ask", "data-key": key, onsubmit: async (e: Event) => {
       e.preventDefault();
       if (go.disabled) return;
       go.disabled = wrong.hidden = true;

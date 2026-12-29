@@ -61,7 +61,7 @@ fn the_example_can_be_opened_broken_and_fixed() {
 #[test]
 fn a_folder_without_a_project_stays_clean() {
     let dir = tempfile::tempdir().unwrap();
-    for command in ["open", "run", "attack", "deploy", "undo", "refresh", "releases"] {
+    for command in ["open", "run", "try", "fix", "attack", "deploy", "undo", "refresh", "releases"] {
         let output = gremlin(dir.path(), &[command]).output().unwrap();
         let text = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.code() == Some(2) && text.contains("there's no project here"), "{command}: {text}");

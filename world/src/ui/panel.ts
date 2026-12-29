@@ -1,7 +1,8 @@
 // Looking inside a machine: its rows, code, columns, checks and what the gremlin did to it.
-import { api, type Cargo, type Code, type Factory, type Kind, type NodeState, type ProjectNode, type Report } from "../api";
+import { api, type Cargo, type Code, type Factory, type Kind, type NodeState, type Place, type ProjectNode, type Report } from "../api";
+import { leadsBack } from "../fix";
 import { count, rowsText } from "../flow";
-import { checkText, failureText, healthOf, healthText, isDbtOnPostgres, isHook, isInDbt, isLeftOut, isMissing, isOwnCode, makersText } from "../health";
+import { canFix, checkText, failureText, healthOf, healthText, isDbtOnPostgres, isHook, isInDbt, isLeftOut, isMissing, isOwnCode, makersText } from "../health";
 import { attackable, fateText, fromReason } from "../trial";
 import { AttackList, type AttackEvents } from "./attacks";
 import { cargoParts, examplesOf } from "./cargo";
@@ -27,17 +28,19 @@ export type Tab = (typeof TABS)[number];
 
 /** What's on the floor. */
 export interface View extends Factory {
-  /** The id of the release that this is. Null for the workshop. */
-  release: string | null;
+  /** Null for the workshop. */
+  place: Place;
   /** Whether something is going on, here or anywhere else. */
   busy: boolean;
-  /** What the release does to production. */
+  /** What the release does to production, or what the change does that someone tries. */
   cargo: Cargo[];
 }
 
 export interface PanelEvents extends AttackEvents {
   onRun(node: string, options: { downstream?: boolean; full_refresh?: boolean }): void;
   onTravel(node: string): void;
+  /** Finds out where the problem of this machine or check starts. */
+  onFollow(id: string): void;
   onClose(): void;
 }
 
@@ -129,7 +132,8 @@ export class Panel {
       Changes: this.cargo() !== undefined,
       Code: node.kind !== "source" && node.kind !== "seed",
       Output: node.makers.length > 0,
-      Attacks: attackable(this.view!.project, node),
+      // The gremlin only attacks what's real, or what's about to be.
+      Attacks: attackable(this.view!.project, node) && !(this.view!.place && "attempt" in this.view!.place),
     };
     return TABS.filter((tab) => has[tab] ?? true);
   }
@@ -145,7 +149,7 @@ export class Panel {
 
   private draw(): void {
     const node = this.node!;
-    const { project, states, run, trials, release, busy } = this.view!;
+    const { project, states, run, trials, place, busy } = this.view!;
     const state = states[node.id];
     this.drawHead(node, state);
     const failed = node.checks.filter((c) => ["failed", "error"].includes(state?.checks[c.id]?.status ?? "")).length;
@@ -163,17 +167,17 @@ export class Panel {
       this.shown = "";
       this.request++;
       if (this.content.firstChild !== this.attacks.root) this.content.replaceChildren(this.attacks.root);
-      return this.attacks.draw({ project, node, trial: trials[node.id], run, release, busy, version: `${release} ${node.revision} ${state?.finished_at}` });
+      return this.attacks.draw({ project, node, trial: trials[node.id], run, place, busy, version: `${JSON.stringify(place)} ${node.revision} ${state?.finished_at}` });
     }
     // Only fetch again when what's on screen could have changed.
-    const key = JSON.stringify([release, this.tab === "Changes" && this.cargo(), node.id, node.revision, node.file, node.checks, node.columns, this.tab, state?.finished_at, state?.ms, state?.status, state?.checks, node.error]);
+    const key = JSON.stringify([place, this.tab === "Changes" && this.cargo(), node.id, node.revision, node.file, node.checks, node.columns, this.tab, state?.finished_at, state?.ms, state?.status, state?.checks, node.error]);
     if (key === this.shown) return;
     this.shown = key;
     void this.fill(node, state);
   }
 
   private drawHead(node: ProjectNode, state?: NodeState): void {
-    const { project, release, busy } = this.view!;
+    const { project, states, place, busy } = this.view!;
     const health = healthOf(node, state);
     const facts = [
       state?.rows != null ? rowsText(state.rows) : null,
@@ -195,10 +199,21 @@ export class Panel {
       : hook ? "dbt does this every time that it builds something."
       : node.kind === "origin" ? `Read by ${steps}. Gremlin keeps what that brought, so a normal run doesn't load it again.`
       : alone ? "This check isn't about any table, so it's a machine of its own."
-      : (copied || missing) && release ? "This is a copy of what production had when the rehearsal began."
+      : (copied || missing) && place && "release" in place ? "This is a copy of what production had when the rehearsal began."
       : copied ? "Gremlin works with a copy of this, so a normal run doesn't bring in what's new. Loading copies all raw tables at the same moment, so they fit together."
       : missing ? (node.error ? null : "dbt needs this table. After a run, Gremlin knows which step makes it.")
       : makersText(project, node);
+    const actions = [
+      leadsBack(project, node, states) ? h("button", { class: "primary", onclick: () => this.events.onFollow(node.id) }, "Find the cause") : null,
+      // A release and a try are built once, in one go.
+      ...(place || leftOut || missing || hook ? [] : [
+        h("button", { disabled: busy, title: steps && isOwnCode(project) && !inDbt ? `Runs ${steps}` : null, onclick: () => this.events.onRun(node.id, {}) }, act),
+        children.length ? h("button", { disabled: busy, onclick: () => this.events.onRun(node.id, { downstream: true }) }, `${act === "Look again" ? "Build this" : act} and what follows`) : null,
+        node.lasts
+          ? h("button", { disabled: busy, title: node.kind === "seed" ? "Makes a new table for this file. It needs that when the file has other columns" : "Throws away the rows collected so far and builds the table again", onclick: () => this.events.onRun(node.id, { full_refresh: true }) }, "Rebuild from scratch")
+          : null,
+      ]),
+    ].filter((button) => button !== null);
     const parts = [
       h("div", { class: "panel-title" },
         h("div", {}, h("p", { class: "kind" }, hook ? "Hook" : alone ? "Check" : KIND_TEXT[node.kind]), h("h2", {}, node.name)),
@@ -211,14 +226,7 @@ export class Panel {
       parents.length ? this.links("Comes from", parents) : null,
       children.length ? this.links("Goes to", children) : null,
       hint ? h("p", { class: "hint" }, hint) : null,
-      // A release is built once, in one go.
-      release || leftOut || missing || hook ? null : h("div", { class: "actions" },
-        h("button", { disabled: busy, title: steps && isOwnCode(project) && !inDbt ? `Runs ${steps}` : null, onclick: () => this.events.onRun(node.id, {}) }, act),
-        children.length ? h("button", { disabled: busy, onclick: () => this.events.onRun(node.id, { downstream: true }) }, `${act === "Look again" ? "Build this" : act} and what follows`) : null,
-        node.lasts
-          ? h("button", { disabled: busy, title: node.kind === "seed" ? "Makes a new table for this file. It needs that when the file has other columns" : "Throws away the rows collected so far and builds the table again", onclick: () => this.events.onRun(node.id, { full_refresh: true }) }, "Rebuild from scratch")
-          : null,
-      ),
+      actions.length ? h("div", { class: "actions" }, ...actions) : null,
     ];
     swap(this.head, ...parts.filter((p) => p !== null));
   }
@@ -232,28 +240,28 @@ export class Panel {
 
   private async fill(node: ProjectNode, state?: NodeState): Promise<void> {
     const request = ++this.request;
-    const { release } = this.view!;
+    const { place } = this.view!;
     const cargo = this.cargo();
     const put = (...elements: HTMLElement[]) => {
       if (request === this.request) this.content.replaceChildren(...elements);
     };
     const built = state?.status === "built" || state?.status === "changed" || node.kind === "ephemeral" || state?.rows != null;
     try {
-      if (this.tab === "Changes" && cargo && release) {
+      if (this.tab === "Changes" && cargo && place) {
         put(...cargoParts(cargo, "Looking at the rows…"));
-        return put(...cargoParts(cargo, await examplesOf(cargo, release)));
+        return put(...cargoParts(cargo, await examplesOf(cargo, place).catch((error: Error) => error.message)));
       }
-      if (this.tab === "Checks") return put(...(await this.checks(node, release, state)));
-      if (this.tab === "Code") return put(...codeView(node, await api.code(node.id, release), release !== null));
-      if (this.tab === "Output") return await this.follow(node, release, request);
+      if (this.tab === "Checks") return put(...(await this.checks(node, place, state)));
+      if (this.tab === "Code") return put(...codeView(node, await api.code(node.id, place), place));
+      if (this.tab === "Output") return await this.follow(node, place, request);
       if (!built && node.kind !== "source") return put(note("There are no rows yet. Build this machine first."));
       if (this.tab === "Rows") {
-        const rows = await api.rows(node.id, release);
+        const rows = await api.rows(node.id, place);
         const total = state?.rows;
         const caption = rows.more ? `The first ${rows.rows.length}${total != null ? ` of ${rowsText(total)}` : " rows"}` : rowsText(rows.rows.length);
         return put(rows.rows.length ? rowTable(rows, caption) : note("This table is empty."));
       }
-      const columns = await api.columns(node.id, release);
+      const columns = await api.columns(node.id, place);
       put(columnTable(columns, node));
     } catch (error) {
       put(h("pre", { class: "message" }, (error as Error).message));
@@ -261,10 +269,10 @@ export class Panel {
   }
 
   /** What the steps of this machine said, and what they say while they run. */
-  private async follow(node: ProjectNode, release: string | null, request: number): Promise<void> {
+  private async follow(node: ProjectNode, place: Place, request: number): Promise<void> {
     let before = "";
     for (;;) {
-      const said = await api.output(node.id, release);
+      const said = await api.output(node.id, place);
       if (request !== this.request) return;
       const now = JSON.stringify(said);
       if (now !== before || !before) {
@@ -286,7 +294,7 @@ export class Panel {
     }
   }
 
-  private async checks(node: ProjectNode, release: string | null, state?: NodeState): Promise<HTMLElement[]> {
+  private async checks(node: ProjectNode, place: Place, state?: NodeState): Promise<HTMLElement[]> {
     if (node.kind === "exposure") return [note("This is something outside the project that uses your data. Gremlin shows it so you can see who is affected when a machine breaks.")];
     const { project } = this.view!;
     const inYml = node.makers.length > 0 && isOwnCode(project) && !isInDbt(project, node);
@@ -302,13 +310,14 @@ export class Panel {
         h("div", { class: "check-line" }, h("span", { class: "dot" }), h("span", {}, checkText(check)), h("strong", {}, label)),
         failed || result.status === "error" ? h("p", {}, `${failed ? `${failureText(check, result.failures ?? 0)}. ` : ""}${result.stops ? "Nothing after this machine is built until it's fixed." : failed ? "This is only a warning, so the factory keeps going." : "This doesn't stop the factory, but nobody checked this."}`) : null,
         result.message ? h("pre", { class: "message" }, result.message) : null,
+        canFix(project) && (failed || result.stops) ? h("div", { class: "actions" }, h("button", { onclick: () => this.events.onFollow(check.id) }, "Find the cause")) : null,
       );
     });
     // Show the evidence right away: the rows that broke each rule.
     await Promise.all(list.map(async ({ check, result }, i) => {
       if (result.status !== "failed") return;
       try {
-        const rows = await api.failures(node.id, check.id, release);
+        const rows = await api.failures(node.id, check.id, place);
         cards[i]!.append(rowTable(rows, rows.more ? `The first ${rows.rows.length} of ${count(result.failures ?? 0)}` : "", check.column));
       } catch (error) {
         cards[i]!.append(h("pre", { class: "message" }, (error as Error).message));
@@ -318,7 +327,7 @@ export class Panel {
   }
 }
 
-function codeView(node: ProjectNode, parts: Code[], release: boolean): HTMLElement[] {
+function codeView(node: ProjectNode, parts: Code[], place: Place): HTMLElement[] {
   if (!parts.length) return [note("No step makes this table, so there's no code to show.")];
   const isFile = (label: string) => /\.\w+$/.test(label);
   const code = h("pre", { class: "sql", tabindex: "0" });
@@ -328,7 +337,7 @@ function codeView(node: ProjectNode, parts: Code[], release: boolean): HTMLEleme
     code.replaceChildren(!text ? "There's nothing to show, because this file has an error or is empty." : /\.py$/i.test(label) ? highlightPython(text) : plain ? h("code", {}, text) : highlight(text));
     code.scrollTop = 0;
     const where = label === "Command" ? "gremlin.yml" : isFile(label) ? label : node.file;
-    hint.textContent = release ? "This is the copy that this release was made from. Your files can change in the meantime."
+    hint.textContent = place ? `This is the copy that this ${"release" in place ? "release" : "try"} was made from. Your files can change in the meantime.`
       : where ? `Edit ${where} in your own editor. The factory follows as soon as you save.` : "";
   };
   pick(parts[0]!);

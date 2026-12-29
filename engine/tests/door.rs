@@ -13,12 +13,20 @@ use axum::{
 use gremlin::{
     engine::Engine,
     release::{Pad, Stage},
+    rig::Rig,
     server::{App, router},
 };
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 const HOST: &str = "127.0.0.1:4747";
+
+/// The server for a workshop, with everything next to it.
+fn serve(engine: Arc<Engine>, pad: Arc<Pad>, ticket: Option<String>) -> Router {
+    let rig = Some(Arc::new(Rig::beside(&engine)));
+    let (key, ticket) = ("secret".into(), Mutex::new(ticket));
+    router(Arc::new(App { workshop: engine, pad, rig, key, ticket, address: HOST.parse().unwrap() }))
+}
 
 fn app() -> (tempfile::TempDir, Router) {
     let dir = tempfile::tempdir().unwrap();
@@ -27,8 +35,7 @@ fn app() -> (tempfile::TempDir, Router) {
     fs::write(dir.path().join("models/a.sql"), "select 1 as x").unwrap();
     let engine = Arc::new(Engine::open(dir.path()).unwrap());
     let pad = Arc::new(Pad::beside(&engine));
-    let ticket = Mutex::new(Some("ticket".into()));
-    (dir, router(Arc::new(App { workshop: engine, pad, key: "secret".into(), ticket, address: HOST.parse().unwrap() })))
+    (dir, serve(engine, pad, Some("ticket".into())))
 }
 
 async fn send(app: &Router, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (StatusCode, axum::http::HeaderMap, String) {
@@ -73,6 +80,8 @@ async fn only_the_key_opens_the_door() {
         "/api/targets",
         "/api/releases?target=prod",
         "/api/changes?node=model.a",
+        "/api/trail",
+        "/api/differences?node=model.a&attempt=x",
     ] {
         assert_eq!(send(&app, "GET", path, &[HERE], "").await.0, StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -176,6 +185,87 @@ async fn only_the_key_lets_the_gremlin_loose() {
 }
 
 #[tokio::test]
+async fn a_try_needs_the_key_and_goes_when_the_factory_runs() {
+    let (dir, app) = app();
+    let here = ("origin", "http://127.0.0.1:4747");
+    let headers = [HERE, KEY, JSON, here];
+    for path in ["/api/try", "/api/discard"] {
+        assert_eq!(send(&app, "POST", path, &[HERE, JSON, here], "{}").await.0, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(
+            send(&app, "POST", path, &[HERE, KEY, JSON, ("origin", "https://evil.example")], "{}").await.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    assert_eq!(send(&app, "POST", "/api/try", &[HERE, KEY, here, ("content-type", "text/plain")], "{}").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "POST", "/api/try", &headers, "{\"run\": true}").await.0, StatusCode::BAD_REQUEST);
+
+    let get = async |path: &str| send(&app, "GET", path, &[HERE, KEY], "").await;
+    let post = async |path: &str| {
+        // The last one may still be finishing.
+        while send(&app, "POST", path, &headers, "{}").await.0 != StatusCode::ACCEPTED {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let (status, _, body) = get("/api/trail").await;
+    assert_eq!((status, body.contains("Run the factory first")), (StatusCode::UNPROCESSABLE_ENTITY, true), "{body}");
+    // What a browser hears when it comes in.
+    let state = async || {
+        let request = Request::builder().uri("/api/events").header(HERE.0, HERE.1).header(KEY.0, KEY.1).body(Body::empty()).unwrap();
+        let mut body = app.clone().oneshot(request).await.unwrap().into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let text = String::from_utf8(first.to_vec()).unwrap();
+        serde_json::from_str::<serde_json::Value>(text.trim().strip_prefix("data: ").unwrap()).unwrap()
+    };
+    post("/api/run").await;
+    loop {
+        let workshop = &state().await["workshop"];
+        if workshop["states"]["model.a"]["status"] == "built" && workshop["run"]["running"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(get("/api/trail?about=model.a").await.2, "{\"task\":null,\"trail\":null}");
+
+    fs::write(dir.path().join("models/a.sql"), "select 2 as x").unwrap();
+    post("/api/try").await;
+    while state().await["rig"]["stage"] != "done" {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let all = state().await;
+    assert_eq!(
+        (&all["rig"]["verdict"], &all["try"]["floor"], &all["workshop"]["floor"]),
+        (&"fine".into(), &"try".into(), &"workshop".into())
+    );
+    let id = all["rig"]["id"].as_str().unwrap().to_string();
+    let rows = async |place: &str| get(&format!("/api/rows?node=model.a{place}")).await;
+    assert!(rows("").await.2.contains("[[\"1\"]]"));
+    assert!(rows(&format!("&attempt={id}")).await.2.contains("[[\"2\"]]"));
+    assert_eq!(rows("&attempt=0123456789abcdef").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _, body) = get(&format!("/api/differences?node=model.a&attempt={id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(get(&format!("/api/trail?attempt={id}")).await.2, "{\"task\":null,\"trail\":null}");
+
+    // Someone wants to do that for real, but by now the files say something else.
+    let order = format!("{{\"full_refresh\": true, \"tried\": \"{id}\"}}");
+    let edit = |sql: &str| fs::write(dir.path().join("models/a.sql"), sql).unwrap();
+    edit("select 3 as x");
+    let (status, _, body) = send(&app, "POST", "/api/run", &headers, &order).await;
+    assert!(!status.is_success() && body.contains("The files have changed since that try. Try it again."), "{status} {body}");
+    assert_eq!(state().await["rig"]["outdated"], true);
+    edit("select 2 as x");
+    // Now it isn't a try any more.
+    while send(&app, "POST", "/api/run", &headers, &order).await.0 != StatusCode::ACCEPTED {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    while state().await["rig"]["stage"] != "empty" {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows(&format!("&attempt={id}")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    stop(&app).await;
+}
+
+#[tokio::test]
 async fn production_only_opens_for_the_key_and_the_right_name() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("models")).unwrap();
@@ -186,13 +276,7 @@ async fn production_only_opens_for_the_key_and_the_right_name() {
     fs::write(dir.path().join("models/a.sql"), "select 1 as x").unwrap();
     let engine = Arc::new(Engine::open(dir.path()).unwrap());
     let pad = Arc::new(Pad::beside(&engine));
-    let app = router(Arc::new(App {
-        workshop: engine,
-        pad: pad.clone(),
-        key: "secret".into(),
-        ticket: Mutex::new(None),
-        address: HOST.parse().unwrap(),
-    }));
+    let app = serve(engine, pad.clone(), None);
     let here = ("origin", "http://127.0.0.1:4747");
     let live = dir.path().join("live.duckdb");
 

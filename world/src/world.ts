@@ -1,17 +1,17 @@
 // The place itself: camera, light, walking around, and the gremlin at your side.
 import * as THREE from "three";
-import type { Project, Report, States } from "./api";
+import type { Project, Report, States, Where } from "./api";
 import { rowsText } from "./flow";
 import type { Remark } from "./health";
 import { LAUNCH_PAD, type Rocket } from "./launch";
 import { arrange, MACHINE, PAD, type Layout, type Spot } from "./layout";
-import { pushOut, step } from "./walk";
+import { pushOut, step, wayBack, type Place } from "./walk";
 import type { Art } from "./scene/assets";
 import { brackets, Floor } from "./scene/floor";
 import { skyLight } from "./scene/light";
 import { Land } from "./scene/land";
 import { LaunchPad } from "./scene/pad";
-import { COLORS } from "./scene/palette";
+import { COLORS, LIGHT } from "./scene/palette";
 import { Engineer, Gremlin } from "./scene/people";
 import { rowsIn, unseenIn } from "./trial";
 import { h, isTyping } from "./ui/dom";
@@ -22,6 +22,8 @@ const REACH = 5;
 const LABELS = 70;
 /** Half of what a machine stands on. */
 const FOUNDATION = 3.05;
+/** However long the way is, showing it takes no longer than this many seconds. */
+const TOUR = 6;
 
 export interface WorldEvents {
   /** The machine you're standing at changed. The launch pad counts as one. */
@@ -70,13 +72,24 @@ export class World {
   /** Where the gremlin wants to take you. */
   private goal: string | null = null;
   private arrived = false;
+  /** What it passes on its way there, and how fast it goes. */
+  private way: Place[] = [];
+  private pace = RUN;
+  /** When it should be there. If something is in the way after all, it takes a shortcut. */
+  private late = 0;
+  /** What it says once you're both there. */
+  private conclusion: string | null = null;
+  /** Whether you go along by yourself. That ends with the first step of your own. */
+  private led = false;
+  /** Whether what it says is about a trail that you asked for. */
+  private onTrail = false;
   private bubbleUntil = 0;
   /** Just after you arrive, the gremlin stays with you for a moment. */
   private stayUntil = 0;
   private time = 0;
   private last = 0;
-  /** How much of the screen is behind a panel. */
-  private covered = { right: 0, bottom: 0 };
+  /** How much of the screen is behind the buttons at the top, and behind a panel. */
+  private covered = { top: 0, right: 0, bottom: 0 };
   /** How far the camera looks up after a rocket. */
   private lift = 0;
   private readonly v = new THREE.Vector3();
@@ -146,7 +159,10 @@ export class World {
       this.events.onNear(null);
       // Right away, because the next change can come before the next frame.
       this.lookAround();
-      if (this.goal && !this.standBy(this.goal)) this.goal = null;
+      // What it wanted to show you isn't here. And if it is, there are other belts on the way now.
+      if (this.goal && !this.standBy(this.goal)) this.say({ text: "" }, 0);
+      else if (this.goal && this.led) this.travel(this.goal);
+      this.way = [];
     }
     this.floor!.refresh(project);
     if (first) this.arrive();
@@ -178,13 +194,13 @@ export class World {
     if (!this.calm.matches) this.pad.launch();
   }
 
-  /** The light is cooler while you look at a release, so nobody takes it for the workshop. */
-  setMood(release: boolean): void {
-    const sky = release ? COLORS.dusk : COLORS.sky;
-    (this.scene.background as THREE.Color).setHex(sky);
-    (this.scene.fog as THREE.Fog).color.setHex(sky);
-    this.sky.color.setHex(release ? 0xc4d8f5 : 0xe6ecf2);
-    this.sun.color.setHex(release ? 0xe4e6ff : 0xffe3b8);
+  /** The light is another one while you look at a release or a try, so nobody takes it for the workshop. */
+  setMood(where: Where): void {
+    const { air, sky, sun } = LIGHT[where];
+    (this.scene.background as THREE.Color).setHex(air);
+    (this.scene.fog as THREE.Fog).color.setHex(air);
+    this.sky.color.setHex(sky);
+    this.sun.color.setHex(sun);
   }
 
   setStates(states: States, notes = this.notes): void {
@@ -201,24 +217,58 @@ export class World {
       label.rows.textContent = fate ? rowsIn(fate) : unseen.has(id) ? "can't tell" : placed.health === "working" ? "working" : usual;
     }
   }
+
   /** The gremlin says something and, if it's about a machine, runs over to it. */
-  say(remark: Remark, seconds = 7): void {
+  say(remark: Remark, seconds = 7, onTrail = false): void {
+    // It can only wait for you at a machine that's on this floor.
+    const goal = remark.node && this.standBy(remark.node) ? remark.node : null;
     this.bubble.textContent = remark.text;
-    this.bubbleUntil = this.time + (remark.node ? 600 : seconds);
-    this.goal = remark.node ?? null;
-    this.arrived = false;
+    this.bubbleUntil = this.time + (goal ? 600 : seconds);
+    this.goal = goal;
+    this.arrived = this.led = false;
+    this.conclusion = null;
+    this.way = [];
+    this.onTrail = onTrail;
+  }
+
+  /** Stops with the trail and what it says about that, unless it already talks about something else. */
+  leaveTrail(): void {
+    if (this.onTrail) this.say({ text: "" }, 0);
+  }
+
+  /** The gremlin runs back along the belts from one machine to the next, and takes you along. At the end, it says this. */
+  follow(ids: string[], text: string): void {
+    // Someone can have taken out a machine since the run that this is about.
+    const there = ids.filter((id) => this.standBy(id));
+    const [start, goal] = [there[0], there.at(-1)];
+    if (!this.layout || !start || !goal || goal !== ids.at(-1)) return this.say({ text }, 12, true);
+    if (start !== this.near) this.travel(start);
+    if (start === goal || this.calm.matches) {
+      if (goal !== start) this.travel(goal);
+      return this.say({ text, node: goal }, 7, true);
+    }
+    this.say({ text: "This way!", node: goal }, 7, true);
+    this.conclusion = text;
+    this.way = wayBack(this.layout, there);
+    const places = [this.gremlin.position, ...this.way, this.standBy(goal)!];
+    const long = places.slice(1).reduce((sum, place, i) => sum + Math.hypot(place.x - places[i]!.x, place.z - places[i]!.z), 0);
+    this.pace = Math.max(RUN, long / TOUR);
+    this.late = this.time + 2 + (2 * long) / this.pace;
+    this.led = true;
+    this.stayUntil = 0;
   }
 
   /** Keeps the action in view when a panel covers the right or the bottom of the screen. */
-  setCovered(right: number, bottom: number): void {
-    this.covered = { right, bottom };
+  setCovered(top: number, right: number, bottom: number): void {
+    this.covered = { top, right, bottom };
   }
 
   travel(id: string): void {
-    const beside = this.standBy(id);
-    if (!beside) return;
-    // To the side, so the name plate stays readable.
-    this.engineer.position.set(beside.x - (this.layout?.spots.get(id)?.dock ? 2.8 : 4.7), 0, beside.z - 0.1);
+    const [beside, yours] = [this.standBy(id), this.yourPlace(id)];
+    if (!beside || !yours) return;
+    this.led = false;
+    this.way = [];
+    this.engineer.position.set(yours.x, 0, yours.z);
     this.engineer.velocity.set(0, 0, 0);
     this.engineer.group.rotation.y = Math.PI;
     this.gremlin.position.set(beside.x, 0, beside.z);
@@ -227,8 +277,14 @@ export class World {
     this.lookAround();
   }
 
+  /** Where you stand when you come to see something: to the side, so the name plate stays readable. */
+  private yourPlace(id: string): Place | null {
+    const beside = this.standBy(id);
+    return beside && { x: beside.x - (this.layout?.spots.get(id)?.dock ? 2.8 : 4.7), z: beside.z - 0.1 };
+  }
+
   /** Where the gremlin stands when it shows you something. */
-  private standBy(id: string): { x: number; z: number } | null {
+  private standBy(id: string): Place | null {
     if (id === LAUNCH_PAD) return this.layout && { x: this.layout.pad.x + 1.8, z: this.layout.pad.z + PAD - 2.6 };
     const spot = this.layout?.spots.get(id);
     return spot ? { x: spot.x + 2.4, z: spot.z + MACHINE / 2 + 1.7 } : null;
@@ -377,11 +433,17 @@ export class World {
     const speed = held("ShiftLeft", "ShiftRight") ? RUN : WALK;
     const [sin, cos] = [Math.sin(this.yaw), Math.cos(this.yaw)];
     this.v.set(right * cos - ahead * sin, 0, -right * sin - ahead * cos);
-    if (this.v.lengthSq() > 0) this.v.normalize().multiplyScalar(speed);
+    if (this.v.lengthSq() > 0) {
+      this.v.normalize().multiplyScalar(speed);
+      this.led = false;
+    }
     const { position, velocity } = this.engineer;
-    velocity.lerp(this.v, 1 - Math.exp(-dt * 13));
-    position.addScaledVector(velocity, dt);
-    const carried = this.calm.matches ? null : this.floor?.belts.push(position.x, position.z);
+    if (this.led) this.goAlong(dt);
+    else {
+      velocity.lerp(this.v, 1 - Math.exp(-dt * 13));
+      position.addScaledVector(velocity, dt);
+    }
+    const carried = this.calm.matches || this.led ? null : this.floor?.belts.push(position.x, position.z);
     if (carried) {
       position.x += carried[0] * dt;
       position.z += carried[1] * dt;
@@ -393,6 +455,16 @@ export class World {
     }
     pushOut(this.spots, position, 0.45);
     this.lookAround();
+  }
+
+  /** A few steps behind the gremlin, and at the end next to the machine. */
+  private goAlong(dt: number): void {
+    const { position, velocity } = this.engineer;
+    const there = this.way.length || !this.goal ? null : this.yourPlace(this.goal);
+    const target = there ?? this.gremlin.position;
+    const left = Math.hypot(target.x - position.x, target.z - position.z) - (there ? 0 : 3);
+    if (there && left < 0.5) this.led = false;
+    step(this.spots, position, velocity, target, left <= 0.3 ? 0 : Math.min(this.pace * 1.3, 2 + left * 4), dt, 0.45);
   }
 
   /** Which machine you're standing at. */
@@ -419,7 +491,13 @@ export class World {
   private lead(dt: number): void {
     const me = this.gremlin;
     const you = this.engineer.position;
-    const spot = this.goal && this.time > this.stayUntil ? this.standBy(this.goal) : null;
+    if (this.way.length && this.time > this.late && this.goal) {
+      this.way = [];
+      if (this.led) this.travel(this.goal);
+    }
+    const next = this.way[0];
+    if (next && Math.hypot(next.x - me.position.x, next.z - me.position.z) < 1) this.way.shift();
+    const spot = this.way[0] ?? (this.goal && this.time > this.stayUntil ? this.standBy(this.goal) : null);
     const target = this.v;
     if (spot) target.set(spot.x, 0, spot.z);
     else {
@@ -431,11 +509,13 @@ export class World {
     pushOut(this.spots, target, 0.35);
     const distance = Math.hypot(target.x - me.position.x, target.z - me.position.z);
     if (!spot && distance > 40) me.position.copy(target);
-    const speed = distance < (spot ? 0.2 : 0.7) ? 0 : Math.min(spot ? 14 : 17, 1.5 + distance * 3.2);
+    const speed = this.way.length ? this.pace : distance < (spot ? 0.2 : 0.7) ? 0 : Math.min(spot ? 14 : 17, 1.5 + distance * 3.2);
     step(this.spots, me.position, me.velocity, target, speed, dt, 0.35);
     const together = Math.hypot(you.x - me.position.x, you.z - me.position.z) < 6.5;
     if (spot && together && !this.arrived && speed === 0) {
       this.arrived = true;
+      if (this.conclusion) this.bubble.textContent = this.conclusion;
+      this.conclusion = null;
       this.bubbleUntil = this.time + 12;
     }
     // Once you've left again, it comes along.
@@ -463,7 +543,9 @@ export class World {
     this.lift += (wanted - this.lift) * (1 - Math.exp(-dt * 2.4));
     this.camera.lookAt(this.focus.x, 1.4 + this.lift, this.focus.z);
     const { clientWidth: w, clientHeight: height } = this.host;
-    this.camera.setViewOffset(w, height, this.covered.right / 2, this.covered.bottom / 2, w, height);
+    const { top, right, bottom } = this.covered;
+    // Above a panel there's little room left, so there the buttons count as well.
+    this.camera.setViewOffset(w, height, right / 2, bottom ? (bottom - top) / 2 : 0, w, height);
 
     const fog = this.scene.fog as THREE.Fog;
     fog.near = 45 + this.zoom * 1.1;
@@ -523,7 +605,7 @@ export class World {
       const bx = THREE.MathUtils.clamp(at.x, 14 + width * tail, right - 14 - width * (1 - tail));
       // The map is in the bottom right corner.
       const floor = bottom - (this.covered.bottom ? 14 : bx + width * (1 - tail) > w - 262 ? 184 : 110);
-      const by = THREE.MathUtils.clamp(at.y, this.bubble.offsetHeight + 76, floor);
+      const by = THREE.MathUtils.clamp(at.y, this.covered.top + 10 + this.bubble.offsetHeight, floor);
       this.bubble.classList.toggle("away", Math.abs(bx - at.x) > 4 || Math.abs(by - at.y) > 4);
       this.bubble.style.setProperty("--tail", `${tail * 100}%`);
       this.bubble.style.transform = `translate(${bx.toFixed(1)}px, ${by.toFixed(1)}px) translate(${-tail * 100}%, -100%)`;

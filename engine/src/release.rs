@@ -27,7 +27,7 @@ use tokio::sync::broadcast;
 use crate::{
     attack::{self, Outcome},
     engine::Engine,
-    floor::{CheckStatus, Events, Factory, NodeState, RaidRequest, RunRequest, Shift, Shifts, Status, Stopped, guarded},
+    floor::{CheckStatus, Events, Factory, NodeState, Purpose, RaidRequest, RunRequest, Shift, Shifts, Status, Stopped, guarded},
     jinja::{Relation, quote_ident},
     pipeline,
     production::{self, BEFORE, Entry, Goal, Outdated, Past, Place, Record, Shape, Step, Swap, UNTOUCHED, What, place, title},
@@ -81,7 +81,7 @@ pub enum Stage {
     Leaving,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
     New,
@@ -93,15 +93,15 @@ pub enum Change {
     Gone,
 }
 
-/// What a release does to one table or view.
-#[derive(Clone, Debug, Serialize)]
+/// What a release or a try does to one table or view.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cargo {
     /// The id of the machine that makes it.
     pub node: String,
     pub name: String,
     pub kind: Kind,
     pub change: Change,
-    /// How many rows there are in production now, and how many there will be.
+    /// How many rows there are now, and how many there will be.
     pub before: Option<u64>,
     pub after: Option<u64>,
     /// Rows that are only in the new version, and only in the old one. A row that changed counts as both.
@@ -222,16 +222,16 @@ struct Model {
     _database: Annex,
 }
 
-/// A private folder for one rehearsal. It stays locked for as long as it's in use, so another Gremlin can
+/// A private folder for one rehearsal, or for one try. It stays locked for as long as it's in use, so another Gremlin can
 /// tell when it was left behind by one that ended badly.
-struct Room {
-    id: String,
-    path: PathBuf,
+pub(crate) struct Room {
+    pub id: String,
+    pub path: PathBuf,
     _lock: fs::File,
 }
 
 impl Room {
-    fn new(root: &Path) -> Result<Self> {
+    pub fn new(root: &Path) -> Result<Self> {
         let all = own_folder(root)?.join("rehearsals");
         fs::create_dir_all(&all)?;
         // Between making a folder and locking it, someone else could take it for an old one. A project from
@@ -276,17 +276,23 @@ pub fn new_id() -> Result<String> {
     Ok(production::hex(&bytes))
 }
 
-/// Copies every file of the project, so that nothing can change while it's being built and looked at.
-fn freeze(root: &Path, to: &Path) -> Result<()> {
+/// Copies every file of the project, so that nothing can change while it's being built and looked at. A copy is as old as the real
+/// file, because that's how a large seed shows that it's still the same.
+pub(crate) fn freeze(root: &Path, to: &Path) -> Result<()> {
     for file in Project::files(root)? {
-        let copy = to.join(&file);
+        let (from, copy) = (root.join(&file), to.join(&file));
         fs::create_dir_all(copy.parent().unwrap_or(to))?;
-        fs::copy(root.join(&file), &copy).with_context(|| format!("Can't copy {}", file.display()))?;
+        fs::copy(&from, &copy).with_context(|| format!("Can't copy {}", file.display()))?;
+        // Windows only lets someone who can write in a file say how old it is.
+        let copy = || fs::File::options().write(true).open(&copy).or_else(|_| fs::File::open(&copy));
+        let age = || copy()?.set_modified(fs::metadata(&from)?.modified()?);
+        // Without it, a seed only seems to have changed.
+        let _ = age();
     }
     Ok(())
 }
 
-fn unchanged(root: &Path, copy: &Path) -> Result<bool> {
+pub(crate) fn unchanged(root: &Path, copy: &Path) -> Result<bool> {
     let files = Project::files(root)?;
     let same = |file: &PathBuf| Ok(fs::read(root.join(file))? == fs::read(copy.join(file))?);
     Ok(files == Project::files(copy)? && files.iter().map(same).collect::<Result<Vec<bool>>>()?.into_iter().all(|same| same))
@@ -427,7 +433,7 @@ impl Pad {
     }
 
     pub fn start(&self) -> Result<Arc<Shift>> {
-        self.shifts.start(true)
+        self.shifts.start(Purpose::Release)
     }
 
     /// Returns whether there was anything to stop.
@@ -1076,7 +1082,7 @@ pub fn shell_word(text: &str) -> String {
 
 /// Does something on a thread of its own, because a query can be nested so deep that its tree doesn't fit on the
 /// stack of a normal one. It only takes up memory once something uses all of this.
-fn with_room<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+pub(crate) fn with_room<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     const STACK: usize = 64 << 20;
     thread::scope(|scope| {
         let thread = thread::Builder::new().stack_size(STACK).spawn_scoped(scope, || guarded(work))?;
@@ -1267,7 +1273,7 @@ struct There {
 }
 
 /// Everything in a project that ends up in the database.
-fn made(project: &Project) -> impl Iterator<Item = (&Node, &Relation)> {
+pub(crate) fn made(project: &Project) -> impl Iterator<Item = (&Node, &Relation)> {
     let kinds = [Kind::Seed, Kind::View, Kind::Table, Kind::Incremental];
     project.nodes.iter().filter(move |n| kinds.contains(&n.kind)).filter_map(|n| Some((n, n.relation.as_ref()?)))
 }
@@ -1298,20 +1304,9 @@ impl There {
             let before = self.shapes.remove(&place);
             let (from, mut shape) = built.remove(&place).with_context(|| format!("{} isn't in the release", title(relation)))?;
             let mut item = Cargo {
-                node: node.id.clone(),
-                name: title(relation),
-                kind: node.kind,
-                change: if before.is_some() { Change::Changed } else { Change::New },
                 before: before.as_ref().and_then(|b| if b.view { rows(&there) } else { Some(b.rows) }),
                 after: states.get(&node.id).and_then(|state| state.rows),
-                arriving: None,
-                leaving: None,
-                added: Vec::new(),
-                gone: Vec::new(),
-                retyped: Vec::new(),
-                values: Vec::new(),
-                tiny: false,
-                lost: Vec::new(),
+                ..Cargo::new(node.id.clone(), title(relation), node.kind, if before.is_some() { Change::Changed } else { Change::New })
             };
             let goal = if node.kind == Kind::View {
                 shape.query = queries.remove(&place).with_context(|| format!("{} isn't in the draft", title(relation)))?;
@@ -1368,8 +1363,28 @@ impl There {
 }
 
 impl Cargo {
+    /// Nothing is known yet, only that it's there.
+    pub(crate) fn new(node: String, name: String, kind: Kind, change: Change) -> Self {
+        Self {
+            node,
+            name,
+            kind,
+            change,
+            before: None,
+            after: None,
+            arriving: None,
+            leaving: None,
+            added: Vec::new(),
+            gone: Vec::new(),
+            retyped: Vec::new(),
+            values: Vec::new(),
+            tiny: false,
+            lost: Vec::new(),
+        }
+    }
+
     /// Which columns come and go. `same` says when two names are the same one.
-    fn compare_columns(&mut self, before: &[Column], after: &[Column], same: fn(&str, &str) -> bool) {
+    pub(crate) fn compare_columns(&mut self, before: &[Column], after: &[Column], same: fn(&str, &str) -> bool) {
         let find = |list: &[Column], name: &str| list.iter().find(|c| same(&c.name, name)).cloned();
         self.added = after.iter().filter(|c| find(before, &c.name).is_none()).cloned().collect();
         self.gone = before.iter().filter(|c| find(after, &c.name).is_none()).cloned().collect();
@@ -1390,7 +1405,7 @@ impl Cargo {
 
     /// Whatever can't be found out in time is left out.
     fn compare_rows(&mut self, conn: &Connection, before: &Shape, after: &Shape, there: &Relation, from: &Relation) {
-        if let Ok(Some((leaving, arriving))) = within_limit(conn, || attack::turnover(conn, &there.sql, &from.sql)) {
+        if let Ok(Some((leaving, arriving))) = within_limit(conn, || attack::turnover(conn, &there.sql, &from.sql, &BTreeSet::new())) {
             (self.leaving, self.arriving) = (Some(leaving), Some(arriving));
         }
         if before.rows == after.rows

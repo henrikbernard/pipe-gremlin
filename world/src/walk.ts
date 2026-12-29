@@ -1,6 +1,6 @@
 // Walking: around the machines, not through them. No drawing in here, so that it can be tested.
 
-import { DOCK, MACHINE, type Spot } from "./layout";
+import { DOCK, MACHINE, type Layout, type Spot } from "./layout";
 
 export interface Place {
   x: number;
@@ -87,6 +87,20 @@ function crosses(a: Place, b: Place, box: Place & { width: number; depth: number
     leave = Math.min(leave, Math.max(one, two));
   }
   return enter < leave ? enter : Infinity;
+}
+
+/** The way back from one machine to the next, on the belts between them and against their direction. */
+export function wayBack({ belts, spots }: Pick<Layout, "belts" | "spots">, ids: string[]): Place[] {
+  return ids.slice(1).flatMap((id, i) => {
+    const belt = belts.find(({ from, to }) => from === id && to === ids[i]);
+    const [start, end] = [spots.get(id), spots.get(ids[i]!)];
+    if (!belt || !start || !end) return [];
+    // It begins and ends inside a machine, and nobody gets in there.
+    const outside = MACHINE / 2 + 0.8;
+    const [first, last] = [belt.points[0]![1], belt.points.at(-1)![1]];
+    const between = belt.points.slice(1, -1).map(([x, z]) => ({ x, z }));
+    return [{ x: start.x + outside, z: first }, ...between, { x: end.x - outside, z: last }].reverse();
+  });
 }
 
 /** One step towards a goal, around whatever is in the way. */

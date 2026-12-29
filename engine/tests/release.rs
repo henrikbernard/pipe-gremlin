@@ -18,7 +18,7 @@ use common::{project, run, write};
 use duckdb::Connection;
 use gremlin::{
     engine::Engine,
-    floor::{Factory, RunRequest, Shifts, Stopped},
+    floor::{Factory, Purpose, RunRequest, Shifts, Stopped},
     jinja::Relation,
     production::{self, Entry, Goal, Step, Swap, What},
     project::{Project, Site},
@@ -442,6 +442,30 @@ fn a_red_light_keeps_a_release_in() {
         (Stage::Blocked, &["total: accepted_values on total found 1 bad rows.".to_string()][..])
     );
     assert!(!dir.path().join("live.duckdb").exists());
+}
+
+#[test]
+fn what_keeps_a_release_in_can_be_followed_back() {
+    // The raw data of production isn't what's in the workshop.
+    let site = "version: 2\nsources: [{name: raw, schema: main, tables: [{name: orders}]}]\nmodels:\n  - name: paid\n    columns:\n      \
+                - {name: amount, data_tests: [not_null]}\n";
+    let dir = shop(&[("models/paid.sql", "select id, amount from {{ source('raw', 'orders') }}"), ("models/schema.yml", site)]);
+    let orders = "create table orders (id int, amount int); insert into orders values (1, 5)";
+    change(&dir, &format!("{orders}, (2, null)"));
+    Connection::open(dir.path().join("shop.duckdb")).unwrap().execute_batch(orders).unwrap();
+    let engine = Arc::new(Engine::open(dir.path()).unwrap());
+    run(&engine, RunRequest::default());
+    let pad = Pad::beside(&engine);
+    assert_eq!(rehearse(&pad).stage, Stage::Blocked);
+
+    assert!(engine.trail(None).unwrap().is_none());
+    let release = pad.release().unwrap();
+    let trail = release.engine.trail(None).unwrap().unwrap();
+    assert_eq!((trail.what.as_str(), trail.place.as_str(), trail.edited), ("not_null on paid.amount", "raw.orders", false));
+    assert_eq!(trail.rows.as_ref().unwrap().rows, [[Some("2".to_string()), None]]);
+    // Whoever tries to fix that has other raw data.
+    assert!(trail.task(Some("prod")).contains("That's in a release for prod, so with the raw data there."));
+    assert!(!trail.task(None).contains("release for"));
 }
 
 #[test]
@@ -1081,7 +1105,7 @@ fn another_gremlin_can_be_first() {
     write(&root, "seeds/orders.csv", "id,amount\n1,1\n");
     assert_eq!(deploy(&two).number, 3);
     let warehouse = Arc::new(Warehouse::without_workshop(&root, &root).unwrap());
-    let shift = Shifts::default().start(true).unwrap();
+    let shift = Shifts::default().start(Purpose::Release).unwrap();
     let error = production::undo(&warehouse, &profile, &past, "0123456789abcdef".into(), &shift, &|_| false).unwrap_err();
     assert!(error.to_string().contains("Release 2 isn't the last one any more"), "{error:#}");
     drop(warehouse);
@@ -1467,7 +1491,7 @@ fn swap_and_crash(before_the_end: bool) {
     let root = folder();
     let site = Site { target: Some("prod".into()), home: None, ..Site::workshop(&root) };
     let (project, warehouse) = (Project::load(&site).unwrap(), Warehouse::without_workshop(&root, &root).unwrap());
-    let shift = Shifts::default().start(true).unwrap();
+    let shift = Shifts::default().start(Purpose::Release).unwrap();
     let conn = Connection::open(root.join("live.duckdb")).unwrap();
     let shape = production::shapes(&conn, "live", &[production::place("main", "orders")]).unwrap();
     let live = production::journal(&conn, "live").unwrap().pop().unwrap().id;
@@ -1659,7 +1683,8 @@ fn a_link_does_not_bring_production_into_gremlins_folder() {
     fs::create_dir(dir.path().join(".gremlin")).unwrap();
     // There's nothing at the end of it yet.
     std::os::unix::fs::symlink(".gremlin/new.duckdb", dir.path().join("live.duckdb")).unwrap();
-    let error = Pad::alone(dir.path()).unwrap().rehearse(Shifts::default().start(true).unwrap(), &wish(), What::Deploy).unwrap_err();
+    let error =
+        Pad::alone(dir.path()).unwrap().rehearse(Shifts::default().start(Purpose::Release).unwrap(), &wish(), What::Deploy).unwrap_err();
     assert!(error.to_string().contains("which is Gremlin's own folder"), "{error:#}");
 }
 

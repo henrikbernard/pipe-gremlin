@@ -49,6 +49,42 @@ fn bad_data_stops_before_it_spreads() {
     assert_eq!(state(&engine, "seed.orders").status, Status::Changed);
     run(&engine, RunRequest::default());
     assert_eq!(cells(&engine, "model.report"), [[Some("60".to_string())]]);
+
+    // Someone tries something else and takes it back. Then the file has another date, but there's nothing to build.
+    for (rows, status) in [("1,10\n", Status::Changed), ("1,10\n2,20\n3,30\n", Status::Built)] {
+        write(dir.path(), "seeds/orders.csv", &format!("id,amount\n{rows}"));
+        engine.reload().unwrap();
+        assert_eq!(state(&engine, "seed.orders").status, status);
+    }
+}
+
+#[test]
+fn what_someone_takes_back_is_still_what_it_was() {
+    let dir = project(&[
+        ("models/a.sql", "select unnest([1, 1]) as x"),
+        ("models/b.sql", "select * from {{ ref('a') }}"),
+        ("models/broken.sql", "select nope from {{ ref('a') }}"),
+        ("models/s.yml", "models: [{name: b, columns: [{name: x, data_tests: [unique]}]}]\n"),
+    ]);
+    let engine = Engine::open(dir.path()).unwrap();
+    run(&engine, RunRequest::default());
+    let states = || serde_json::to_value(engine.states()).unwrap();
+    let before = states();
+    assert_eq!(before["model.b"]["checks"]["test.unique_b_x"]["status"], "failed");
+    assert_eq!(before["model.broken"]["status"], "error");
+
+    // Without the check, with something else in a model, without the mistake, and without a model.
+    let edits = [("s.yml", Some("models: []\n")), ("b.sql", Some("select 2 as x")), ("broken.sql", Some("select 1 as x")), ("a.sql", None)];
+    for (name, text) in edits {
+        let path = dir.path().join("models").join(name);
+        let written = fs::read(&path).unwrap();
+        text.map_or_else(|| fs::remove_file(&path), |text| fs::write(&path, text)).unwrap();
+        engine.reload().unwrap();
+        assert_ne!(states(), before, "{name}");
+        fs::write(&path, written).unwrap();
+        engine.reload().unwrap();
+        assert_eq!(states(), before, "{name}");
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { arrange, DOCK, type Spot } from "../src/layout";
-import { pushOut, step, type Place } from "../src/walk";
+import { pushOut, step, wayBack, type Place } from "../src/walk";
 
 const RADIUS = 0.35;
 
@@ -72,6 +72,32 @@ describe("walking", () => {
     const anywhere = () => ({ x: minX - 3 + random() * (maxX - minX + 6), z: minZ - 3 + random() * (maxZ - minZ + 6) });
     const stuck = Array.from({ length: 2000 }, () => [anywhere(), anywhere()] as const).filter(([from, to]) => walk(from, to) === null);
     expect(stuck).toEqual([]);
+  });
+
+  it("goes back along the belts, from every machine to every one before it", () => {
+    for (const inputs of [1, 9, 24]) {
+      const { layout, spots, mart } = factory(inputs);
+      const stand = (id: string) => ({ x: layout.spots.get(id)!.x + 2.4, z: layout.spots.get(id)!.z + 3.9 });
+      for (const raw of layout.belts.filter((belt) => belt.to === mart.id).map((belt) => belt.from)) {
+        const way = wayBack(layout, ["after", mart.id, raw]);
+        // It starts behind the last machine and ends at the first, on the belts and never inside a machine.
+        expect(way.length).toBeGreaterThanOrEqual(4);
+        for (const place of way) expect(pushOut(spots, { ...place }, RADIUS)).toBeNull();
+        const [me, velocity] = [{ ...stand("after") }, { x: 0, z: 0 }];
+        let frames = 0;
+        for (const place of [...way, stand(raw)]) {
+          while (Math.hypot(place.x - me.x, place.z - me.z) >= 1 && frames < 60 * 30) {
+            step(spots, me, velocity, place, 15, 1 / 60, RADIUS);
+            frames++;
+          }
+        }
+        // As fast as the way is long, with a little time for the corners.
+        const long = [stand("after"), ...way, stand(raw)].reduce((sum, place, i, all) => sum + (i ? Math.hypot(place.x - all[i - 1]!.x, place.z - all[i - 1]!.z) : 0), 0);
+        expect(frames / 60, `${inputs} belts, from ${raw}`).toBeLessThan(2 + (2 * long) / 15);
+      }
+    }
+    // Without a belt in between, there's nothing to follow.
+    expect([wayBack(layout, ["after"]), wayBack(layout, ["after", "p1"])]).toEqual([[], []]);
   });
 
   it.each([6, 24])("gets around a dock for %i belts", (inputs) => {

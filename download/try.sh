@@ -58,9 +58,13 @@ gremlin run harbour-bikes >said 2>&1 || code=$?
 if [ "$code" != 1 ] || ! grep -q 'found 51 bad rows' said; then
     wrong "The mistake wasn't found (code $code): $(cat said)"
 fi
+gremlin fix harbour-bikes >said 2>&1 || wrong "It can't find out where it starts: $(cat said)"
+grep -q 'It comes from end_station_id in operations.trips' said || wrong "That's not where it starts: $(cat said)"
 
 echo "• Fix it, and take it to production"
 grep '^ST-25,' harbour-bikes/README.md >>harbour-bikes/seeds/stations.csv
+gremlin try harbour-bikes >said 2>&1 || wrong "The fix doesn't work: $(cat said)"
+grep -q 'This fixes it' said || wrong "It doesn't say that this fixes it: $(cat said)"
 gremlin run harbour-bikes >said 2>&1 || wrong "It's still broken: $(cat said)"
 gremlin deploy harbour-bikes --target prod --dry-run >said 2>&1 || wrong "It can't go to production: $(cat said)"
 echo "✓ $(gremlin --version) works here."

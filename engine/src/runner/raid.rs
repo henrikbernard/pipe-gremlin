@@ -408,7 +408,7 @@ impl Runner {
     }
 
     pub fn plan_raid(&self, request: &RaidRequest, until: Option<Instant>) -> Result<Raid> {
-        let shift = self.shifts.start(false)?;
+        let shift = self.shifts.start(Purpose::Workshop)?;
         // A file can have changed a moment ago.
         self.refresh()?;
         self.plan_raid_in(shift, request, until)
@@ -743,7 +743,7 @@ impl Runner {
                 .into_iter()
                 .chain(list("Left out, because it takes too long to read through", &slow))
                 .chain(list("Already failing on the good data, so these can't notice anything new", &red))
-                .chain(restless.notes(project))
+                .chain(restless.notes(project, "an attack"))
                 .chain(raid.blind_spots(blind))
                 .chain(remarks.iter().cloned())
                 .chain(out)

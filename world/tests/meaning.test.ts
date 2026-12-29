@@ -53,12 +53,21 @@ describe("the gremlin", () => {
   it("leads to the first real problem and says what's wrong", () => {
     const states = { a: built(), b: built({ unique: failed(3) }), c: built({ not_null: failed(1, false) }) };
     expect(problems(project, states).map((n) => n.id)).toEqual(["b", "c"]);
-    expect(remark(project, states, idle)).toEqual({ node: "b", text: "b: 3 values of bike_id appear more than once. (1 of 2)" });
-    expect(remark(project, states, idle, 1).text).toBe("c: 1 row has no bike_id. (2 of 2)");
+    const more = "Press F and I'll show you where it starts.";
+    expect(remark(project, states, idle)).toEqual({ node: "b", text: `b: 3 values of bike_id appear more than once. (1 of 2) ${more}` });
+    expect(remark(project, states, idle, 1).text).toBe(`c: 1 row has no bike_id. (2 of 2) ${more}`);
+    // The same about a release that isn't on the floor, or a project where Gremlin can't do that.
+    expect(remark(project, states, idle, 0, false).text).toBe("b: 3 values of bike_id appear more than once. (1 of 2)");
+    expect(remark({ ...project, way: "dbt-on-postgres" }, states, idle).text).not.toContain("Press F");
+  });
+  it("offers to try a change first, where that's possible", () => {
+    const states = { a: built(), b: { ...built({ unique: passed }), status: "changed" as const }, c: built({ not_null: passed }) };
+    expect(remark(project, states, idle)).toEqual({ node: "b", text: "b has changed since it was built. Press T to see what that does, or R to rebuild." });
+    expect(remark({ ...project, way: "own" }, states, idle).text).toBe("b has changed since it was built. Press R to rebuild.");
   });
   it("puts the check that holds everything up before a warning", () => {
     const both = { ...project, nodes: [node("a", { checks: [check("not_null"), check("unique")] })] };
-    expect(remark(both, { a: built({ not_null: failed(1, false), unique: broke(true) }) }, idle).text).toBe("a: a check couldn't run.");
+    expect(remark(both, { a: built({ not_null: failed(1, false), unique: broke(true) }) }, idle, 0, false).text).toBe("a: a check couldn't run.");
   });
   it("never claims checks passed that didn't run", () => {
     expect(remark(project, { a: built(), b: built(), c: built() }, idle).text).toContain("2 checks haven't run");

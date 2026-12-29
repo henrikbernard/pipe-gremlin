@@ -111,6 +111,8 @@ progress::-moz-progress-bar { background: var(--orange); }
 .banner .actions { padding: 0; }
 .banner.of-release { border-color: var(--work); }
 .banner.of-release strong { color: #b5dcff; }
+.banner.of-try { border-color: var(--orange); }
+.banner.of-try strong { color: #ffb48a; }
 
 /* Down here they don't cover anything that you can press. */
 .alerts { position: fixed; bottom: 100px; left: 50%; display: grid; gap: 8px; width: min(560px, 90vw); transform: translateX(-50%); z-index: 5; }
@@ -244,6 +246,8 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
 .result { padding: 11px 14px; background: var(--ink-2); border-left: 4px solid var(--good); }
 .result .lines { margin-top: 7px; overflow-wrap: anywhere; }
 .result[data-status="failed"] { background: #3a211d; border-color: var(--bad); }
+.result[data-status="warned"] { background: #35301c; border-color: var(--warn); }
+.result p { margin-top: 5px; }
 .result[data-status="running"] { margin-bottom: 14px; border-color: var(--work); }
 .summary-line { font-size: 17px; }
 [data-change="new"] .dot { background: var(--good); }
@@ -261,6 +265,20 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
 .ask label { flex: 1 1 200px; display: grid; gap: 5px; }
 .ask input { width: 100%; padding: 6px 11px; background: var(--ink); border: 1px solid var(--line); border-radius: 3px; color: var(--text); font: 600 17px/1.4 var(--body); }
 .ask .hint, .ask .message { flex-basis: 100%; }
+
+/* Where a problem starts */
+.story { display: grid; gap: 8px; font-size: 16px; overflow-wrap: anywhere; }
+/* Next to so much else, a table keeps its own height. */
+.evidence { flex: none; }
+.evidence .scroll { max-height: 230px; }
+.stops { display: grid; gap: 6px; padding: 0; list-style: none; }
+.stops li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.stops span { flex: 1 1 auto; font: 14px/1.4 var(--mono); overflow-wrap: anywhere; }
+.stops small { color: #b5dcff; font-size: 14px; }
+.others { display: grid; justify-items: start; gap: 6px; padding: 0; list-style: none; }
+.others .link { font: 400 15px/1.35 var(--body); text-align: left; overflow-wrap: anywhere; }
+.task .sql { max-height: 220px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.files { max-height: 84px; overflow: auto; overflow-wrap: anywhere; }
 
 .recipe { display: grid; gap: 6px; min-width: 0; }
 .recipe-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }

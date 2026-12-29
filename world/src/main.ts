@@ -3,18 +3,21 @@ import "@fontsource/barlow/latin-600.css";
 import "@fontsource/barlow-condensed/latin-600.css";
 import "@fontsource/ibm-plex-mono/latin-400.css";
 import "./styles.css";
-import { api, enter, listen, type Factory, type Pad, type Report, type Run, type ServerEvent, type Wish } from "./api";
+import { api, enter, listen, type Factory, type Pad, type Place, type ProjectNode, type Report, type Rig, type Run, type ServerEvent, type Where, type Wish } from "./api";
+import { builtSince, isEdited, isReady, leadsBack, needsTry, pathOf, trailPlates, trailText, tryHealth, trying, tryPlates, tryRemark, tryState, UNTRIED } from "./fix";
 import { count } from "./flow";
-import { healthOf, isDbtOnPostgres, isLeftOut, isOwnCode, problems, remark, type Remark } from "./health";
+import { canFix, healthOf, isDbtOnPostgres, isLeftOut, isOwnCode, problems, remark, type Remark } from "./health";
 import { EMPTY, LAUNCH_PAD, lastText, padHealth, padRemark, platesOf, rocketOn, STAGE_TEXT, waitingText, working } from "./launch";
 import { attackable, openAttacks, raidOf, raidRemark, rawFor, verdictText } from "./trial";
 import { loadArt } from "./scene/assets";
+import { TryPanel } from "./ui/attempt";
 import { h, isTyping } from "./ui/dom";
 import { Finder } from "./ui/finder";
 import { LaunchPanel } from "./ui/launch";
 import { miniMap } from "./ui/map";
 import { swap } from "./ui/parts";
 import { Panel, type Tab, type View } from "./ui/panel";
+import { TrailPanel, type Found } from "./ui/trail";
 import { World } from "./world";
 
 const app = document.querySelector<HTMLElement>("#app")!;
@@ -23,10 +26,21 @@ let workshop: Factory | null = null;
 /** The release on the launch pad, which is a whole factory of its own. */
 let release: Factory | null = null;
 let pad: Pad = EMPTY;
-/** Whether you want to see the release instead of the workshop. */
-let inRelease = false;
-/** Whether you just asked for a release. Whoever does that wants to see it. */
-let expecting = false;
+/** The change that someone tries, and how the factory looks after that. */
+let rig: Rig = UNTRIED;
+let attempt: Factory | null = null;
+/** What you want to see. Without a release or a try, that's the workshop all the same. */
+let wanted: Where = "workshop";
+/** What you just asked for. Whoever does that wants to see it. */
+let expecting: Where | null = null;
+/** The last try that you asked for here. Someone in a terminal can try something as well. */
+let yours = "";
+/** Whether the next one that starts is yours. */
+let asking = false;
+/** The problem that you followed back on this floor. */
+let found: Found | null = null;
+/** What the gremlin is looking for right now. Whoever does something else doesn't wait for the answer any more. */
+let question: symbol | null = null;
 /** Whether another version of the files can solve the trouble on screen. */
 let solvable = false;
 /** The attack that you're looking at on the floor. */
@@ -34,12 +48,16 @@ let watched: { node: string; attack: string } | null = null;
 let near: string | null = null;
 let turn = 0;
 
+const factoryAt = (where: Where): Factory | null => ({ workshop, release, try: attempt })[where];
 /** What's on the floor right now. */
-const floor = (): Factory | null => (inRelease ? release : null) ?? workshop;
-const seesRelease = () => release !== null && floor() === release;
-const active = (): Run | null => [workshop, release].find((factory) => factory?.run.running)?.run ?? null;
+const seen = (): Where => (factoryAt(wanted) ? wanted : "workshop");
+const floor = (): Factory | null => factoryAt(seen());
+const seesRelease = () => seen() === "release";
+const seesTry = () => seen() === "try";
+const place = (): Place => ({ workshop: null, release: { release: pad.id }, try: { attempt: rig.id } })[seen()];
+const active = (): Run | null => [workshop, release, attempt].find((factory) => factory?.run.running)?.run ?? null;
 /** Only one thing happens at a time. */
-const busy = () => active() !== null || working(pad);
+const busy = () => active() !== null || working(pad) || trying(rig);
 
 const stage = h("div", { class: "stage" });
 const projectName = h("h1");
@@ -47,6 +65,7 @@ const summary = h("p", { class: "summary" });
 const notices = h("details", { class: "notices" });
 const runButton = h("button", { class: "primary", onclick: () => startOrStop() });
 const padButton = h("button", { onclick: () => goToPad() }, h("span", { class: "dot" }), "Launch pad ", h("kbd", {}, "L"));
+const tryButton = h("button", { hidden: true, onclick: () => goToTry() });
 const findButton = h("button", { onclick: () => find() }, "Find ", h("kbd", {}, "/"));
 const askButton = h("button", { onclick: () => ask() }, "Ask the gremlin ", h("kbd", {}, "G"));
 const progress = h("progress", { "aria-label": "Progress", hidden: true });
@@ -62,10 +81,36 @@ const panel = new Panel({
   onAttack: (node, attacks) => begin(() => api.attack(node, attacks), true),
   onWatch: (node, attack) => watch({ node, attack }),
   onTravel: (id) => {
-    world.travel(id);
+    go(id);
     lookInside(id);
   },
-  onClose: () => cover(),
+  onFollow: (id) => follow(id),
+  onClose: () => closed(),
+});
+const trailPanel = new TrailPanel({
+  onMachine: (id) => go(id),
+  onFollow: (id) => follow(id),
+  onClose: () => closed(),
+});
+const tryPanel = new TryPanel({
+  onTry: (options) => tryChange(options),
+  onRun: ({ full_refresh }) => runTry(full_refresh),
+  onStop: () => stop(),
+  onDiscard: () => begin(() => api.discard()),
+  onMachine: (id) => {
+    showFloor("try");
+    go(id);
+    lookInside(id);
+  },
+  onFollow: (id) => {
+    showFloor("try");
+    void follow(id);
+  },
+  onFloor: (shown) => showFloor(shown ? "try" : "workshop"),
+  onClose: () => {
+    leaveTry();
+    closed();
+  },
 });
 const launchPanel = new LaunchPanel({
   onRehearse: (wish) => rehearse(wish),
@@ -74,20 +119,22 @@ const launchPanel = new LaunchPanel({
   onLaunch: (id, name) => api.launch(id, name),
   onUndo: api.undo,
   onMachine: (id) => {
-    showFloor(true);
-    world.travel(id);
+    showFloor("release");
+    go(id);
     lookInside(id);
   },
   onHole: (node, attack) => {
-    showFloor(true);
+    showFloor("release");
     watch({ node, attack });
   },
-  onFloor: (wanted) => showFloor(wanted),
-  onClose: () => cover(),
+  onFloor: (shown) => showFloor(shown ? "release" : "workshop"),
+  onClose: () => closed(),
 });
+/** Only one of these is open at a time. */
+const panels = [panel, launchPanel, trailPanel, tryPanel];
 const finder = new Finder((id) => {
-  world.travel(id);
-  if (panel.open || launchPanel.open) lookInside(id);
+  go(id);
+  if (panels.some((one) => one.open)) lookInside(id);
 });
 
 const art = await loadArt().catch((error: Error) => {
@@ -96,17 +143,18 @@ const art = await loadArt().catch((error: Error) => {
 });
 const world = createWorld();
 
+const header = h("header", { class: "hud top" },
+  h("div", { class: "plate project" }, projectName, summary, notices),
+  banner,
+  h("div", { class: "buttons" }, progress, runButton, tryButton, padButton, askButton, findButton),
+);
+
 app.replaceChildren(
   stage,
-  h("header", { class: "hud top" },
-    h("div", { class: "plate project" }, projectName, summary, notices),
-    banner,
-    h("div", { class: "buttons" }, progress, runButton, padButton, askButton, findButton),
-  ),
-  h("footer", { class: "hud bottom" }, keys, prompts, miniMap(world)),
+  header,
+  h("footer", { class: "hud bottom" }, keys, prompts, miniMap(world, go)),
   h("div", { class: "alerts" }, lost, trouble),
-  panel.root,
-  launchPanel.root,
+  ...panels.map((one) => one.root),
   finder.root,
 );
 
@@ -125,40 +173,155 @@ function createWorld(): World {
   }
 }
 
+/** Takes you to a machine. */
+function go(id: string): void {
+  stopAsking();
+  world.travel(id);
+}
+
 function lookInside(id: string, tab?: Tab, attack?: string): void {
-  if (id === LAUNCH_PAD) {
-    panel.close();
-    launchPanel.show();
-  } else {
-    launchPanel.close();
-    panel.show(id, tab, attack);
-  }
+  if (id === LAUNCH_PAD) openPanel(launchPanel, () => launchPanel.show());
+  else openPanel(panel, () => panel.show(id, tab, attack));
+}
+
+function openPanel(which: (typeof panels)[number], show: () => void): void {
+  stopAsking();
+  if (which !== tryPanel) leaveTry();
+  for (const other of panels) if (other !== which) other.close();
+  show();
   cover();
 }
 
 function closePanels(): void {
-  panel.close();
-  launchPanel.close();
+  for (const one of panels) one.close();
+}
+
+function closed(): void {
+  stopAsking();
+  cover();
+}
+
+/** Whoever looks at something else doesn't want a try to come in between. The gremlin still says what came of it. */
+function leaveTry(): void {
+  if (expecting === "try") expecting = null;
+  // It can have started already, without anything to see yet.
+  if (wanted === "try" && seen() !== "try") wanted = "workshop";
 }
 
 function cover(): void {
-  const open = panel.open ? panel.root : launchPanel.open ? launchPanel.root : null;
-  document.body.classList.toggle("panel-open", open !== null);
+  document.body.classList.toggle("panel-open", panels.some((one) => one.open));
+  fit();
+  if (floor()) drawTrial();
+}
+
+/** Tells the world how much of the screen it has for itself. */
+function fit(): void {
+  const open = panels.find((one) => one.open)?.root ?? null;
   // On a narrow screen, panels come up from the bottom.
   const [right, bottom] = !open ? [0, 0] : open.offsetLeft > 0 ? [innerWidth - open.offsetLeft, 0] : [0, innerHeight - open.offsetTop];
-  world.setCovered(right, bottom);
-  if (floor()) drawTrial();
+  world.setCovered(header.offsetTop + header.offsetHeight, right, bottom);
 }
 
 function goToPad(): void {
   if (!workshop) return;
-  world.travel(LAUNCH_PAD);
+  go(LAUNCH_PAD);
   lookInside(LAUNCH_PAD);
+}
+
+/** Shows what the last try did. Without one that's still about the files on disk, this tries them. */
+function goToTry(): void {
+  if (!workshop) return;
+  if (!canFix(workshop.project)) return world.say({ text: "Trying a change only works for dbt on DuckDB so far." });
+  if (needsTry(rig)) {
+    // It hasn't started yet, but it's on its way.
+    if (asking) return void (expecting = "try");
+    if (expecting || busy()) return world.say({ text: "One thing at a time. Press T again when this is done." });
+    return void tryChange({ full_refresh: rig.full_refresh });
+  }
+  const news = !seesTry();
+  showFloor("try");
+  openPanel(tryPanel, () => tryPanel.show());
+  if (news) world.say(tryRemark(rig));
+}
+
+function tryChange(options: { full_refresh: boolean }): Promise<void> {
+  asking = true;
+  return expect("try", () => api.attempt(options).catch((error: Error) => {
+    asking = false;
+    throw error;
+  }));
+}
+
+/** Does what you tried for real. Nobody throws rows away because of files that changed since then. */
+const runTry = (full_refresh: boolean) => start(full_refresh ? { full_refresh, tried: rig.id } : {});
+
+/** Runs back along the belts to where a problem starts, and takes you along. */
+async function follow(id: string | null): Promise<void> {
+  const here = floor();
+  if (!here) return;
+  if (!canFix(here.project)) return world.say({ text: "Finding out where a problem starts only works for dbt on DuckDB so far." });
+  hideTrouble();
+  const mine = (question = Symbol());
+  const slow = setTimeout(() => {
+    if (question === mine) world.say({ text: "Give me a moment. I'm looking where it comes from." }, 60, true);
+  }, 700);
+  const answer = await api.trail(id, place()).catch((error: Error) => error);
+  clearTimeout(slow);
+  // There can be something else on the floor by now, or on your mind.
+  if (question !== mine) return;
+  stopAsking();
+  if (answer instanceof Error) return showTrouble(answer.message, false);
+  if (!answer.trail) return world.say({ text: "Nothing is wrong here, as far as the last run knows." });
+  const { trail } = answer;
+  // You can't look at an attack at the same time.
+  [found, watched] = [answer, null];
+  openPanel(trailPanel, () => trailPanel.about(answer));
+  const { project, states } = floor()!;
+  world.setStates(states, plates());
+  world.follow(pathOf(trail), trailText(trail, project.nodes.some((node) => node.id === trail.cause)));
+}
+
+function stopAsking(): void {
+  if (!question) return;
+  question = null;
+  world.leaveTrail();
+}
+
+const canFollow = (here: Factory, node: ProjectNode) => leadsBack(here.project, node, here.states);
+const canBreak = (here: Factory, node: ProjectNode) => attackable(here.project, node) && !busy() && (known(node.id) || seen() === "workshop");
+
+/** What a key is about: the machine that you're at when the screen says so, or else the one that you're looking into. */
+function meant(fits: (here: Factory, node: ProjectNode) => boolean): string | null {
+  const here = floor();
+  const node = here?.project.nodes.find((n) => n.id === near);
+  return here && node && fits(here, node) ? node.id : (panel.open ?? near);
+}
+
+/** Follows the problem that you're at, or else whatever is wrong first. */
+function followHere(): void {
+  const here = floor();
+  const id = meant(canFollow);
+  const node = here?.project.nodes.find((n) => n.id === id);
+  void follow(here && node && canFollow(here, node) ? node.id : null);
+}
+
+/** What the name plates say besides the number of rows. */
+function plates(): Map<string, string> {
+  if (found) return trailPlates(found.trail);
+  return seesRelease() ? platesOf(pad) : seesTry() ? tryPlates(rig) : new Map();
+}
+
+/** Nobody is following anything any more. */
+function forget(): void {
+  question = found = null;
+  trailPanel.close();
+  world.leaveTrail();
 }
 
 function find(): void {
   const here = floor();
   if (!here) return;
+  stopAsking();
   world.letGoOfKeys();
   finder.show(here.project, here.states);
 }
@@ -167,7 +330,8 @@ function ask(): void {
   const here = floor();
   if (!here) return;
   const { project, states, run, trials } = here;
-  if (here === release) world.say(releaseRemark());
+  if (seesRelease()) world.say(releaseRemark());
+  else if (seesTry()) world.say(tryRemark(rig));
   else {
     // When the factory works, it also talks about what the checks would miss, and about production.
     const works = !run.running && project.nodes.length > 0 && project.nodes.every((n) => ["good", "warning"].includes(healthOf(n, states[n.id])));
@@ -184,14 +348,15 @@ const culprits = () => (release && pad.stage === "blocked" ? release.project.nod
 function releaseRemark(index = turn): Remark {
   const wrong = culprits();
   if (!wrong.length) return padRemark(pad, release?.run ?? null);
-  const { text, node } = remark({ ...release!.project, nodes: wrong }, release!.states, release!.run, index);
-  return { text: `This can't go to ${pad.target}. ${text}`, node: node && inRelease ? node : LAUNCH_PAD };
+  const { text, node } = remark({ ...release!.project, nodes: wrong }, release!.states, release!.run, index, seesRelease());
+  return { text: `This can't go to ${pad.target}. ${text}`, node: node && seesRelease() ? node : LAUNCH_PAD };
 }
 
 const start = (options: Parameters<typeof api.run>[0]) => begin(() => api.run(options), true);
 
 /** `inFiles` says whether a change in the project's files can solve what goes wrong here. */
 async function begin(what: () => Promise<unknown>, inFiles = false): Promise<void> {
+  stopAsking();
   hideTrouble();
   try {
     await what();
@@ -200,23 +365,27 @@ async function begin(what: () => Promise<unknown>, inFiles = false): Promise<voi
   }
 }
 
-function rehearse(wish: Wish): Promise<void> {
-  expecting = true;
+const rehearse = (wish: Wish) => expect("release", () => api.rehearse(wish));
+
+function expect(what: Where, ask: () => Promise<unknown>): Promise<void> {
+  expecting = what;
   return begin(async () => {
     try {
-      await api.rehearse(wish);
+      await ask();
     } catch (error) {
-      expecting = false;
+      expecting = null;
       throw error;
     }
-  });
+  }, what === "try");
 }
 
-/** Puts the release on the floor, or the workshop. */
-function showFloor(wanted: boolean): void {
-  if (wanted === seesRelease()) return;
-  inRelease = wanted;
-  watched = null;
+/** Puts the release on the floor, or the try, or the workshop. */
+function showFloor(where: Where): void {
+  // Whoever goes to look at something else doesn't want to be called back.
+  if (where !== expecting) expecting = null;
+  // What you wanted to see before can still be on its way.
+  if (where === seen()) return void (wanted = where);
+  changeFloor(() => (wanted = where));
   drawFloor();
 }
 
@@ -233,7 +402,7 @@ function loose(id: string | null): void {
   const node = here.project.nodes.find((n) => n.id === id);
   const own = isOwnCode(here.project);
   // Someone's own code really runs, so they first get to read what that means.
-  if (node && attackable(here.project, node)) return known(node.id) || seesRelease() || own ? lookInside(node.id, "Attacks") : void begin(() => api.attack(node.id), true);
+  if (node && attackable(here.project, node)) return known(node.id) || seen() !== "workshop" || own ? lookInside(node.id, "Attacks") : void begin(() => api.attack(node.id), true);
   const raw = rawFor(here.project, id);
   if (raw) return world.say({ node: raw.id, text: `I only break raw data, like ${raw.name}. Come along!` });
   const comes = isDbtOnPostgres(here.project) && here.project.nodes.some((n) => n.kind === "source" && !isLeftOut(here.project, n));
@@ -242,6 +411,10 @@ function loose(id: string | null): void {
 }
 
 function watch(what: { node: string; attack: string } | null): void {
+  if (what && found) {
+    forget();
+    world.setStates(floor()!.states, plates());
+  }
   watched = what;
   const report = drawTrial();
   if (!what || !report) return;
@@ -258,9 +431,10 @@ function drawTrial(): Report | null {
   if (!report) watched = null;
   world.watch(report);
   panel.watch(report);
-  // Next to the launch pad's panel, this would say the same thing twice.
-  banner.hidden = !report && (!seesRelease() || launchPanel.open);
-  banner.classList.toggle("of-release", !report);
+  // Next to the panel about it, this would say the same thing twice.
+  banner.hidden = !report && (seesRelease() ? launchPanel.open : !seesTry() || tryPanel.open);
+  banner.classList.toggle("of-release", !report && seesRelease());
+  banner.classList.toggle("of-try", !report && seesTry());
   const back = (words: string, action: () => void) => h("button", { onclick: action }, words, h("kbd", {}, "Esc"));
   if (report) {
     const name = project.nodes.find((n) => n.id === report.node)?.name ?? report.node;
@@ -276,7 +450,15 @@ function drawTrial(): Report | null {
       h("p", {}, h("strong", {}, `This is the release for ${pad.target}.`), ` It's built next to ${pad.target}, with the same settings and raw data. Nothing in ${pad.target} has changed.`),
       h("div", { class: "actions" },
         h("button", { onclick: () => goToPad() }, "Launch pad ", h("kbd", {}, "L")),
-        back("Back to the workshop ", () => showFloor(false)),
+        back("Back to the workshop ", () => showFloor("workshop")),
+      ),
+    );
+  } else if (seesTry()) {
+    swap(banner,
+      h("p", {}, h("strong", {}, "This is only a try."), ` It shows the factory after the next run, with ${rig.outdated ? "the files as they were a moment ago" : "the files as they are now"}. In the real one, nothing has changed.`),
+      h("div", { class: "actions" },
+        h("button", { onclick: () => goToTry() }, rig.outdated ? "Try again " : "What it does ", h("kbd", {}, "T")),
+        back("Back to the workshop ", () => showFloor("workshop")),
       ),
     );
   }
@@ -285,7 +467,8 @@ function drawTrial(): Report | null {
 
 async function startOrStop(): Promise<void> {
   if (busy()) return stop();
-  if (!seesRelease()) return start({});
+  // What you tried is also what you get, if that was good.
+  if (!seesRelease()) return runTry(seesTry() && isReady(rig) && rig.full_refresh);
 }
 
 async function stop(): Promise<void> {
@@ -310,7 +493,8 @@ function drawPrompt(): void {
   prompts.hidden = !here || (!node && near !== LAUNCH_PAD);
   if (prompts.hidden) return;
   const parts = [h("button", { class: "prompt", onclick: () => lookInside(near!) }, h("kbd", {}, "E"), node ? `Look inside ${node.name}` : "Open the launch pad")];
-  if (node && attackable(here!.project, node) && !busy() && (known(node.id) || !seesRelease())) {
+  if (node && canFollow(here!, node)) parts.push(h("button", { class: "prompt", onclick: () => follow(node.id) }, h("kbd", {}, "F"), "Find the cause"));
+  if (node && canBreak(here!, node)) {
     parts.push(h("button", { class: "prompt mischief", onclick: () => loose(node.id) }, h("kbd", {}, "X"), known(node.id) ? "What got through" : isOwnCode(here!.project) ? "Ways to break it" : "Break a copy"));
   }
   swap(prompts, ...parts);
@@ -334,10 +518,15 @@ function drawHud(): void {
   const raided = run.running && project.nodes.find((n) => n.id === run.raid);
   summary.textContent = raided ? `The gremlin is breaking a copy of ${raided.name}`
     : run.running && run.now ? `Running ${run.now}`
-    : seesRelease() || working(pad) ? `Release for ${pad.target} · ${STAGE_TEXT[pad.stage].toLowerCase()}` : `${machines} · ${mood}`;
+    : seesRelease() || working(pad) ? `Release for ${pad.target} · ${STAGE_TEXT[pad.stage].toLowerCase()}`
+    : seesTry() || trying(rig) ? `Try · ${trying(rig) ? tryState(rig).toLowerCase() : mood}` : `${machines} · ${mood}`;
   runButton.hidden = seesRelease() && !busy();
   runButton.replaceChildren(busy() ? "Stop " : "Run the factory ", h("kbd", {}, "R"));
   padButton.dataset.health = padHealth(pad);
+  tryButton.hidden = !workshop || !canFix(workshop.project) || (rig.stage === "empty" && !isEdited(workshop.project, workshop.states));
+  tryButton.disabled = needsTry(rig) && busy();
+  tryButton.dataset.health = rig.outdated ? "changed" : tryHealth(rig);
+  swap(tryButton, h("span", { class: "dot" }), h("span", {}, trying(rig) ? "Trying the change " : needsTry(rig) ? "Try the change " : "What the change does "), h("kbd", {}, "T"));
   const going = active();
   progress.hidden = !busy();
   // Without a number, the bar only shows that something is going on.
@@ -355,12 +544,13 @@ function drawHud(): void {
 function drawPad(): void {
   const run = release?.run ?? null;
   world.setRocket(rocketOn(pad, run), pad.stage === "leaving");
-  launchPanel.update({ pad, run, project: workshop?.project ?? null, busy: busy(), shown: seesRelease(), broken: culprits() });
+  const project = workshop?.project ?? null;
+  launchPanel.update({ pad, run, project, busy: busy(), shown: seesRelease(), broken: culprits() });
+  tryPanel.update({ rig, run: attempt?.run ?? null, project, busy: busy(), shown: seesTry() });
 }
 
 function view(): View {
-  const mine = seesRelease();
-  return { ...floor()!, release: mine ? pad.id : null, busy: busy(), cargo: mine ? pad.cargo : [] };
+  return { ...floor()!, place: place(), busy: busy(), cargo: { workshop: [], release: pad.cargo, try: rig.items }[seen()] };
 }
 
 /** Everything, from the start. */
@@ -368,10 +558,13 @@ function drawFloor(): void {
   const here = floor();
   if (!here) return;
   const { project, states, run } = here;
-  world.setMood(seesRelease());
-  world.setProject(project, states, seesRelease() ? platesOf(pad) : new Map());
+  if (run.running) {
+    watched = null;
+    forget();
+  }
+  world.setMood(seen());
+  world.setProject(project, states, plates());
   world.raid(run.running ? run.raid : null);
-  if (run.running) watched = null;
   panel.update(view());
   drawTrial();
   drawPad();
@@ -408,21 +601,31 @@ function onEvent(event: ServerEvent): void {
   if (event.type === "all") {
     const first = workshop === null;
     changeFloor(() => {
-      ({ release, pad } = event);
-      inRelease &&= release !== null;
+      ({ release, pad, try: attempt } = event);
+      rig = event.rig ?? UNTRIED;
+      if (!factoryAt(wanted)) wanted = "workshop";
     });
+    // Whatever you asked for, this tab didn't hear how it went.
+    if (expecting !== "try" || !trying(rig)) expecting = null;
+    if (!trying(rig)) asking = false;
+    else if (asking && rig.id) [yours, asking] = [rig.id, false];
     onWorkshop(event.workshop);
     if (first && !["empty", "settled"].includes(pad.stage)) world.say(releaseRemark(0), 14);
     return;
   }
   if (event.type === "pad") return onPad(event.pad);
+  if (event.type === "rig") return onRig(event.rig);
   if (event.type === "snapshot") {
-    const { project, states, run, trials } = event;
-    if (!event.release) return onWorkshop({ project, states, run, trials });
-    release = { project, states, run, trials };
+    const { floor: where, project, states, run, trials } = event;
+    const now = { project, states, run, trials };
+    if (where === "workshop") return onWorkshop(now);
+    changeFloor(() => {
+      if (where === "release") release = now;
+      else if (rig.stage !== "empty") attempt = now;
+    });
     return drawFloor();
   }
-  const factory = event.release ? release : workshop;
+  const factory = factoryAt(event.floor);
   if (!factory) return;
   if (event.type === "run") factory.run = event.run;
   else if (event.type === "node") factory.states = { ...factory.states, [event.id]: event.state };
@@ -442,10 +645,12 @@ function onWorkshop(now: Factory): void {
   const finished = before?.run.running && !run.running;
   const edited = before && !finished && !run.running;
   const started = !before?.run.running && run.running;
+  // Without contact, this tab can have missed a whole run.
+  if (before && seen() === "workshop" && builtSince(before.states, states)) forget();
   drawFloor();
   if (started) hideTrouble();
   // It only talks about what you see.
-  if (seesRelease()) return;
+  if (seen() !== "workshop") return;
   if (started) world.say(run.raid ? { node: run.raid, text: "Watch this." } : { text: "Here we go." }, 2.5);
   else if (finished && run.stopped) world.say({ text: run.raid ? "Stopped. The broken copy is gone." : "Stopped. Nothing half-built was left behind." });
   else if (finished && run.raid) world.say(raidRemark(project, run.raid, raidOf(trials[run.raid], run.raid_number)));
@@ -455,11 +660,13 @@ function onWorkshop(now: Factory): void {
   }
 }
 
-/** An attack that you're watching belongs to the floor that you see it on. */
+/** An attack that you're watching belongs to the floor that you see it on, and so does a problem that you followed back. */
 function changeFloor(change: () => void): void {
-  const saw = seesRelease();
+  const saw = floor() && [seen(), JSON.stringify(place())].join();
   change();
-  if (seesRelease() !== saw) watched = null;
+  if ((floor() && [seen(), JSON.stringify(place())].join()) === saw) return;
+  watched = null;
+  forget();
 }
 
 function onPad(now: Pad): void {
@@ -469,8 +676,9 @@ function onPad(now: Pad): void {
     pad = now;
     // Whatever was on the launch pad before is gone.
     if (now.id !== before.id) release = null;
-    if (gone) inRelease = expecting = false;
-    else if (now.id && now.id !== before.id && expecting) [inRelease, expecting] = [true, false];
+    if (gone && wanted === "release") wanted = "workshop";
+    if (gone && expecting === "release") expecting = null;
+    else if (now.id && now.id !== before.id && expecting === "release") [wanted, expecting] = ["release", null];
   });
   // What was done to production, here or in another tab.
   const news = now.last !== null && now.last.id !== before.last?.id ? now.last : null;
@@ -479,7 +687,7 @@ function onPad(now: Pad): void {
   if (now.id !== before.id || gone) drawFloor();
   else {
     if (seesRelease()) {
-      world.setStates(release!.states, platesOf(pad));
+      world.setStates(release!.states, plates());
       panel.update(view());
       drawTrial();
     }
@@ -507,6 +715,55 @@ function onPad(now: Pad): void {
   }
 }
 
+function onRig(now: Rig): void {
+  const before = rig;
+  const asked = expecting === "try";
+  // You can go and look at something else, and it's still the change that you wanted to try.
+  if (asking && now.id && now.id !== before.id) [yours, asking] = [now.id, false];
+  // Someone in a terminal can try something as well, such as a coding agent. That doesn't change what you see.
+  const mine = asked || asking || (now.id !== "" && now.id === yours) || seesTry() || tryPanel.open;
+  changeFloor(() => {
+    rig = now;
+    if (now.id !== before.id || now.stage === "empty") attempt = null;
+    if (now.stage === "empty" && wanted === "try") wanted = "workshop";
+    if (now.id && now.id !== before.id && asked) wanted = "try";
+  });
+  if (now.id !== before.id || now.stage !== before.stage) drawFloor();
+  else {
+    if (seesTry()) drawTrial();
+    drawPad();
+    drawHud();
+  }
+  if (now.stage === before.stage) return;
+  if (now.stage === "empty") {
+    if (trying(before)) {
+      asking = false;
+      leaveTry();
+    }
+    // An old one that goes away says nothing about what you asked for.
+    const next = expecting;
+    if (tryPanel.open) tryPanel.close();
+    expecting = next;
+    // When it didn't work out, the reason is on screen already. And after a run it speaks for itself.
+    if (trying(before)) world.say({ text: "" }, 0);
+    else if (!active()) world.say({ text: "The try is gone. Your files are the way you left them." });
+    return;
+  }
+  if (now.stage !== "done") {
+    if (now.stage === "building") world.say(mine ? tryRemark(now) : { text: "Someone is trying a change. I'll tell you what comes of it." }, 5);
+    return;
+  }
+  if (asked) {
+    expecting = null;
+    openPanel(tryPanel, () => tryPanel.show());
+  }
+  const { text, node } = tryRemark(now);
+  if (seesTry() && node) return world.say({ text, node }, 14);
+  // On another floor, it would run to a machine that looks fine there.
+  const more = seesTry() || tryPanel.open ? "" : " Press T to look at it.";
+  world.say({ text: `${mine ? "" : "Someone tried a change. "}${text}${more}` }, 14);
+}
+
 addEventListener("keydown", (e) => {
   if (isTyping(e) || finder.root.open) return;
   if ((e.ctrlKey || e.metaKey) && e.code === "KeyK") {
@@ -521,16 +778,26 @@ addEventListener("keydown", (e) => {
     if (panel.open === near || (launchPanel.open && near === LAUNCH_PAD)) closePanels();
     else lookInside(near);
   } else if (e.code === "Escape") {
-    if (panel.open || launchPanel.open) closePanels();
+    if (panels.some((one) => one.open)) closePanels();
+    else if (question) stopAsking();
     else if (watched) watch(null);
-    else if (seesRelease()) showFloor(false);
+    else if (found) {
+      forget();
+      drawFloor();
+    } else showFloor("workshop");
   } else if (e.code === "KeyL") {
     if (launchPanel.open) launchPanel.close();
     else goToPad();
-  } else if (e.code === "KeyX") loose(panel.open ?? near);
+  } else if (e.code === "KeyT") {
+    if (tryPanel.open && !needsTry(rig)) tryPanel.close();
+    else goToTry();
+  } else if (e.code === "KeyF") followHere();
+  else if (e.code === "KeyX") loose(meant(canBreak));
   else if (e.code === "KeyR") void startOrStop();
   else if (e.code === "KeyG") ask();
   else if (e.key === "+" || e.key === "=") world.zoomBy(0.8);
   else if (e.key === "-") world.zoomBy(1.25);
 });
 addEventListener("resize", cover);
+// The banner and the buttons take more room at one moment than at another.
+new ResizeObserver(fit).observe(header);

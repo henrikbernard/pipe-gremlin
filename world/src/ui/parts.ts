@@ -1,6 +1,6 @@
 // Pieces that more than one part of the panel uses.
 import type { Rows } from "../api";
-import { h } from "./dom";
+import { h, takeOver } from "./dom";
 
 export function rowTable(rows: Rows, caption: string, marked?: string | null): HTMLElement {
   // DuckDB writes its types in capitals, and Postgres doesn't.
@@ -17,12 +17,15 @@ export function rowTable(rows: Rows, caption: string, marked?: string | null): H
   );
 }
 
-/** Only touches the parts that changed, so updates during a run don't swallow clicks or the focus. */
+/**
+ * Only touches the parts that changed, so updates during a run don't swallow clicks or the focus. What looks the same stays, and
+ * does from then on what the new one would. So whatever a button does has to find the elements around it from its event.
+ */
 export function swap(parent: HTMLElement, ...children: HTMLElement[]): void {
   if (parent.children.length !== children.length) return parent.replaceChildren(...children);
   children.forEach((child, i) => {
     const old = parent.children[i]!;
-    if (child.isEqualNode(old)) return;
+    if (child.isEqualNode(old)) return takeOver(old, child);
     const buttons = (element: Element) => (element instanceof HTMLButtonElement ? [element] : [...element.querySelectorAll("button")]);
     const focused = buttons(old).findIndex((button) => button === document.activeElement);
     old.replaceWith(child);
@@ -34,16 +37,18 @@ export const note = (text: string) => h("p", { class: "note" }, text);
 
 /** Something to paste into a file or a terminal. */
 export function recipe(code: string, where: string): HTMLElement {
-  const text = h("pre", { class: "sql", tabindex: "0" }, code);
-  const copy = h("button", { onclick: async () => {
+  const copy = async (e: MouseEvent) => {
+    const button = e.currentTarget as HTMLButtonElement;
     try {
       await navigator.clipboard.writeText(code);
-      copy.textContent = "Copied";
+      button.textContent = "Copied";
     } catch {
-      getSelection()?.selectAllChildren(text);
-      copy.textContent = "Selected, now press Ctrl+C";
+      getSelection()?.selectAllChildren(button.closest(".recipe")!.querySelector("pre")!);
+      button.textContent = "Selected, now press Ctrl+C";
     }
-    setTimeout(() => (copy.textContent = "Copy"), 2000);
-  } }, "Copy");
-  return h("div", { class: "recipe" }, h("div", { class: "recipe-line" }, h("span", { class: "hint" }, where), copy), text);
+    setTimeout(() => (button.textContent = "Copy"), 2000);
+  };
+  return h("div", { class: "recipe" },
+    h("div", { class: "recipe-line" }, h("span", { class: "hint" }, where), h("button", { onclick: copy }, "Copy")),
+    h("pre", { class: "sql", tabindex: "0" }, code));
 }

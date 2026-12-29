@@ -26,8 +26,8 @@ use crate::{
     engine::stops,
     files::{Ledger, Library, Mark, Moments, News},
     floor::{
-        CheckState, CheckStatus, Code, Events, Factory, Floor, Halt, Job, NodeState, RaidRequest, RunRequest, RunState, Shift, Shifts,
-        Status, guarded, now,
+        CheckState, CheckStatus, Code, Events, Factory, Floor, Halt, Job, NodeState, Occupied, Purpose, RaidRequest, RunRequest, RunState,
+        Shift, Shifts, Status, guarded, now,
     },
     lineage::Said,
     pipeline::{NOWHERE, Pipeline, Secrets, Settings, Step, Trace, Traces, Work},
@@ -265,7 +265,7 @@ impl Runner {
     /// The settings as they are at this moment. dbt only knows what Gremlin tells it, so a release of its project goes on with those that
     /// it started with. Otherwise it could become another one than Gremlin looked at.
     fn settings(&self, setup: &Setup, in_dbt: bool) -> Settings {
-        if self.release && in_dbt { setup.settings.clone() } else { setup.settings.again(&self.root) }
+        if self.is_release() && in_dbt { setup.settings.clone() } else { setup.settings.again(&self.root) }
     }
 
     /// The pipeline with the files and the settings as they are at this moment, for this step. What the steps are told to do stays the
@@ -653,7 +653,7 @@ impl Runner {
         let door = File::options().create(true).truncate(false).write(true).open(folder.join("pipeline.lock"))?;
         match door.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => bail!("Another Gremlin already has this project open. Close it first."),
+            Err(TryLockError::WouldBlock) => return Err(Occupied.into()),
             Err(TryLockError::Error(error)) => return Err(error).context("Can't lock this project"),
         }
         let mut library = Library::new(&root);
@@ -665,7 +665,7 @@ impl Runner {
             let _ = setup.own.sweep(&notebook.word);
         }
         let project = setup.pipeline.draw(&catalog, &notebook.traces);
-        let floor = Floor::new(root, false, project, notebook.states.clone(), Shifts::default(), broadcast::channel(4096).0);
+        let floor = Floor::new(root, Purpose::Workshop, project, notebook.states.clone(), Shifts::default(), broadcast::channel(4096).0);
         let runner = Self {
             floor,
             folder,
@@ -709,7 +709,7 @@ impl Runner {
         let project = pipeline.draw(&catalog, &shown);
         let setup = Setup { at: 0, secrets: settings.secrets(&pipeline), pipeline, settings, own };
         Ok(Self {
-            floor: Floor::new(root, true, project, BTreeMap::new(), shifts, events),
+            floor: Floor::new(root, Purpose::Release, project, BTreeMap::new(), shifts, events),
             folder,
             setup: Mutex::new(Arc::new(setup)),
             notebook: Mutex::new(notebook),
@@ -776,7 +776,7 @@ impl Runner {
     fn reread(&self, settings: &Settings, last: &Pipeline) -> Result<Pipeline> {
         let library = &mut lock(&self.library);
         match &last.dbt {
-            Some(dbt) if self.release => Pipeline::at(dbt.seat.clone(), &self.root, settings, library, Some(dbt)),
+            Some(dbt) if self.is_release() => Pipeline::at(dbt.seat.clone(), &self.root, settings, library, Some(dbt)),
             _ => Pipeline::read(&self.root, settings, library, Some(last)),
         }
     }
@@ -810,7 +810,7 @@ impl Runner {
     fn show(&self, project: Project) {
         // Not as JSON, because that leaves out what only the engine needs, such as whether a check only warns.
         if format!("{:?}", self.project()) != format!("{project:?}") {
-            self.renew(project);
+            self.renew(project, None);
             self.flag_errors();
         }
     }
@@ -828,7 +828,7 @@ impl Runner {
     }
 
     pub fn plan(&self, request: &RunRequest) -> Result<Plan> {
-        let shift = self.shifts.start(false)?;
+        let shift = self.shifts.start(Purpose::Workshop)?;
         // A file can have changed a moment ago.
         self.refresh()?;
         let setup = self.setup();
@@ -839,7 +839,7 @@ impl Runner {
             lock(&self.notebook).start_over(String::new());
             *lock(&self.catalog) = Arc::default();
             lock(&self.states).clear();
-            self.renew(setup.pipeline.draw(&Catalog::new(), &Traces::new()));
+            self.renew(setup.pipeline.draw(&Catalog::new(), &Traces::new()), None);
             self.flag_errors();
         }
         let (project, before) = (self.project(), self.states());
@@ -960,7 +960,7 @@ impl Runner {
         // From a Gremlin that was cut short.
         own.evict(&mut crew.clients[0])?;
         // Production's raw data is there before dbt begins, unless other steps bring it in.
-        let only_dbt = setup.pipeline.dbt.as_ref().filter(|_| self.release && setup.pipeline.only_dbt());
+        let only_dbt = setup.pipeline.dbt.as_ref().filter(|_| self.is_release() && setup.pipeline.only_dbt());
         if only_dbt.is_some() {
             self.settle(plan, &mut crew);
         }
@@ -1005,7 +1005,7 @@ impl Runner {
             turn += 1;
         }
         if blocked.is_none() && !plan.shift.cancelled() {
-            if self.release && plan.whole {
+            if self.is_release() && plan.whole {
                 self.settle(plan, &mut crew);
             }
             // Nothing else is coming. Whatever these were waiting for isn't there.
@@ -1178,7 +1178,7 @@ impl Runner {
             let traces = &mut lock(&self.notebook).traces;
             // A release starts with what's in production, so it goes on where the last one was.
             let mut last = traces.remove(&step.name).unwrap_or_default();
-            if let Some(earlier) = old.traces.get(&step.name).filter(|_| self.release && !last.ever()) {
+            if let Some(earlier) = old.traces.get(&step.name).filter(|_| self.is_release() && !last.ever()) {
                 last = Trace { half: last.half, ..earlier.clone() };
             }
             // It doesn't do everything every time. What it did before still counts, unless its code is different now.
@@ -1495,7 +1495,7 @@ fn recall(folder: &Path, own: &Own) -> Result<(Notebook, Catalog)> {
 
 impl Factory for Runner {
     fn reload(&self) -> Result<bool> {
-        if self.release {
+        if self.is_release() {
             return Ok(false);
         }
         let setup = {
