@@ -843,13 +843,15 @@ fn a_login_that_can_only_make_databases_is_enough() {
     let role = format!("gremlin_lab_{}", std::process::id());
     let mut boss = lab.admin();
     boss.batch_execute(&format!("DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN CREATEDB PASSWORD 'lab'")).unwrap();
-    let rest = lab.server.split_once('@').unwrap().1.to_string();
-    lab.server = format!("postgresql://{role}:lab@{rest}");
+    let server = lab.server.clone();
+    lab.server = format!("postgresql://{role}:lab@{}", server.split_once('@').unwrap().1);
     lab.write(".env", &format!("BUILD_DB={}\n", lab.server));
     lab.change("load.sql", "generate_series(1, 100)", "generate_series(1, 20000)");
     let runner = ready(&lab);
     let reports = raid(&runner, "table.bronze.orders", &[]);
     assert_eq!((reports.len(), databases(&lab)), (12, vec![String::new()]));
+    // The lab throws everyone out of its database, and while Postgres is cleaning up in there, only the boss may do that.
+    lab.server = server;
     drop((runner, lab));
     boss.batch_execute(&format!("DROP ROLE {role}")).unwrap();
 }
