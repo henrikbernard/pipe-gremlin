@@ -272,7 +272,8 @@ pub enum Reached {
     Told(Answer),
 }
 
-/// Opens a project, or asks whoever has it open. Calls `waits` once when that one is working on it.
+/// Opens a project, or asks whoever has it open. Calls `waits` once when that one is working on it, also when it's done so soon that
+/// nobody saw it at work.
 pub fn reach(folder: &Path, ask: &Ask, mut waits: impl FnMut()) -> Result<Reached> {
     let occupied = match Engine::open(folder) {
         Ok(engine) => return Ok(Reached::Open(Box::new(engine))),
@@ -288,6 +289,9 @@ pub fn reach(folder: &Path, ask: &Ask, mut waits: impl FnMut()) -> Result<Reache
         // In this order, because the answer comes before the rest goes.
         let sign = note.sign();
         if let Some(answer) = note.answer()? {
+            if !seen {
+                waits();
+            }
             return Ok(Reached::Told(answer));
         }
         if sign != last {

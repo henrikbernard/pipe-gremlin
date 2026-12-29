@@ -138,6 +138,18 @@ fn a_terminal_does_not_wait_for_nothing() {
     assert!(is_clean(dir.path()));
     drop(engine);
 
+    // Is done before the terminal even looks. It still says who did it.
+    let dir = project(&[]);
+    let engine = with_notes(dir.path(), |ask| {
+        let name = ask.file_name().unwrap().to_string_lossy().replace("ask-", "answer-");
+        write(ask.parent().unwrap(), "answer", "{\"no\":\"Not now.\"}");
+        let _ = fs::rename(ask.with_file_name("answer"), ask.with_file_name(name)).and_then(|()| fs::remove_file(ask));
+    });
+    let (code, said, why) = gremlin(dir.path(), &["try"]);
+    assert_eq!((code, said.trim(), why.trim()), (2, "The world is open, so that's where this happens…", "Not now."));
+    assert!(is_clean(dir.path()));
+    drop(engine);
+
     // Picks it up and never gets anywhere, like a world that crashed.
     let dir = project(&[]);
     let engine = with_notes(dir.path(), |ask| {
