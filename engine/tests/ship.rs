@@ -8,9 +8,9 @@ use std::{
     collections::BTreeMap,
     fs,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gremlin::{
@@ -557,7 +557,7 @@ fn whoever_reads_sees_all_of_it_or_nothing() {
     dock.deploy();
     dock.lab.change("silver.sql", "SELECT id, name, tons FROM", "SELECT id, 'x' AS extra, name, tons + 1000 AS tons FROM");
     dock.rehearse(&to_prod());
-    let done = AtomicBool::new(false);
+    let (done, looks) = (AtomicBool::new(false), AtomicU32::new(0));
     let mut reader = dock.connect("");
     let id = dock.pad.state().id;
     let (seen, trouble) = thread::scope(|scope| {
@@ -569,6 +569,7 @@ fn whoever_reads_sees_all_of_it_or_nothing() {
                     Ok(row) => *seen.entry(row.get(0)).or_default() += 1,
                     Err(why) => trouble.push(why.as_db_error().map_or(why.to_string(), |why| format!("{why:?}"))),
                 }
+                looks.fetch_add(1, Ordering::Relaxed);
             }
             (seen, trouble)
         });
@@ -581,7 +582,12 @@ fn whoever_reads_sees_all_of_it_or_nothing() {
         });
         thread::sleep(Duration::from_millis(200));
         let sent = dock.pad.launch(dock.pad.start().unwrap(), &id, "prod");
+        let (before, start) = (looks.load(Ordering::Relaxed), Instant::now());
         thread::sleep(Duration::from_millis(200));
+        // On a busy computer, that isn't always enough to look often.
+        while looks.load(Ordering::Relaxed) - before < 25 && start.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(10));
+        }
         // Before anything can go wrong here, or the others would never stop.
         done.store(true, Ordering::Relaxed);
         holds.join().unwrap();

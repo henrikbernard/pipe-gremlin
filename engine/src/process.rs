@@ -325,7 +325,8 @@ mod tests {
         thread::scope(|scope| {
             let work = scope.spawn(|| {
                 let ending = run(
-                    "(trap 'sleep 0.2; echo bye; exit' TERM; echo hi; sleep 60 & wait); echo never",
+                    // The program in the background says hi itself. While the shell is still starting it, it can miss the signal.
+                    "(trap 'sleep 0.2; echo bye; exit' TERM; sh -c 'echo hi; exec sleep 60' & wait); echo never",
                     Path::new("/"),
                     &BTreeMap::new(),
                     &output,

@@ -578,7 +578,7 @@ fn starts_over_when_its_database_is_gone_but_never_touches_another_one() {
     lab.admin().batch_execute(&format!("DROP DATABASE \"{name}\" WITH (FORCE)")).unwrap();
     lab.admin().batch_execute(&format!("CREATE DATABASE \"{name}\"")).unwrap();
     lab.extra.push(name.clone());
-    let refused = Runner::open(lab.dir.path()).err().unwrap().to_string();
+    let refused = lab.try_open().err().unwrap().to_string();
     assert!(refused.contains("Gremlin didn't make it"), "{refused}");
 }
 

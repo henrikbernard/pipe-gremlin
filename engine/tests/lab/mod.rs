@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Result;
 use gremlin::{
     attack::Report,
     floor::{Factory, NodeState, RaidRequest, RunRequest, RunState, Status},
@@ -124,16 +125,20 @@ impl Lab {
         self.write(path, &text.replace(old, new));
     }
 
+    pub fn open(&self) -> Arc<Runner> {
+        Arc::new(self.try_open().unwrap())
+    }
+
     /// While another test starts a command, that one has a copy of every open file for a few milliseconds. So a project
     /// that was just closed can still seem open.
-    pub fn open(&self) -> Arc<Runner> {
+    pub fn try_open(&self) -> Result<Runner> {
         let start = Instant::now();
         loop {
             match Runner::open(self.dir.path()) {
                 Err(error) if error.to_string().contains("Another Gremlin") && start.elapsed() < Duration::from_secs(5) => {
                     thread::sleep(Duration::from_millis(5));
                 }
-                opened => return Arc::new(opened.unwrap()),
+                opened => return opened,
             }
         }
     }

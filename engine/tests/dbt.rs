@@ -490,13 +490,13 @@ fn says_what_keeps_it_from_starting() {
         "{% macro loud() %}{{ exceptions.raise_compiler_error('Look: ' ~ env_var('TILL_PASSWORD')) }}{% endmacro %}",
     );
     shop.write("models/marts/loud.sql", "select 1 as id {{ loud() }}");
-    let loud = why(Runner::open(shop.dir.path()));
+    let loud = why(shop.try_open());
     assert!(loud.contains("Look: •••") && !loud.contains("hunter2"), "{loud}");
     fs::remove_file(shop.dir.path().join("models/marts/loud.sql")).unwrap();
 
     shop.write(".env", &env);
     shop.change("models/marts/big.sql", "ref('only_big')", "ref('only_bag')");
-    let broken = why(Runner::open(shop.dir.path()));
+    let broken = why(shop.try_open());
     assert!(broken.contains("dbt can't read this project") && broken.contains("only_bag"), "{broken}");
     shop.change("models/marts/big.sql", "ref('only_bag')", "ref('only_big')");
 

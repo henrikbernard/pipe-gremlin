@@ -991,11 +991,11 @@ fn a_file_can_be_opened_again_right_away() {
     let other = warehouse.connect().unwrap();
     other.execute_batch("BEGIN; FROM duckdb_tables()").unwrap();
     drop(first);
+    let start = Instant::now();
     let done = thread::spawn(move || {
         thread::sleep(Duration::from_millis(300));
         other.execute_batch("COMMIT").unwrap();
     });
-    let start = Instant::now();
     warehouse.annex("gremlin_draft", &file, " (READ_ONLY)").unwrap();
     assert!(start.elapsed() > Duration::from_millis(200));
     done.join().unwrap();
@@ -1450,12 +1450,12 @@ fn a_release_waits_until_another_program_is_done() {
     assert_eq!((now.stage, now.waiting), (Stage::Ready, None));
 
     let id = other.id();
+    let started = Instant::now();
     let wait = thread::spawn(move || {
         thread::sleep(Duration::from_millis(700));
         drop(other.stdin.take());
         other.wait().unwrap();
     });
-    let started = Instant::now();
     pad.launch(pad.start().unwrap(), &state.id, "prod").unwrap_or_else(|error| panic!("process {id}: {error:#}"));
     assert!(started.elapsed() > Duration::from_millis(600));
     wait.join().unwrap();
