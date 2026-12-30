@@ -30,6 +30,7 @@ You can also get a file from [the releases](https://github.com/henrikbernard/pip
 | Key | |
 | --- | --- |
 | `W` `A` `S` `D` or arrows | Walk. Hold `Shift` to run |
+| Mouse | Drag to turn, scroll to zoom, and click a machine to look inside |
 | `E` | Look inside the machine next to you: rows, checks, code and columns |
 | `R` | Run the factory, or stop it |
 | `G` | Ask the gremlin for the next problem |
