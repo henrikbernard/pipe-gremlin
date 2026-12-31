@@ -12,6 +12,7 @@ For dbt projects on DuckDB, Gremlin now helps you to fix things:
 
 Fixed:
 
+- A `.yml` file with a list between brackets could be an error, although dbt reads it: when the last bracket is right below the name of the list.
 - After walking from one raw table to the next, a click on **Break a copy** could still break a copy of the first one. **Details**, after watching two attacks, could show the first one too.
 - When a link to a database led to another file halfway through a rehearsal, that rehearsal could wait forever.
 - When you went back to the workshop while a rehearsal was only just starting, it still took you to the release a moment later.

@@ -15,6 +15,9 @@ const MAX_REPEATED: usize = 100_000_000;
 const MAX_DEPTH: usize = 200;
 const TOO_OFTEN: &str = "this file repeats itself too often";
 const TOO_DEEP: &str = "lists and mappings are nested too deeply";
+/// How many times it moves a line before it gives up on a file, and how far at once. Every one of them takes another look at all of it.
+const MAX_MOVED: usize = 1000;
+const MAX_STEP: usize = 200;
 
 /// A list or mapping that isn't finished yet, with the number of its anchor (0 for none).
 enum Open {
@@ -29,11 +32,54 @@ enum Key {
 }
 
 pub fn parse(text: &str) -> Result<Json> {
+    // A byte order mark is allowed, but the parser counts it as text.
+    let text = text.trim_start_matches('\u{feff}');
+    build(text).or_else(|_| build(&loosened(text, MAX_MOVED)?.0))
+}
+
+/// A file the way the parser can read it, and where in the file every letter of that is. Between brackets, dbt doesn't look at how far a
+/// line is indented. This parser does, so there a line gets more spaces when it needs them:
+///
+/// ```yaml
+/// values: [
+///   'placed'
+/// ]
+/// ```
+pub fn readable(text: &str) -> Option<(String, Vec<usize>)> {
+    let skip = text.len() - text.trim_start_matches('\u{feff}').len();
+    let (text, places) = loosened(&text[skip..], MAX_MOVED).ok()?;
+    Some((text, places.into_iter().map(|at| skip + at).collect()))
+}
+
+fn loosened(text: &str, most: usize) -> Result<(String, Vec<usize>)> {
+    let mut places: Vec<usize> = text.char_indices().map(|(at, _)| at).chain([text.len()]).collect();
+    let deepest = text.lines().map(|line| line.len() - line.trim_start_matches(' ').len()).max().unwrap_or(0) + 1;
+    // Someone can have put a million spaces in front of one. When this isn't enough, the same line moves once more.
+    let deepest = deepest.min(MAX_STEP);
+    let (mut text, mut moved) = (text.to_string(), 0);
+    loop {
+        let Some(error) = Parser::new_from_str(&text).find_map(Result::err) else { return Ok((text, places)) };
+        // Outside of brackets, less indentation is the end of something, and never wrong by itself.
+        let is_loose = ["invalid indentation", "invalid indentation in flow construct"].contains(&error.info());
+        if !is_loose && moved == 0 {
+            return Err(error.into());
+        }
+        if !is_loose || moved == most {
+            bail!("{} at line {}", error.info(), error.marker().line());
+        }
+        let line = error.marker().index() - error.marker().col();
+        let (at, _) = text.char_indices().nth(line).context("a line that isn't there")?;
+        text.insert_str(at, &" ".repeat(deepest));
+        places.splice(line..line, vec![places[line]; deepest]);
+        moved += 1;
+    }
+}
+
+fn build(text: &str) -> Result<Json> {
     let mut open: Vec<Open> = Vec::new();
     let mut anchors: HashMap<usize, Json> = HashMap::new();
     let (mut result, mut documents, mut repeated) = (Json::Null, 0, 0);
-    // A byte order mark is allowed, but the parser counts it as text.
-    for event in Parser::new_from_str(text.trim_start_matches('\u{feff}')) {
+    for event in Parser::new_from_str(text) {
         let (event, _) = event?;
         if open.len() > MAX_DEPTH {
             bail!(TOO_DEEP);
@@ -255,6 +301,35 @@ fn signed(text: &str) -> (i64, &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn between_brackets_a_line_can_start_anywhere() {
+        let models = "models:\n  - values: [\n      'web', # ours\n      'app'\n    ]\n    name: a\n  - name: b\n";
+        let expected = json!({"models": [{"values": ["web", "app"], "name": "a"}, {"name": "b"}]});
+        assert_eq!(parse(models).unwrap(), expected);
+        assert_eq!(parse(&format!("\u{feff}{}", models.replace('\n', "\r\n"))).unwrap(), expected);
+        let deep = "a:\n    b: [\n{'é': 1,\n'd': [\n'x'\n]\n  }\n]\n    c: \"]\n      [\"\n";
+        assert_eq!(parse(deep).unwrap(), json!({"a": {"b": [{"é": 1, "d": ["x"]}], "c": "] ["}}));
+        // It still knows where everything is in the file itself.
+        let (text, places) = readable(deep).unwrap();
+        assert_eq!(text.replace(' ', ""), deep.replace(' ', ""));
+        let there = text.chars().zip(&places).filter(|(letter, _)| !letter.is_whitespace());
+        assert!(there.into_iter().all(|(letter, at)| deep[*at..].starts_with(letter)));
+        // What's wrong stays wrong, and says why.
+        for (wrong, why) in [("a:\n  b: ['x'\n", "line 3"), ("a:\n  b: [\n'x'\n  c: 1\n", "line 4"), ("a: 1\n b: 2\n", "line 2")] {
+            assert!(readable(wrong).is_none() && parse(wrong).unwrap_err().to_string().contains(why), "{wrong:?} {:?}", parse(wrong));
+        }
+        // A line can need more than one step, but someone's million spaces don't come back for every line.
+        let far = " ".repeat(MAX_STEP * 2);
+        let expected = json!({"a": {"b": ["x"], "c": 1}});
+        assert_eq!(parse(&format!("a:\n{far}b: [\n'x'\n]\n{far}c: 1\n")).unwrap(), expected);
+        let long = format!("a:\n  b: [\n{}]\n#{}\n{}# x\n", "'x',\n".repeat(50), "x", " ".repeat(1_000_000));
+        assert!(loosened(&long, MAX_MOVED).unwrap().0.len() < long.len() + 60 * MAX_STEP);
+        // It does give up at some point.
+        let long = format!("a:\n  b: [\n{}]\n", "'x',\n".repeat(5));
+        assert_eq!(loosened(&long, 5).unwrap_err().to_string(), "invalid indentation at line 8");
+        assert!(loosened(&long, 6).is_ok());
+    }
 
     /// What PyYAML makes of these.
     #[test]
