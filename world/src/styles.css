@@ -12,6 +12,8 @@
   --work: #7cc6ff;
   --trial: #b45cff;
   --trial-text: #d9b0ff;
+  --idea: #4fc3ff;
+  --idea-text: #a9e1ff;
   --panel: max(min(600px, 46vw), min(440px, 100vw));
   --body: "Barlow", system-ui, sans-serif;
   --sign: "Barlow Condensed", "Barlow", system-ui, sans-serif;
@@ -79,6 +81,10 @@ button > .dot { margin-right: 8px; }
 [data-health="bad"] > .dot, [data-status="failed"] .dot { background: var(--bad); border-radius: 1px; }
 [data-health="blocked"] > .dot { background: none; border: 3px solid #d98a4b; }
 [data-health="tainted"] > .dot { background: var(--trial); }
+[data-step="trying"] > .dot { background: none; border: 2px solid var(--idea); }
+[data-step="ready"] > .dot { background: var(--idea); }
+[data-step="kept"] > .dot { background: var(--good); }
+[data-step="old"] > .dot, [data-step="edited"] > .dot { background: var(--warn); }
 
 /* Heads-up display */
 .hud { position: fixed; left: 16px; right: 16px; display: flex; justify-content: space-between; gap: 16px; pointer-events: none; }
@@ -105,6 +111,7 @@ progress::-moz-progress-bar { background: var(--orange); }
 .map { flex: none; width: 230px; height: 150px; margin-left: auto; cursor: pointer; background: #29312de0; }
 .prompts { position: absolute; left: 50%; bottom: 0; display: flex; gap: 8px; transform: translateX(-50%); white-space: nowrap; }
 .mischief kbd { color: var(--trial-text); }
+.wonder kbd { color: var(--idea); }
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; max-width: 640px; padding: 10px 16px; border-top: 4px solid var(--trial); }
 .banner p { flex: 1 1 260px; }
 .banner strong { color: var(--trial-text); }
@@ -113,6 +120,8 @@ progress::-moz-progress-bar { background: var(--orange); }
 .banner.of-release strong { color: #b5dcff; }
 .banner.of-try { border-color: var(--orange); }
 .banner.of-try strong { color: #ffb48a; }
+.banner.of-idea { border-color: var(--idea); }
+.banner.of-idea strong { color: var(--idea-text); }
 
 /* Down here they don't cover anything that you can press. */
 .alerts { position: fixed; bottom: 100px; left: 50%; display: grid; gap: 8px; width: min(560px, 90vw); transform: translateX(-50%); z-index: 5; }
@@ -131,6 +140,8 @@ progress::-moz-progress-bar { background: var(--orange); }
 .label[data-health="bad"] { border-color: var(--bad); }
 .label[data-health="blocked"] { border-color: #d98a4b; }
 .label[data-health="tainted"] { border-color: var(--trial); }
+.label.ghost { background: #143040e6; border: 1px dashed var(--idea); }
+.label.ghost .label-rows { color: var(--idea-text); font-weight: 600; }
 
 .bubble {
   position: absolute; top: 0; left: 0; width: max-content; max-width: 330px; padding: 10px 15px;
@@ -263,7 +274,7 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
 .releases .hint { overflow-wrap: anywhere; }
 .ask { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
 .ask label { flex: 1 1 200px; display: grid; gap: 5px; }
-.ask input { width: 100%; padding: 6px 11px; background: var(--ink); border: 1px solid var(--line); border-radius: 3px; color: var(--text); font: 600 17px/1.4 var(--body); }
+.ask input, .blanks input { width: 100%; padding: 6px 11px; background: var(--ink); border: 1px solid var(--line); border-radius: 3px; color: var(--text); font: 600 17px/1.4 var(--body); }
 .ask .hint, .ask .message { flex-basis: 100%; }
 
 /* Where a problem starts */
@@ -279,6 +290,36 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
 .others .link { font: 400 15px/1.35 var(--body); text-align: left; overflow-wrap: anywhere; }
 .task .sql { max-height: 220px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .files { max-height: 84px; overflow: auto; overflow-wrap: anywhere; }
+
+/* What the gremlin would do about it */
+.ideas { display: grid; gap: 8px; }
+.ideas:empty { display: none; }
+.idea-list { display: grid; gap: 6px; padding: 0; list-style: none; }
+.idea { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 13px; background: var(--ink-2); border-color: var(--line); box-shadow: none; text-align: left; }
+.idea > .dot { margin-right: 0; }
+.idea span:nth-child(2) { flex: 1; overflow-wrap: anywhere; }
+.idea strong { color: var(--soft); font-weight: 400; }
+.idea[data-step="ready"] strong { color: var(--idea-text); }
+.idea[data-step="kept"] strong { color: var(--good); }
+.kept { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; padding: 9px 13px; background: #143040; border-left: 4px solid var(--idea); }
+.kept p { flex: 1 1 240px; overflow-wrap: anywhere; }
+.file { flex: none; overflow: auto; background: #161b18; border: 1px solid var(--line); border-radius: 3px; font: 13.5px/1.6 var(--mono); tab-size: 2; }
+.file-lines { width: max-content; min-width: 100%; padding: 8px 0; }
+.file-line { display: flex; padding-right: 15px; white-space: pre; }
+.file-line code { font: inherit; }
+.file-number { flex: none; width: 5ch; color: #8a958b; text-align: right; user-select: none; }
+.file-mark { flex: none; width: 3ch; text-align: center; user-select: none; }
+.file-line[data-mark="new"] { background: #1c3b2a; }
+.file-line[data-mark="new"] .file-mark { color: var(--good); }
+.file-line[data-mark="old"] { background: #3a211d; }
+.file-line[data-mark="old"] .file-mark { color: var(--bad); }
+.file [data-kind="typed"] { color: var(--idea-text); }
+.file [data-kind="missing"] { color: var(--warn); }
+.blanks { display: grid; gap: 11px; padding: 13px 15px; background: var(--ink-2); border: 1px solid var(--line); border-radius: 3px; }
+.blanks h4 { font: 600 17px/1.3 var(--sign); }
+.blanks label { display: grid; grid-template-columns: minmax(80px, 28%) 1fr; align-items: center; gap: 3px 12px; }
+.blanks label > span { font: 14px/1.4 var(--mono); overflow-wrap: anywhere; }
+.blanks small { grid-column: 2; color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
 
 .recipe { display: grid; gap: 6px; min-width: 0; }
 .recipe-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
@@ -319,4 +360,8 @@ td i { color: #8f998f; font-style: normal; font-family: var(--body); }
   .panel-open .hud { right: 16px; }
   .panel-open .hud.bottom { display: none; }
   .panel-open .alerts { bottom: calc(62dvh + 14px); left: 50%; width: min(560px, 90vw); }
+  /* With so little room, everything but the buttons scrolls along. */
+  .sheet { display: block; overflow: auto; }
+  .sheet .panel-content { overflow: visible; }
+  .sheet .panel-foot { position: sticky; bottom: 0; }
 }

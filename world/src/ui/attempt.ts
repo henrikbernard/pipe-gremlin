@@ -1,22 +1,20 @@
 // What a change does before it's real: to the checks, to the tables, and to whatever uses the data.
 import type { Project, Rig, Run } from "../api";
 import { count } from "../flow";
-import { faultText, isGood, isReady, lightHead, lightStatus, lightText, NEWS_TEXT, tryHealth, trying, tryState, UNTRIED } from "../fix";
+import { isReady, tryHealth, trying, tryState, UNTRIED } from "../fix";
 import { lastsText } from "../health";
 import { CargoList } from "./cargo";
 import { h } from "./dom";
+import { outcome, type OutcomeEvents } from "./outcome";
 import { note, swap } from "./parts";
 import { Sheet } from "./sheet";
 
-export interface TryEvents {
+export interface TryEvents extends Required<OutcomeEvents> {
   onTry(options: { full_refresh: boolean }): void;
   /** Does it for real. */
   onRun(options: { full_refresh: boolean }): void;
   onStop(): void;
   onDiscard(): void;
-  /** Shows a machine in the try, or where a problem in there starts. */
-  onMachine(node: string): void;
-  onFollow(id: string): void;
   /** Puts the try on the floor, or the workshop. */
   onFloor(shown: boolean): void;
   onClose(): void;
@@ -57,7 +55,7 @@ export class TryPanel extends Sheet {
       ...(files.length ? [h("p", { class: "hint files" }, `Changed since the last run: ${files.join(", ")}${rig.full_refresh ? " · with incremental tables from scratch" : ""}`)] : []),
       ...(rig.id ? [h("div", { class: "actions" }, h("button", { onclick: () => this.events.onFloor(!shown) }, shown ? "Back to the workshop" : "Show this on the map"))] : []),
     );
-    swap(this.body, ...(rig.stage === "done" ? this.outcome() : trying(rig) ? this.steps() : [note("There's nothing to see here any more. Change a file, and press T to see what that does before you run it.")]));
+    swap(this.body, ...(rig.stage === "done" ? outcome(rig, this.items, this.events) : trying(rig) ? this.steps() : [note("There's nothing to see here any more. Change a file, and press T to see what that does before you run it.")]));
     this.foot.hidden = rig.stage === "empty";
     swap(this.foot, ...this.next());
   }
@@ -72,36 +70,6 @@ export class TryPanel extends Sheet {
         step(building ? "waiting" : "running", "Compare it with the last run")),
       note("Your data and the workshop stay the way they are."),
     ];
-  }
-
-  private outcome(): HTMLElement[] {
-    const { rig } = this.view;
-    const status = isGood(rig) ? "passed" : rig.verdict === "weaker" ? "warned" : "failed";
-    const [first, ...rest] = rig.said;
-    const parts = [
-      h("div", { class: "result", "data-status": status }, h("strong", {}, first ?? ""), ...rest.map((line) => h("p", {}, line))),
-      ...rig.faults.map((fault) => h("section", { class: "check", "data-status": "failed" },
-        h("div", { class: "check-line" }, h("span", { class: "dot" }), h("span", {}, fault.name), h("strong", {}, faultText(fault))),
-        h("pre", { class: "message" }, fault.message),
-        h("div", { class: "actions" }, h("button", { onclick: () => this.events.onMachine(fault.node) }, "Go to this machine")))),
-      rig.lights.length ? h("h3", {}, "Checks") : null,
-      ...rig.lights.map((light) => {
-        const wrong = light.now?.status === "failed" || light.now?.stops;
-        return h("section", { class: "check", "data-status": lightStatus(light) },
-          h("div", { class: "check-line" }, h("span", { class: "dot" }), h("span", {}, light.name), h("strong", {}, lightHead(light))),
-          h("p", {}, `${lightText(light)}.`),
-          light.now?.status === "error" && light.now.message ? h("pre", { class: "message" }, light.now.message) : null,
-          wrong ? h("div", { class: "actions" }, h("button", { onclick: () => this.events.onFollow(light.check) }, "Find the cause")) : null);
-      }),
-      h("h3", {}, "Tables and views"),
-      rig.items.length ? this.items.draw(rig.items, { attempt: rig.id }) : null,
-      note(!rig.items.length ? "They all stay the same." : rig.same ? `${count(rig.same)} more ${rig.same === 1 ? "stays" : "stay"} the same.` : "That's all of them."),
-      rig.outlets.length ? h("h3", {}, "Outside the project") : null,
-      rig.outlets.length ? h("ul", { class: "lines" }, ...rig.outlets.map(({ name, news }) => h("li", {}, `${name} ${NEWS_TEXT[news]}`))) : null,
-      rig.notes.length ? h("h3", {}, "Good to know") : null,
-      rig.notes.length ? h("ul", { class: "lines" }, ...rig.notes.map((text) => h("li", {}, text))) : null,
-    ];
-    return parts.filter((part) => part !== null);
   }
 
   /** What you can do now. */

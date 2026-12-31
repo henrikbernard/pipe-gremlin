@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     floor::{CheckStatus, NodeState, Status},
-    jinja::{quote_ident, quote_text},
+    jinja::{quote_ident, quote_text, unquoted},
     lineage::uses_word,
     project::{Check, Kind, Node, Project, Rule},
     recipe::{self, Made, Recipe},
@@ -34,6 +34,9 @@ const SAMPLE: u64 = 100_000;
 const GOOD: u64 = 1000;
 /// How many columns of a table can be the one.
 const COLUMNS: usize = 40;
+/// How many wrong values someone can still look at one by one, and how long one of those can be.
+const VALUES: usize = 5;
+const LONGEST: usize = 200;
 /// What the names of the columns begin with that it puts next to those rows itself.
 const KEY: &str = "gremlin_key_";
 /// How it says for how many rows something is so: that many of every 10,000. And from how many it's so for nearly all of them.
@@ -113,6 +116,25 @@ pub struct Trail {
     /// Whether the data is something else by now.
     #[serde(skip)]
     pub(crate) is_stale: bool,
+    /// What a few more lines in a file could do about it.
+    #[serde(skip)]
+    pub(crate) leads: Vec<Lead>,
+}
+
+/// Something that a few more lines in a file could do about a problem, with everything that it takes to write those. The values are
+/// complete, so unlike the words of a trail they can go into a file. There's only one of these when the trail leads there for sure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lead {
+    /// A seed has no row with these values in this column. Where the rows come from, the same values can be written in another way. When
+    /// something is made of that column before anyone looks in it, the seed may have to have them like that as well.
+    Missing { seed: String, column: String, values: Vec<String>, written: Option<Vec<String>> },
+    /// The list of the check doesn't have these.
+    Unlisted { values: Vec<String> },
+    /// This model takes rows with these values from raw data. Without any values, it's about the ones where that column is empty. With
+    /// how many rows of the model that is.
+    Unwanted { base: String, model: String, column: Column, values: Vec<String>, rows: u64 },
+    /// This model takes rows from raw data that are exactly the same as another one there. With how many too many that is.
+    Double { base: String, model: String, rows: u64 },
 }
 
 /// Another problem.
@@ -230,6 +252,10 @@ pub fn follow(project: &Project, states: &BTreeMap<String, NodeState>, conn: &Co
         trail.found = false;
         trail.said.push(format!("This is as far as I got. {}", first_line(&format!("{why:#}"))));
     }
+    // What the list of a check doesn't have, or the table that it looks in, isn't there wherever those rows come from.
+    let is_direct = matches!(problem.check.and_then(|check| check.rule.as_ref()), Some(Rule::Match { .. } | Rule::Known(_)));
+    let is_absent = |lead: &Lead| is_direct && matches!(lead, Lead::Missing { .. } | Lead::Unlisted { .. });
+    trail.leads.retain(|lead| !trail.is_stale && (trail.found || is_absent(lead)));
     (trail.files, trail.raw) = hunt.files(problem, &trail);
     trail.said.iter_mut().for_each(|line| *line = tame(line));
     Ok(Some(trail))
@@ -666,7 +692,11 @@ impl<'a> Hunt<'a> {
         }
         let column = check.column.as_ref().map(|column| column.replace("\"\"", "\""));
         match (&check.rule, &column) {
-            (Some(Rule::Match { node: to, field }), Some(column)) => self.unknown(node, column, to, field, &bad, trail),
+            (Some(Rule::Match { node: to, field }), Some(column)) => {
+                // This one goes into the SQL of the check the way someone wrote it.
+                let field = unquoted(field).replace("\"\"", "\"");
+                self.unknown(node, column, to, &field, &bad, trail)
+            }
             (Some(Rule::Known(known)), Some(column)) => self.unlisted(node, column, known, &bad, trail),
             (Some(Rule::NotNull), Some(column)) => self.empty(node, column, &bad, trail),
             (Some(Rule::Unique), Some(column)) => self.double(node, column, &bad, trail),
@@ -686,9 +716,10 @@ impl<'a> Hunt<'a> {
         self.tell_some(node, &sample, trail);
         let lack = self.absence(to, &field, &sample, &column)?;
         trail.lacks.clone_from(&lack.stops);
-        let walk = self.chase(node, column, sample, Sign::Value, Some(&self.texts(to, &field)?))?;
+        let walk = self.chase(node, column.clone(), sample.clone(), Sign::Value, Some(&self.texts(to, &field)?))?;
         self.tell_origin(&walk, &values, trail)?;
         self.tell_absence(&lack, &values, &walk, trail);
+        self.lead_missing(&lack, &sample, &column, &walk, trail);
         Ok(())
     }
 
@@ -720,7 +751,8 @@ impl<'a> Hunt<'a> {
         ));
         self.tell_some(node, &sample, trail);
         let fine = known.iter().map(|value| quote_text(value)).collect::<Vec<_>>().join(", ");
-        let walk = self.chase(node, column, sample, Sign::Value, Some(&fine).filter(|fine| !fine.is_empty()).map(String::as_str))?;
+        let fine = Some(&fine).filter(|fine| !fine.is_empty()).map(String::as_str);
+        let walk = self.chase(node, column.clone(), sample.clone(), Sign::Value, fine)?;
         self.tell_origin(&walk, &values, trail)?;
         if trail.is_stale || walk.written.as_ref().is_some_and(|written| written.is_fine) {
             return Ok(());
@@ -728,6 +760,8 @@ impl<'a> Hunt<'a> {
         let list = node.listed.as_deref().map(|file| format!(" in {file}")).unwrap_or_default();
         let (it, belongs) = if values.count == 1 { ("it", "belongs") } else { ("they", "belong") };
         trail.said.push(format!("If {it} can be right, {it} {belongs} in the list{list}. If not, {} has it wrong.", walk.node.name));
+        trail.leads.extend(self.values(&sample, &column, &column.kind).map(|values| Lead::Unlisted { values }));
+        trail.leads.extend(self.unwanted(&walk, Sign::Value));
         Ok(())
     }
 
@@ -740,6 +774,7 @@ impl<'a> Hunt<'a> {
         let walk = self.chase(node, column, sample, Sign::Empty, None)?;
         self.tell_empty(&walk, trail)?;
         if self.parents(walk.node).is_empty() {
+            trail.leads.extend(self.unwanted(&walk, Sign::Empty));
             return Ok(());
         }
         // It's not empty in what that's made from. So it looked for a value somewhere, and there was none.
@@ -834,6 +869,7 @@ impl<'a> Hunt<'a> {
             if !self.parents(back.node).is_empty() {
                 self.tell_end(&End::of(&back, Sign::Empty), trail);
             }
+            trail.leads.extend(self.unwanted(&back, Sign::Empty));
             trail.found &= back.has_most();
             return Ok(());
         }
@@ -842,10 +878,11 @@ impl<'a> Hunt<'a> {
         if let ([on], [by]) = (&join.on[..], &join.by[..]) {
             let lack = self.absence(with, by, &lost, on)?;
             trail.lacks.clone_from(&lack.stops);
-            let back = self.chase(base, on.clone(), lost, Sign::Value, Some(&self.texts(with, by)?))?;
+            let back = self.chase(base, on.clone(), lost.clone(), Sign::Value, Some(&self.texts(with, by)?))?;
             trail.stops.extend(back.stops.iter().cloned());
             self.tell_origin(&back, &values, trail)?;
             self.tell_absence(&lack, &values, &back, trail);
+            self.lead_missing(&lack, &lost, on, &back, trail);
         } else {
             (trail.rows, trail.place) = (self.look(&lost)?, base.name.clone());
             trail.stops.push(self.stop(base, None));
@@ -896,7 +933,14 @@ impl<'a> Hunt<'a> {
                 let how = match &self.differences(&key, &sample)?[..] {
                     // It didn't look at all of them.
                     [] if sample.all > sample.rows => String::new(),
-                    [] => "Those rows are exactly the same.".to_string(),
+                    [] => {
+                        let different = format!("SELECT count(DISTINCT {}) FROM {} AS s", value("s", &key, &key), sample.table);
+                        if let ([.., into, _], false, Ok(n)) = (&trail.stops[..], sample.is_some(), self.number(&different)) {
+                            let (base, model) = (node.id.clone(), into.node.clone());
+                            trail.leads.push(Lead::Double { base, model, rows: sample.rows.saturating_sub(n) });
+                        }
+                        "Those rows are exactly the same.".to_string()
+                    }
                     names => format!("Those rows aren't the same: they have another {}.", few(names, 5)),
                 };
                 let there = if first { String::new() } else { format!("{it} already in {} more than once. ", self.called(node)) };
@@ -1804,6 +1848,51 @@ impl<'a> Hunt<'a> {
         }
     }
 
+    /// What a few lines could do about values that a table never had: add them to the seed where they should have been, or leave out the
+    /// rows that have them.
+    fn lead_missing(&self, lack: &Lack<'a>, sample: &Sample, column: &Column, walk: &Walk<'a>, trail: &mut Trail) {
+        let is_written = lack.close.is_some() || walk.written.is_some();
+        let Absence::Never(top) = &lack.absence else { return };
+        // One that's there with other capitals isn't missing.
+        if is_written {
+            return;
+        }
+        let own = lack.stops.last().filter(|_| top.kind == Kind::Seed).and_then(|stop| stop.column.as_ref());
+        let own = own.zip(self.columns(top).ok()).and_then(|(own, columns)| columns.iter().find(|c| c.name == *own).cloned());
+        if let Some((own, values)) = own.and_then(|own| self.values(sample, column, &own.kind).map(|values| (own, values))) {
+            let there = (walk.is_rewritten && lack.stops.len() > 1).then(|| self.values(&walk.sample, &walk.column, &own.kind)).flatten();
+            let written = there.and_then(|there| as_written(&values, there));
+            trail.leads.push(Lead::Missing { seed: top.id.clone(), column: own.name, values, written });
+        }
+        trail.leads.extend(self.unwanted(walk, Sign::Value));
+    }
+
+    /// The rows that a walk ends at, if that's in raw data and they can stay out of the first model that takes them from there.
+    fn unwanted(&self, walk: &Walk<'a>, sign: Sign) -> Option<Lead> {
+        let [.., into, _] = &walk.stops[..] else { return None };
+        if !self.parents(walk.node).is_empty() || !walk.has_most() || walk.sample.is_some() || into.at_least {
+            return None;
+        }
+        let values = if sign == Sign::Empty { Vec::new() } else { self.values(&walk.sample, &walk.column, &walk.column.kind)? };
+        Some(Lead::Unwanted { base: walk.node.id.clone(), model: into.node.clone(), column: walk.column.clone(), values, rows: into.rows? })
+    }
+
+    /// Every value that some rows have in a column, the way a column of this kind has them. Nothing when there are too many to look at one
+    /// by one, or when one of them can't go into a file just like that.
+    fn values(&self, sample: &Sample, column: &Column, kind: &str) -> Option<Vec<String>> {
+        let own = format!("s.{}", quote_ident(&column.name));
+        let sql = format!(
+            "SELECT DISTINCT CAST({} AS VARCHAR) FROM {} AS s WHERE {own} IS NOT NULL ORDER BY 1 LIMIT {}",
+            cast(&own, &column.kind, kind),
+            sample.table,
+            VALUES + 1
+        );
+        let found = self.ask(|conn| table(conn, &sql, 1)).ok().filter(|_| !sample.is_some())?;
+        let values = found.into_iter().flatten().collect::<Option<Vec<String>>>()?;
+        let is_plain = |value: &String| !value.trim().is_empty() && value.chars().count() <= LONGEST && tame(value) == *value;
+        (!values.is_empty() && values.len() <= VALUES && values.iter().all(is_plain)).then_some(values)
+    }
+
     /// Follows bad rows back for as long as something that the machine is made from has the same thing wrong in it. `fine` is SQL for
     /// the values that the check has nothing against.
     fn chase(&self, node: &'a Node, column: Column, sample: Sample, sign: Sign, fine: Option<&str>) -> Result<Walk<'a>> {
@@ -2434,9 +2523,9 @@ impl<'a> Hunt<'a> {
             // It's not clear whether the first one is among them.
             return Ok(String::new());
         }
-        let is_moment = |c: &&Column| c.kind.starts_with("TIMESTAMP");
-        let columns = &walk.sample.columns;
-        let Some(moment) = columns.iter().find(is_moment).or_else(|| columns.iter().find(|c| c.kind == "DATE")) else {
+        // When it's about a date itself, that's what it just said.
+        let find = |is_it: fn(&Column) -> bool| walk.sample.columns.iter().find(|c| is_it(c) && c.name != walk.column.name);
+        let Some(moment) = find(|c| c.kind.starts_with("TIMESTAMP")).or_else(|| find(|c| c.kind == "DATE")) else {
             return Ok(String::new());
         };
         let name = quote_ident(&moment.name);
@@ -2765,6 +2854,15 @@ fn few(list: &[String], first: usize) -> String {
     list.iter().take(first).map(|text| clean_value(text)).collect::<Vec<_>>().join(", ") + &more
 }
 
+/// How each of these values is written where they come from, apart from capitals and spaces. Nothing when they aren't the same ones.
+fn as_written(values: &[String], mut there: Vec<String>) -> Option<Vec<String>> {
+    let plain = |text: &str| text.trim().to_lowercase();
+    // Each of them only once, because two values can be different only in their capitals.
+    let mut take = |value: &String| there.iter().position(|text| plain(text) == plain(value)).map(|at| there.remove(at));
+    let written = values.iter().map(&mut take).collect::<Option<Vec<String>>>()?;
+    there.is_empty().then_some(written)
+}
+
 /// Text from the data or the project, on one line. It can end up in a terminal, or in the task of a coding agent, so it has nothing in
 /// it that isn't what it looks like.
 pub fn tame(text: &str) -> String {
@@ -2835,6 +2933,20 @@ fn read_from(message: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_how_values_were_written_before() {
+        let texts = |texts: &[&str]| texts.iter().map(|text| text.to_string()).collect::<Vec<_>>();
+        for (values, there, expected) in [
+            (&["c", "d"][..], &[" D", "C"][..], Some(&["C", " D"][..])),
+            // The same apart from their capitals. Each of them has its own.
+            (&["C", "c"], &[" C", "c"], Some(&[" C", "c"])),
+            (&["c"], &["c", "d"], None),
+            (&["c", "d"], &["c", "e"], None),
+        ] {
+            assert_eq!(as_written(&texts(values), texts(there)), expected.map(texts), "{values:?}");
+        }
+    }
 
     #[test]
     fn reads_what_duckdb_was_doing() {

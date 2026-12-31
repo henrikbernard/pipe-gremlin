@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use serde_json::Value as Json;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
@@ -26,6 +26,7 @@ use gremlin::{
     engine::Engine,
     example,
     floor::{CheckState, CheckStatus, Factory, Floor, Job, RaidRequest, RunRequest, RunState, Status, Stopped},
+    idea::{self, About, Idea, Ideas, Mark, keep},
     pipeline,
     production::{Entry, What},
     project::{Check, Kind, Node, Project, Way},
@@ -74,18 +75,9 @@ enum Action {
         #[arg(long)]
         full_refresh: bool,
     },
-    /// Find out where a problem starts: from the check that failed back to the data or the code that's behind it
-    Fix {
-        /// The folder with dbt_project.yml. Build it first with "gremlin run"
-        #[arg(default_value = ".")]
-        project: PathBuf,
-        /// Only this model, seed, source or check. Without this, it's about the first thing that's wrong
-        #[arg(long, value_name = "NAME")]
-        select: Option<String>,
-        /// Only print a task for your coding agent
-        #[arg(long)]
-        task: bool,
-    },
+    /// Find out where a problem starts, from the check that failed back to the data or the code that's behind it. When a few lines are
+    /// enough, this also tries what the gremlin would do about it
+    Fix(FixArgs),
     /// Let the gremlin break copies of your raw data, and see what your checks notice
     Attack {
         /// The folder with dbt_project.yml or gremlin.yml. Build it first with "gremlin run"
@@ -146,6 +138,29 @@ struct DeployArgs {
 }
 
 #[derive(Args)]
+struct FixArgs {
+    /// The folder with dbt_project.yml. Build it first with "gremlin run"
+    #[arg(default_value = ".")]
+    project: PathBuf,
+    /// Only this model, seed, source or check. Without this, it's about the first thing that's wrong
+    #[arg(long, value_name = "NAME")]
+    select: Option<String>,
+    /// Only print a task for your coding agent
+    #[arg(long, conflicts_with_all = ["use", "undo"])]
+    task: bool,
+    /// Put this idea of the gremlin in the file that it's for: row, value, skip or once
+    #[arg(long, value_name = "IDEA")]
+    r#use: Option<String>,
+    /// What belongs in a new row, for what the gremlin can't know. For a cell that stays empty, leave out the value
+    #[arg(long, value_name = "COLUMN=VALUE", requires = "use")]
+    set: Vec<String>,
+    /// Take out the last lines that the gremlin put in a file. With --select, the last ones about that model, seed or source, or in that
+    /// file
+    #[arg(long, conflicts_with = "use")]
+    undo: bool,
+}
+
+#[derive(Args)]
 struct RunArgs {
     /// The folder with dbt_project.yml or gremlin.yml
     #[arg(default_value = ".")]
@@ -170,7 +185,7 @@ fn main() -> ExitCode {
         Action::Example { folder, window } => example(folder, window),
         Action::Run(args) => run(args),
         Action::Try { project, full_refresh } => attempt(project, full_refresh),
-        Action::Fix { project, select, task } => fix(project, select, task),
+        Action::Fix(args) => fix(args),
         Action::Attack { project, select, minutes } => attack(project, select, minutes),
         Action::Deploy(args) => deploy(args),
         Action::Undo(args) => undo(args),
@@ -206,14 +221,15 @@ fn example(folder: PathBuf, window: Window) -> Result<bool> {
 }
 
 fn open(project: PathBuf, Window { port, no_browser }: Window) -> Result<bool> {
-    let (workshop, pad, rig): (Arc<dyn Factory>, _, _) = if pipeline::exists(&project) {
+    let (workshop, pad, rig, ideas): (Arc<dyn Factory>, _, _, _) = if pipeline::exists(&project) {
         let runner = Arc::new(Runner::open(&project)?);
         let pad = Arc::new(Pad::beside_own(&runner));
-        (runner, pad, None)
+        (runner, pad, None, None)
     } else {
         let engine = Arc::new(Engine::open(&project)?);
         let (pad, rig) = (Arc::new(Pad::beside(&engine)), Arc::new(Rig::beside(&engine)));
-        (engine, pad, Some(rig))
+        let ideas = Arc::new(Ideas::beside(&engine, &rig));
+        (engine, pad, Some(rig), Some(ideas))
     };
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let home = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -227,6 +243,7 @@ fn open(project: PathBuf, Window { port, no_browser }: Window) -> Result<bool> {
             workshop: workshop.clone(),
             pad: pad.clone(),
             rig,
+            ideas,
             key: server::new_key()?,
             ticket: Mutex::new((!no_browser).then(|| ticket.clone())),
             address: listener.local_addr()?,
@@ -541,8 +558,13 @@ fn attempt(folder: PathBuf, full_refresh: bool) -> Result<bool> {
             return ends_well(&state);
         }
     };
-    let rig = Rig::beside(&engine);
-    stop_when_asked(engine)?;
+    stop_when_asked(engine.clone())?;
+    attempt_in(&engine, &wish)
+}
+
+/// The same for whoever has the project open already.
+fn attempt_in(engine: &Arc<Engine>, wish: &rig::Wish) -> Result<bool> {
+    let rig = Rig::beside(engine);
     let mut events = rig.subscribe();
     let state = thread::scope(|scope| {
         scope.spawn(|| {
@@ -566,33 +588,260 @@ fn attempt(folder: PathBuf, full_refresh: bool) -> Result<bool> {
             }
         });
         let _ending = Ending(|| if thread::panicking() { rig.discard() } else { rig.announce() });
-        rig.work(rig.start()?, &wish)
+        rig.work(rig.start()?, wish)
     })?;
     tried(&state);
     ends_well(&state)
 }
 
-/// Shows where a problem starts, or writes that as a task for a coding agent.
-fn fix(folder: PathBuf, select: Option<String>, task: bool) -> Result<bool> {
+/// Shows where a problem starts and what the gremlin would do about it, or writes that as a task for a coding agent.
+fn fix(args: FixArgs) -> Result<bool> {
+    let FixArgs { project: folder, select, task, r#use: wanted, set, undo } = args;
     if pipeline::exists(&folder) {
         bail!("{}", trail::NOT_YET);
     }
-    let trail = match desk::reach(&folder, &Ask::Trail(select.clone()), || ())? {
-        Reached::Open(engine) => engine.trail(select.as_deref())?.map(Box::new),
+    if undo {
+        return take_out(&folder, select.as_deref());
+    }
+    let find = |name: String| {
+        // The one for a check comes from an attack, and not from here.
+        let mut kinds = idea::Kind::ALL.into_iter().filter(|kind| *kind != idea::Kind::Check);
+        let names = kinds.clone().map(idea::Kind::name).collect::<Vec<_>>().join(", ");
+        kinds.find(|kind| kind.name() == name).with_context(|| format!("There's no idea called '{name}'. It can be one of these: {names}"))
+    };
+    let wanted = wanted.map(find).transpose()?;
+    let beside = |engine: Box<Engine>| {
+        let engine = Arc::new(*engine);
+        let rig = Arc::new(Rig::beside(&engine));
+        let ideas = Ideas::beside(&engine, &rig);
+        (engine, rig, ideas)
+    };
+    let (mine, trail) = match desk::reach(&folder, &Ask::Trail(select.clone()), || ())? {
+        Reached::Open(engine) => {
+            let mine = beside(engine);
+            let trail = mine.2.follow(select.as_deref())?.map(Box::new);
+            (Some(mine), trail)
+        }
         Reached::Told(answer) => {
             let Answer::Trail(trail) = said(answer)? else { bail!("That's no answer to this") };
-            trail
+            (None, trail)
         }
     };
-    match trail {
-        Some(trail) if task => print!("{}", trail.task(None)),
-        Some(trail) => followed_back(&trail),
+    let Some(trail) = trail else {
         // A script that only wants the task gets nothing then.
-        None => {
-            eprintln!("Nothing is wrong{}, as far as the last run knows.", select.map(|name| format!(" with {name}")).unwrap_or_default())
+        eprintln!("Nothing is wrong{}, as far as the last run knows.", select.map(|name| format!(" with {name}")).unwrap_or_default());
+        return Ok(true);
+    };
+    if task {
+        print!("{}", trail.task(None));
+        return Ok(true);
+    }
+    if wanted.is_none() {
+        followed_back(&trail);
+        println!("\nLooking for what I could do about it myself…");
+    }
+    // About the same problem, also when something else goes wrong in the meantime.
+    let about = Some(trail.check.clone().unwrap_or_else(|| trail.node.clone()));
+    let ask = Ask::Ideas(about.clone(), wanted);
+    let reached = match mine {
+        Some(mine) => Ok(mine),
+        // Whoever has it open can also have closed it since then.
+        None => match desk::reach(&folder, &ask, || ())? {
+            Reached::Open(engine) => Ok(beside(engine)),
+            Reached::Told(answer) => Err(answer),
+        },
+    };
+    let (engine, state) = match reached {
+        Ok((engine, rig, ideas)) => {
+            stop_when_asked(engine.clone())?;
+            let state = ideas.think(rig.start()?, &About::Trail(about), wanted)?;
+            (Some(engine), state)
+        }
+        Err(answer) => {
+            let Answer::Ideas(state) = said(answer)? else { bail!("That's no answer to this") };
+            (None, *state)
+        }
+    };
+    // Without this, the next command would be about the first thing that's wrong.
+    let fix = format!("{}{}", command("fix", &folder), select.map(|name| format!(" --select {}", shell_word(&name))).unwrap_or_default());
+    let out = format!("{} --undo", command("fix", &folder));
+    let Some(wanted) = wanted else {
+        thought_of(&state, &fix, &out);
+        let attempt = command("try", &folder);
+        println!("\n\"{fix} --task\" writes this as a task for your coding agent. \"{attempt}\" shows what a change does.");
+        return Ok(true);
+    };
+    let Some(idea) = state.ideas.iter().find(|idea| idea.kind == wanted) else {
+        let notes: String = state.notes.iter().map(|note| format!("\n{note}")).collect();
+        bail!("I have no idea like that for this. \"{fix}\" shows the ones that I have.{notes}");
+    };
+    let kept = idea.keep(&folder.canonicalize()?, &filled_in(idea, &set)?)?;
+    println!("{} has this now:", kept.patch.file);
+    kept.patch.text.trim_matches(['\r', '\n']).lines().for_each(|line| println!("  {}", code(line)));
+    println!("\"{out}\" takes that out again.");
+    let full_refresh = idea.result.as_ref().is_some_and(|result| result.full_refresh);
+    match &engine {
+        Some(engine) => attempt_in(engine, &rig::Wish { full_refresh }),
+        None => attempt(folder, full_refresh),
+    }
+}
+
+/// How to start another command for the same project. From another folder, it could be about another project.
+fn command(what: &str, folder: &Path) -> String {
+    let place = if folder == Path::new(".") { String::new() } else { format!(" {}", shell_word(&folder.to_string_lossy())) };
+    format!("gremlin {what}{place}")
+}
+
+/// Takes the last lines of the gremlin out of the file that they're in, or the last ones that are about this machine or in this file.
+fn take_out(folder: &Path, select: Option<&str>) -> Result<bool> {
+    let root = folder.canonicalize().with_context(|| format!("There is no folder {}", folder.display()))?;
+    Project::expect(&root)?;
+    let all = keep::kept(&root);
+    let is_it =
+        |kept: &&keep::Kept| select.is_none_or(|name| [&kept.name, &kept.node, &kept.patch.file].iter().any(|other| *other == name));
+    let Some(last) = all.iter().rfind(is_it) else {
+        bail!("There's nothing of mine in any file{}.", select.map(|name| format!(" that's about {name}")).unwrap_or_default());
+    };
+    // Taking out something else instead would be a surprise.
+    if !last.stands {
+        let before = all.iter().filter(is_it).rfind(|kept| kept.stands).map(|kept| &kept.patch.file);
+        let other = |file: &String| {
+            let out = format!("{} --undo --select {}", command("fix", folder), shell_word(file));
+            format!(" \"{out}\" takes out what I put in {file} before that.")
+        };
+        bail!("Someone edited {} since then, so take those lines out yourself.{}", last.patch.file, before.map(other).unwrap_or_default());
+    }
+    let gone = keep::take_out(&root, &last.id)?;
+    println!("{} is what it was before \"{}\".", gone.patch.file, gone.what);
+    Ok(true)
+}
+
+/// What goes in the blanks of an idea: what's in the command, or else what someone types now.
+fn filled_in(idea: &Idea, set: &[String]) -> Result<Vec<String>> {
+    let names = idea.names();
+    let mut typed: Vec<Option<String>> = vec![None; names.len()];
+    for part in set {
+        let (name, _) = part.split_once('=').with_context(|| format!("--set {part} has to be a column, an = and a value"))?;
+        // The value of a new row is in its name, and that can have an = in it as well.
+        let splits = || part.match_indices('=').map(|(at, _)| (part[..at].trim(), &part[at + 1..]));
+        let all = |is_it: fn(&str, &str) -> bool| -> Vec<(usize, &str)> {
+            let blanks = names.iter().enumerate();
+            blanks.flat_map(|(i, other)| splits().filter(move |(name, _)| is_it(other, name)).map(move |(_, value)| (i, value))).collect()
+        };
+        // Two of those can be the same apart from their capitals. Then it has to be exactly one of them.
+        let same = all(|other, name| other == name);
+        let same = if same.is_empty() { all(|other, name| other.eq_ignore_ascii_case(name)) } else { same };
+        let [(blank, value)] = same[..] else {
+            if !same.is_empty() {
+                let which: Vec<&str> = same.iter().map(|(i, _)| names[*i].as_str()).collect();
+                bail!("--set {part} can be about more than one of these: {}.", which.join(", "));
+            }
+            let there = if names.is_empty() { "there's nothing to fill in".into() } else { format!("it can be {}", names.join(", ")) };
+            bail!("--set {} doesn't belong to this: {there}.", name.trim());
+        };
+        typed[blank] = Some(value.into());
+    }
+    if typed.iter().any(Option::is_none) && !std::io::stdin().is_terminal() {
+        let missing = names.iter().zip(&typed).filter(|(_, typed)| typed.is_none());
+        let missing: Vec<String> = missing.map(|(name, _)| format!("--set {}=…", shell_word(name))).collect();
+        bail!("I can't know this, so say what belongs there. Leave out the value for what stays empty:\n  {}", missing.join(" "));
+    }
+    let ask = |((name, blank), typed): ((&String, &idea::Blank), Option<String>)| {
+        if let Some(typed) = typed {
+            return Ok(typed);
+        }
+        let like = if blank.like.is_empty() { String::new() } else { format!(", such as {}", trail::tame(&blank.like)) };
+        let about = if blank.about.is_empty() { String::new() } else { format!(": {}", trail::tame(blank.about.trim())) };
+        print!("{name}{about} ({}{like}): ", blank.kind);
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        ensure!(std::io::stdin().lock().read_line(&mut answer)? > 0, "Nothing was changed.");
+        Ok(answer.trim().to_string())
+    };
+    names.iter().zip(&idea.blanks).zip(typed).map(ask).collect()
+}
+
+/// Prints what the gremlin would do about a problem, and what comes of that. `fix` is the command that's about the same problem, and `out`
+/// takes something out of a file again.
+fn thought_of(state: &idea::State, fix: &str, out: &str) {
+    println!(
+        "{}",
+        match (state.ideas.len(), state.notes.is_empty()) {
+            (0, true) => "This takes more than a few lines, so it's up to you or your coding agent.",
+            (0, false) => "I don't have a good idea.",
+            (1, _) => "I have an idea. I tried it in a copy:",
+            _ => "I have a few ideas. I tried each of them in a copy:",
+        }
+    );
+    for idea in &state.ideas {
+        println!("\n{:<6} {}", idea.kind.name(), idea.what);
+        println!("       in {}{}", idea.patch.file, if idea.patch.was.is_none() { ", which is new" } else { "" });
+        let width = idea.lines.iter().map(|line| line.number.to_string().len()).max().unwrap_or(0);
+        let mut row = 0;
+        for line in &idea.lines {
+            let mark = match line.mark {
+                Mark::Same => " ",
+                Mark::New => "+",
+                Mark::Old => "-",
+            };
+            let text = match &idea.form {
+                // With the names of what's still missing.
+                Some(form) if line.mark == Mark::New => {
+                    let blanks = idea.blanks.iter().filter(|blank| blank.row == row);
+                    let names: Vec<String> = blanks.map(|blank| format!("‹{}›", blank.column)).collect();
+                    let mut names = names.into_iter();
+                    let cells = form.cells[row].iter().map(|cell| match cell {
+                        Some(cell) => form.row.cell(cell),
+                        None => names.next().unwrap_or_default(),
+                    });
+                    row += 1;
+                    cells.collect::<Vec<_>>().join(&form.row.delimiter)
+                }
+                _ => line.text.clone(),
+            };
+            println!("       {:>width$} {mark} {}", line.number, code(&text));
+        }
+        idea.said.iter().for_each(|line| println!("       {line}"));
+        let Some(result) = &idea.result else { continue };
+        if result.outdated {
+            println!("       Some files changed since I tried this, so it can be different by now.");
+        }
+        result.said.iter().for_each(|line| println!("       {line}"));
+        let items: Vec<_> = result.items.iter().map(|item| line_of(result, item)).collect();
+        table(&items).iter().for_each(|line| println!("         {line}"));
+        outlets(result).iter().for_each(|line| println!("         {line}"));
+        if let Some(later) = &idea.later {
+            println!("       With a full refresh, this is different as well:");
+            let turns = |state: &rig::State| {
+                let lights: Vec<_> = state.lights.iter().map(|light| light.turn).collect();
+                (state.verdict, lights, state.faults.iter().map(|fault| fault.node.clone()).collect::<Vec<_>>())
+            };
+            if turns(later) != turns(result) {
+                later.said.iter().for_each(|line| println!("       {line}"));
+            }
+            let says = |state: &rig::State, item: &rig::Item| {
+                let (cargo, news, what) = line_of(state, item);
+                (cargo.node.clone(), news, what)
+            };
+            let is_same = |item: &rig::Item| result.items.iter().any(|other| says(result, other) == says(later, item));
+            let stays = |item: &&rig::Item| !later.items.iter().any(|other| other.cargo.node == item.cargo.node);
+            let mut items: Vec<_> = later.items.iter().filter(|item| !is_same(item)).map(|item| line_of(later, item)).collect();
+            items.extend(result.items.iter().filter(stays).map(|item| (&item.cargo, "", "stays the way it is".into())));
+            table(&items).iter().for_each(|line| println!("         {line}"));
         }
     }
-    Ok(true)
+    if !state.notes.is_empty() {
+        println!();
+    }
+    state.notes.iter().for_each(|note| println!("! {note}"));
+    if let Some(first) = state.ideas.first() {
+        println!("\n\"{fix} --use {}\" puts that one in the file. \"{out}\" takes it out again.", first.kind.name());
+    }
+}
+
+/// A line of a file, for in a terminal.
+fn code(line: &str) -> String {
+    trail::tame(&line.replace('\t', "    "))
 }
 
 /// What the Gremlin that has the project open said.
@@ -634,7 +883,6 @@ fn followed_back(trail: &Trail) {
     if trail.others.len() > 8 {
         println!("… and {} more.", trail.others.len() - 8);
     }
-    println!("\n\"gremlin fix --task\" writes this as a task for your coding agent. \"gremlin try\" shows what a change does.");
 }
 
 /// Some rows in columns, as many as there's room for. The column that it's about is always there.
@@ -742,34 +990,16 @@ fn tried(state: &rig::State) {
     }
     if !state.items.is_empty() {
         println!("\nTables");
-        let items = state.items.iter().map(|item| {
-            let what = match &item.stuck {
-                // Why it can't be built is above. The others wait for something.
-                Some(_) if state.faults.iter().any(|fault| fault.node == item.cargo.node) => "can't be built any more".into(),
-                Some(why) => format!("isn't built any more.{}", indented(why)),
-                None => what_changes(&item.cargo),
-            };
-            (&item.cargo, if item.back { "built again" } else { news(item.cargo.change) }, what)
-        });
-        table(&items.collect::<Vec<_>>());
+        let items: Vec<_> = state.items.iter().map(|item| line_of(state, item)).collect();
+        table(&items).iter().for_each(|line| println!("{line}"));
         if state.same > 0 {
             println!("  {} more stay the same.", state.same);
         }
     }
-    let outlets: Vec<String> = state
-        .outlets
-        .iter()
-        .map(|outlet| {
-            let what = match outlet.news {
-                News::Other => "gets other data",
-                News::Back => "gets new data again",
-                News::Stuck => "doesn't get any new data",
-            };
-            format!("  {} {what}", outlet.name)
-        })
-        .collect();
+    let outlets = outlets(state);
     if !outlets.is_empty() {
-        println!("\nOutside the project\n{}", outlets.join("\n"));
+        println!("\nOutside the project");
+        outlets.iter().for_each(|line| println!("  {line}"));
     }
     println!();
     for note in &state.notes {
@@ -784,6 +1014,30 @@ fn tried(state: &rig::State) {
     if state.good() && !state.outdated {
         println!("This was only a try. \"gremlin run\" makes it real.");
     }
+}
+
+/// What a try does to a table, for in a list of them.
+fn line_of<'a>(state: &'a rig::State, item: &'a rig::Item) -> (&'a Cargo, &'static str, String) {
+    let what = match &item.stuck {
+        // Why it can't be built is above. The others wait for something.
+        Some(_) if state.faults.iter().any(|fault| fault.node == item.cargo.node) => "can't be built any more".into(),
+        Some(why) => format!("isn't built any more.{}", indented(why)),
+        None => what_changes(&item.cargo),
+    };
+    (&item.cargo, if item.back { "built again" } else { news(item.cargo.change) }, what)
+}
+
+/// What a try does to whatever uses the data outside the project.
+fn outlets(state: &rig::State) -> Vec<String> {
+    let line = |outlet: &rig::Outlet| {
+        let what = match outlet.news {
+            News::Other => "gets other data",
+            News::Back => "gets new data again",
+            News::Stuck => "doesn't get any new data",
+        };
+        format!("{} {what}", outlet.name)
+    };
+    state.outlets.iter().map(line).collect()
 }
 
 /// Whether the next run ends well with the files that are there now.
@@ -1113,7 +1367,8 @@ fn show(state: &State) {
     if matches!(state.stage, Stage::Ready | Stage::Settled) {
         println!();
         let changed: Vec<&Cargo> = state.cargo.iter().filter(|item| item.change != Change::Same).collect();
-        table(&changed.iter().map(|item| (*item, news(item.change), what_changes(item))).collect::<Vec<_>>());
+        let lines = table(&changed.iter().map(|item| (*item, news(item.change), what_changes(item))).collect::<Vec<_>>());
+        lines.iter().for_each(|line| println!("{line}"));
         let same = state.cargo.len() - changed.len();
         match (changed.len(), same) {
             (0, _) if state.stage == Stage::Settled => println!("All {same} tables and views are the same as in production."),
@@ -1145,17 +1400,18 @@ fn show(state: &State) {
 }
 
 /// What happens to every one of these tables, in columns.
-fn table(items: &[(&Cargo, &str, String)]) {
+fn table(items: &[(&Cargo, &str, String)]) -> Vec<String> {
     let names = items.iter().map(|(item, ..)| item.name.chars().count()).max().unwrap_or(0);
     let kinds = items.iter().map(|(item, ..)| word(item.kind).len()).max().unwrap_or(0);
-    for (item, words, what) in items {
+    let line = |(item, words, what): &(&Cargo, &str, String)| {
         let mark = match item.change {
             Change::New => "+",
             Change::Gone => "-",
             _ => "~",
         };
-        println!("{mark} {:<names$}  {:<kinds$}  {words:<11}  {what}", item.name, word(item.kind));
-    }
+        format!("{mark} {:<names$}  {:<kinds$}  {words:<11}  {what}", item.name, word(item.kind))
+    };
+    items.iter().map(line).collect()
 }
 
 fn news(change: Change) -> &'static str {

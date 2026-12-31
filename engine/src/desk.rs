@@ -2,8 +2,9 @@
 //! a note in `.gremlin`, and the one that has it does the work and leaves the answer there. A coding agent can often write in the
 //! project but not use the network. And this way nobody else needs the key of the world, which opens a lot more.
 //!
-//! Whoever can write in the project can leave a note. So a note can only ask for what changes nothing: to try a change, or to find out
-//! where a problem starts.
+//! Whoever can write in the project can leave a note. So a note can only ask for what changes nothing: to try a change, to find out
+//! where a problem starts, or to try what the gremlin would do about it. Putting that in a file isn't among them: a terminal can do
+//! that itself.
 
 use std::{
     collections::BTreeSet,
@@ -20,7 +21,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     engine::Engine,
-    floor::{Factory, Occupied, Stopped},
+    floor::{Occupied, Stopped},
+    idea::{self, About, Ideas, Kind},
     production::hex,
     rig::{self, Rig, Wish},
     trail::Trail,
@@ -45,6 +47,8 @@ pub enum Ask {
     Try(Wish),
     /// The name of a machine or a check. Without one, it's about the first thing that's wrong.
     Trail(Option<String>),
+    /// The same, for what the gremlin would do about it. With a kind, it only tries that one.
+    Ideas(Option<String>, Option<Kind>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,6 +56,7 @@ pub enum Ask {
 pub enum Answer {
     Try(Box<rig::State>),
     Trail(Option<Box<Trail>>),
+    Ideas(Box<idea::State>),
     /// Why it didn't work.
     No(String),
 }
@@ -177,7 +182,7 @@ impl Desk {
     }
 
     /// Picks up notes for as long as this program runs.
-    pub fn tend(self, workshop: Arc<dyn Factory>, rig: Arc<Rig>) {
+    pub fn tend(self, rig: Arc<Rig>, ideas: Arc<Ideas>) {
         let (desk, busy) = (Arc::new(self), Arc::new(Mutex::new(BTreeSet::new())));
         thread::spawn(move || {
             let mut shown = Instant::now();
@@ -193,10 +198,10 @@ impl Desk {
                         continue;
                     }
                     lock(&busy).insert(id.clone());
-                    let (desk, busy, workshop, rig) = (desk.clone(), busy.clone(), workshop.clone(), rig.clone());
+                    let (desk, busy, rig, ideas) = (desk.clone(), busy.clone(), rig.clone(), ideas.clone());
                     thread::spawn(move || {
                         // Whoever asked gets an answer, also when this ends with a bug.
-                        let work = || does(&*workshop, &rig, ask);
+                        let work = || does(&rig, &ideas, ask);
                         let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
                         desk.reply(&id, &answer.unwrap_or_else(|_| Answer::No("Gremlin hit a bug while doing this.".into())));
                         lock(&busy).remove(&id);
@@ -207,10 +212,13 @@ impl Desk {
     }
 }
 
-fn does(workshop: &dyn Factory, rig: &Rig, ask: Ask) -> Answer {
+fn does(rig: &Rig, ideas: &Ideas, ask: Ask) -> Answer {
     let done = match ask {
         Ask::Try(wish) => rig.start().and_then(|shift| rig.work(shift, &wish)).map(|state| Answer::Try(Box::new(state))),
-        Ask::Trail(name) => workshop.trail(name.as_deref()).map(|trail| Answer::Trail(trail.map(Box::new))),
+        Ask::Trail(name) => ideas.follow(name.as_deref()).map(|trail| Answer::Trail(trail.map(Box::new))),
+        Ask::Ideas(name, only) => {
+            rig.start().and_then(|shift| ideas.think(shift, &About::Trail(name), only)).map(|state| Answer::Ideas(Box::new(state)))
+        }
     };
     done.unwrap_or_else(|why| Answer::No(if why.is::<Stopped>() { "Someone stopped it.".into() } else { format!("{why:#}") }))
 }
@@ -372,6 +380,7 @@ mod tests {
 
         // Something else than what a note can ask for, too much of it, a name that isn't one, and a link to another file.
         note("ask-0000000000000003.json", r#"{"run":{}}"#);
+        note("ask-0000000000000007.json", r#"{"keep":{"id":"x"}}"#);
         note("ask-0000000000000004.json", &format!(r#"{{"trail":"{}"}}"#, "x".repeat(5000)));
         note("ask-..%2f..%2fetc.json", r#"{"trail":null}"#);
         note("ask-0000000000000005.new", r#"{"trail":null}"#);

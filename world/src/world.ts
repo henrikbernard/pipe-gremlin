@@ -3,11 +3,13 @@ import * as THREE from "three";
 import type { Project, Report, States, Where } from "./api";
 import { rowsText } from "./flow";
 import type { Remark } from "./health";
+import type { Ghost } from "./idea";
 import { LAUNCH_PAD, type Rocket } from "./launch";
 import { arrange, MACHINE, PAD, type Layout, type Spot } from "./layout";
 import { pushOut, step, wayBack, type Place } from "./walk";
 import type { Art } from "./scene/assets";
 import { brackets, Floor } from "./scene/floor";
+import { Ghosts } from "./scene/ghosts";
 import { skyLight } from "./scene/light";
 import { Land } from "./scene/land";
 import { LaunchPad } from "./scene/pad";
@@ -29,6 +31,8 @@ export interface WorldEvents {
   /** The machine you're standing at changed. The launch pad counts as one. */
   onNear(id: string | null): void;
   onPick(id: string): void;
+  /** The same for a see-through one. */
+  onGhost(id: string): void;
 }
 
 export class World {
@@ -44,6 +48,10 @@ export class World {
   private readonly calm = matchMedia("(prefers-reduced-motion: reduce)");
   private readonly labels = new Map<string, { root: HTMLElement; rows: HTMLElement }>();
   private readonly labelLayer = h("div", { class: "labels", "aria-hidden": "true" });
+  /** What the gremlin would change, and the name plates of that. */
+  private readonly ghosts: Ghosts;
+  private visions: Ghost[] = [];
+  private readonly ghostLabels = new Map<string, HTMLElement>();
   private readonly bubble = h("div", { class: "bubble", role: "status" });
   private floor: Floor | null = null;
   private land: Land | null = null;
@@ -79,6 +87,8 @@ export class World {
   private late = 0;
   /** What it says once you're both there. */
   private conclusion: string | null = null;
+  /** What it says after that. */
+  private next: string | null = null;
   /** Whether you go along by yourself. That ends with the first step of your own. */
   private led = false;
   /** Whether what it says is about a trail that you asked for. */
@@ -101,6 +111,7 @@ export class World {
     this.engineer = new Engineer(art.models);
     this.gremlin = new Gremlin(art.models);
     this.pad = new LaunchPad(art.models);
+    this.ghosts = new Ghosts(art.models);
     this.renderer = new THREE.WebGLRenderer({ antialias: true, stencil: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
@@ -120,7 +131,7 @@ export class World {
     this.sun.shadow.mapSize.setScalar(2048);
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.05;
-    this.scene.add(this.engineer.group, this.gremlin.group, this.frame, this.pad.group);
+    this.scene.add(this.engineer.group, this.gremlin.group, this.frame, this.pad.group, this.ghosts.group);
 
     this.listen(canvas);
     new ResizeObserver(() => this.resize()).observe(host);
@@ -148,6 +159,7 @@ export class World {
       this.scene.add(this.floor.group, this.land.group);
       this.makeLabels(project);
       this.setRocket(this.rocket, this.leaving);
+      this.placeGhosts();
       // Whatever you stand next to can be in another place now, and then you go along.
       const is = beside && this.standBy(beside);
       if (was && is) {
@@ -167,6 +179,26 @@ export class World {
     this.floor!.refresh(project);
     if (first) this.arrive();
     this.setStates(states, notes);
+  }
+
+  /** Shows what the gremlin would change, as see-through machines. */
+  setGhosts(ghosts: Ghost[]): void {
+    if (JSON.stringify(ghosts) === JSON.stringify(this.visions)) return;
+    this.visions = ghosts;
+    this.placeGhosts();
+  }
+
+  private placeGhosts(): void {
+    for (const label of this.ghostLabels.values()) label.remove();
+    this.ghostLabels.clear();
+    if (!this.layout || !this.floor) return;
+    this.ghosts.set(this.visions, this.layout, this.floor);
+    for (const { id, name, more } of this.visions) {
+      const label = h("div", { class: "label ghost" }, h("span", { class: "label-name" }, name), h("span", { class: "label-rows" }, more));
+      label.style.display = "none";
+      this.ghostLabels.set(id, label);
+      this.labelLayer.append(label);
+    }
   }
 
   watch(report: Report | null): void {
@@ -226,9 +258,15 @@ export class World {
     this.bubbleUntil = this.time + (goal ? 600 : seconds);
     this.goal = goal;
     this.arrived = this.led = false;
-    this.conclusion = null;
+    this.conclusion = this.next = null;
     this.way = [];
     this.onTrail = onTrail;
+  }
+
+  /** Something that can wait until it has said what it wants to say about a trail. */
+  sayNext(text: string): void {
+    if (this.onTrail && this.goal) this.next = text;
+    else this.say({ text }, 12);
   }
 
   /** Stops with the trail and what it says about that, unless it already talks about something else. */
@@ -297,7 +335,7 @@ export class World {
   /** Everything the little map needs. */
   overview() {
     if (!this.layout || !this.floor) return null;
-    const nodes = [...this.floor.placed.values()].map((p) => ({ id: p.node.id, x: p.spot.x, z: p.spot.z, health: p.health, changes: this.notes.has(p.node.id) }));
+    const nodes = [...this.floor.placed.values()].map((p) => ({ id: p.node.id, x: p.spot.x, z: p.spot.z, health: p.health, changes: this.notes.has(p.node.id), idea: this.visions.some((ghost) => ghost.node === p.node.id) }));
     const pad = { id: LAUNCH_PAD, ...this.layout.pad, health: this.rocket.health };
     return { nodes, pad, belts: this.layout.belts, bounds: this.layout.bounds, you: this.engineer.position, gremlin: this.gremlin.position };
   }
@@ -364,7 +402,7 @@ export class World {
     canvas.addEventListener("pointerup", (e) => {
       const picked = drag && !drag.moved ? this.under(e) : null;
       drag = null;
-      if (picked) this.events.onPick(picked);
+      if (picked) this.events[picked.isGhost ? "onGhost" : "onPick"](picked.id);
     });
     canvas.addEventListener("pointercancel", () => (drag = null));
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -378,14 +416,16 @@ export class World {
     this.wantedZoom = THREE.MathUtils.clamp(this.wantedZoom * factor, 12, 130);
   }
 
-  private under(e: PointerEvent): string | null {
+  private under(e: PointerEvent): { id: string; isGhost: boolean } | null {
     const box = this.renderer.domElement.getBoundingClientRect();
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(((e.clientX - box.left) / box.width) * 2 - 1, 1 - ((e.clientY - box.top) / box.height) * 2), this.camera);
-    const [machine, pad] = [this.floor?.pick(ray), this.pad.pick(ray)];
+    const [machine, pad, ghost] = [this.floor?.pick(ray), this.pad.pick(ray), this.ghosts.pick(ray)];
     // One can stand in front of the other.
-    if (pad !== null && pad < (machine?.distance ?? Infinity)) return LAUNCH_PAD;
-    return machine?.id ?? null;
+    const near = Math.min(machine?.distance ?? Infinity, pad ?? Infinity);
+    if (ghost && ghost.distance < near) return { id: ghost.id, isGhost: true };
+    const id = pad !== null && pad === near ? LAUNCH_PAD : machine?.id;
+    return id ? { id, isGhost: false } : null;
   }
 
   private resize(): void {
@@ -407,6 +447,7 @@ export class World {
     this.sight.setFromProjectionMatrix(this.v4.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse));
     this.floor?.update(dt, this.time, this.focus, this.calm.matches ? 0 : 1, this.sight, this.camera.position);
     this.land?.update(this.sight, this.camera.position);
+    this.ghosts.update(dt, this.time, this.calm.matches ? 0 : 1);
     this.pad.update(dt, this.time, this.calm.matches ? 0 : 1);
     for (const walker of [this.engineer, this.gremlin]) {
       this.stepUp(walker.position, dt);
@@ -518,6 +559,8 @@ export class World {
       this.conclusion = null;
       this.bubbleUntil = this.time + 12;
     }
+    // Whoever walks away has read it.
+    if (this.next && (!this.goal || (this.arrived && this.time > this.bubbleUntil - 6))) this.say({ text: this.next }, 12);
     // Once you've left again, it comes along.
     const busy = this.target !== null && this.target === this.goal;
     if (spot && this.arrived && !together && !busy) this.goal = null;
@@ -538,8 +581,8 @@ export class World {
     this.zoom += (this.wantedZoom - this.zoom) * (1 - Math.exp(-dt * (this.time < 3 ? 2.2 : 8)));
     const flat = Math.cos(this.pitch) * this.zoom;
     this.camera.position.set(this.focus.x + Math.sin(this.yaw) * flat, 1 + Math.sin(this.pitch) * this.zoom, this.focus.z + Math.cos(this.yaw) * flat);
-    // At the launch pad there's more to see higher up, and most of all when a rocket leaves.
-    const wanted = this.near === LAUNCH_PAD ? 2.6 + Math.min(this.pad.altitude, 26) * 0.55 : 0;
+    // At the launch pad there's more to see higher up, and most of all when a rocket leaves. The same goes for a see-through machine.
+    const wanted = this.near === LAUNCH_PAD ? 2.6 + Math.min(this.pad.altitude, 26) * 0.55 : Math.max(0, this.ghosts.heightAt(this.near) - 3) * 0.55;
     this.lift += (wanted - this.lift) * (1 - Math.exp(-dt * 2.4));
     this.camera.lookAt(this.focus.x, 1.4 + this.lift, this.focus.z);
     const { clientWidth: w, clientHeight: height } = this.host;
@@ -588,6 +631,15 @@ export class World {
       root.style.display = visible ? "" : "none";
       if (visible) root.style.transform = `translate(${at.x.toFixed(1)}px, ${at.y.toFixed(1)}px) translate(-50%, 0) scale(${scale.toFixed(3)})`;
     });
+
+    for (const { id, x, y, z } of this.ghosts.tops) {
+      const [label, at] = [this.ghostLabels.get(id)!, this.project2d(x, y, z)];
+      const visible = at.ahead && at.x > -160 && at.x < w + 160 && at.y > -80 && at.y < height + 60;
+      label.style.display = visible ? "" : "none";
+      // These are higher than the machines, so they'd be the first to end up behind the buttons.
+      const top = visible ? Math.max(at.y, this.covered.top + 6 + label.offsetHeight) : 0;
+      if (visible) label.style.transform = `translate(${at.x.toFixed(1)}px, ${top.toFixed(1)}px) translate(-50%, -100%) scale(${scale.toFixed(3)})`;
+    }
 
     const talking = this.time < this.bubbleUntil && this.bubble.textContent !== "";
     this.bubble.classList.toggle("shown", talking);

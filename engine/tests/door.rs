@@ -12,6 +12,7 @@ use axum::{
 };
 use gremlin::{
     engine::Engine,
+    idea::Ideas,
     release::{Pad, Stage},
     rig::Rig,
     server::{App, router},
@@ -23,9 +24,10 @@ const HOST: &str = "127.0.0.1:4747";
 
 /// The server for a workshop, with everything next to it.
 fn serve(engine: Arc<Engine>, pad: Arc<Pad>, ticket: Option<String>) -> Router {
-    let rig = Some(Arc::new(Rig::beside(&engine)));
+    let rig = Arc::new(Rig::beside(&engine));
+    let ideas = Some(Arc::new(Ideas::beside(&engine, &rig)));
     let (key, ticket) = ("secret".into(), Mutex::new(ticket));
-    router(Arc::new(App { workshop: engine, pad, rig, key, ticket, address: HOST.parse().unwrap() }))
+    router(Arc::new(App { workshop: engine, pad, rig: Some(rig), ideas, key, ticket, address: HOST.parse().unwrap() }))
 }
 
 fn app() -> (tempfile::TempDir, Router) {
@@ -47,6 +49,15 @@ async fn send(app: &Router, method: &str, path: &str, headers: &[(&str, &str)], 
     let (parts, body) = response.into_parts();
     let bytes = body.collect().await.unwrap().to_bytes();
     (parts.status, parts.headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What a browser hears when it comes in.
+async fn everything(app: &Router) -> serde_json::Value {
+    let request = Request::builder().uri("/api/events").header(HERE.0, HERE.1).header(KEY.0, KEY.1).body(Body::empty()).unwrap();
+    let mut body = app.clone().oneshot(request).await.unwrap().into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let text = String::from_utf8(first.to_vec()).unwrap();
+    serde_json::from_str(text.trim().strip_prefix("data: ").unwrap()).unwrap()
 }
 
 /// The test program may only end when nothing is running any more. DuckDB is gone by then.
@@ -189,7 +200,7 @@ async fn a_try_needs_the_key_and_goes_when_the_factory_runs() {
     let (dir, app) = app();
     let here = ("origin", "http://127.0.0.1:4747");
     let headers = [HERE, KEY, JSON, here];
-    for path in ["/api/try", "/api/discard"] {
+    for path in ["/api/try", "/api/discard", "/api/forget"] {
         assert_eq!(send(&app, "POST", path, &[HERE, JSON, here], "{}").await.0, StatusCode::UNAUTHORIZED, "{path}");
         assert_eq!(
             send(&app, "POST", path, &[HERE, KEY, JSON, ("origin", "https://evil.example")], "{}").await.0,
@@ -209,14 +220,7 @@ async fn a_try_needs_the_key_and_goes_when_the_factory_runs() {
     };
     let (status, _, body) = get("/api/trail").await;
     assert_eq!((status, body.contains("Run the factory first")), (StatusCode::UNPROCESSABLE_ENTITY, true), "{body}");
-    // What a browser hears when it comes in.
-    let state = async || {
-        let request = Request::builder().uri("/api/events").header(HERE.0, HERE.1).header(KEY.0, KEY.1).body(Body::empty()).unwrap();
-        let mut body = app.clone().oneshot(request).await.unwrap().into_body();
-        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
-        let text = String::from_utf8(first.to_vec()).unwrap();
-        serde_json::from_str::<serde_json::Value>(text.trim().strip_prefix("data: ").unwrap()).unwrap()
-    };
+    let state = async || everything(&app).await;
     post("/api/run").await;
     loop {
         let workshop = &state().await["workshop"];
@@ -225,7 +229,7 @@ async fn a_try_needs_the_key_and_goes_when_the_factory_runs() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert_eq!(get("/api/trail?about=model.a").await.2, "{\"task\":null,\"trail\":null}");
+    assert_eq!(get("/api/trail?about=model.a").await.2, "{\"prospects\":null,\"task\":null,\"trail\":null}");
 
     fs::write(dir.path().join("models/a.sql"), "select 2 as x").unwrap();
     post("/api/try").await;
@@ -244,7 +248,7 @@ async fn a_try_needs_the_key_and_goes_when_the_factory_runs() {
     assert_eq!(rows("&attempt=0123456789abcdef").await.0, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, _, body) = get(&format!("/api/differences?node=model.a&attempt={id}")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(get(&format!("/api/trail?attempt={id}")).await.2, "{\"task\":null,\"trail\":null}");
+    assert_eq!(get(&format!("/api/trail?attempt={id}")).await.2, "{\"prospects\":null,\"task\":null,\"trail\":null}");
 
     // Someone wants to do that for real, but by now the files say something else.
     let order = format!("{{\"full_refresh\": true, \"tried\": \"{id}\"}}");
@@ -262,6 +266,105 @@ async fn a_try_needs_the_key_and_goes_when_the_factory_runs() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(rows(&format!("&attempt={id}")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn the_gremlin_only_writes_what_it_showed_and_only_for_the_key() {
+    let (dir, app) = app();
+    let write = |path: &str, text: &str| {
+        fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+        fs::write(dir.path().join(path), text).unwrap();
+    };
+    write("seeds/s.csv", "id,shop\n1,A\n2,B\n");
+    write("seeds/shops.csv", "shop,city\nA,Lund\n");
+    write("models/a.sql", "select id, shop from {{ ref('s') }}");
+    write(
+        "models/a.yml",
+        "models:\n  - name: a\n    columns: [{name: shop, data_tests: [{relationships: {arguments: {to: ref('shops'), field: shop}}}]}]\n",
+    );
+    let here = ("origin", "http://127.0.0.1:4747");
+    let headers = [HERE, KEY, JSON, here];
+    let id = "{\"id\": \"x\"}";
+    let asks = [("/api/ideas", "{\"trail\": null}"), ("/api/show", id), ("/api/keep", id), ("/api/takeout", id)];
+    for (path, body) in asks {
+        let status = async |headers: &[(&str, &str)], body: &str| send(&app, "POST", path, headers, body).await.0;
+        assert_eq!(status(&[HERE, JSON, here], body).await, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(status(&[HERE, KEY, JSON, ("origin", "https://evil.example")], body).await, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(status(&[HERE, KEY, here, ("content-type", "text/plain")], body).await, StatusCode::BAD_REQUEST, "{path}");
+        // The page never says what goes in a file, or in which one.
+        for more in ["\"file\": \"models/a.sql\"", "\"text\": \"x\"", "\"patch\": {}"] {
+            let body = format!("{}, {more}}}", body.trim_end_matches('}'));
+            assert_eq!(status(&headers, &body).await, StatusCode::BAD_REQUEST, "{path} {body}");
+        }
+    }
+    let post = async |path: &str, body: &str| {
+        // The last one may still be finishing.
+        loop {
+            let (status, _, said) = send(&app, "POST", path, &headers, body).await;
+            if !said.contains("already") && !said.contains("busy") {
+                return (status, said);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    assert_eq!(post("/api/run", "{}").await.0, StatusCode::ACCEPTED);
+    loop {
+        let workshop = &everything(&app).await["workshop"];
+        if workshop["run"]["running"] == false && workshop["states"]["model.a"]["status"] == "built" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let trail = send(&app, "GET", "/api/trail", &[HERE, KEY], "").await.2;
+    let trail: serde_json::Value = serde_json::from_str(&trail).unwrap();
+    let idea = |what: &str, file: &str| serde_json::json!({"what": what, "file": file});
+    let ideas = serde_json::json!([idea("Add B to shops", "seeds/shops.csv"), idea("Leave 1 row out of a", "models/a.sql")]);
+    // How long it takes depends on how busy this computer is.
+    let seconds = &trail["prospects"]["seconds"];
+    assert!(seconds.is_u64(), "{trail}");
+    assert_eq!(trail["prospects"], serde_json::json!({"ideas": ideas, "notes": [], "seconds": seconds}));
+    assert!(post("/api/keep", id).await.1.contains("I don't have that idea any more"));
+
+    assert_eq!(post("/api/ideas", "{\"trail\": null}").await.0, StatusCode::ACCEPTED);
+    while everything(&app).await["ideas"]["stage"] != "done" {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let ideas = everything(&app).await["ideas"]["ideas"].clone();
+    let order = |i: usize| serde_json::json!({"id": ideas[i]["id"]}).to_string();
+    let files = || ["seeds/shops.csv", "models/a.sql"].map(|path| fs::read_to_string(dir.path().join(path)).unwrap());
+    let before = files();
+    assert_eq!(post("/api/show", &order(1)).await.0, StatusCode::OK);
+    assert_eq!((&everything(&app).await["rig"]["idea"], files()), (&ideas[1]["id"], before.clone()));
+    let (status, said) = post("/api/keep", &order(0)).await;
+    assert_eq!((status, said.contains("Something is missing: city"), files()), (StatusCode::CONFLICT, true, before.clone()), "{said}");
+    let filled_in = serde_json::json!({"id": ideas[0]["id"], "cells": ["Oslo, \"north\""]}).to_string();
+    assert_eq!(post("/api/keep", &filled_in).await.0, StatusCode::ACCEPTED);
+    assert_eq!(files(), ["shop,city\nA,Lund\nB,\"Oslo, \"\"north\"\"\"\n".to_string(), before[1].clone()]);
+    let all = everything(&app).await;
+    assert_eq!((&all["kept"][0]["stands"], &all["kept"][0]["file"]), (&true.into(), &"seeds/shops.csv".into()));
+    // It looks what the files do now, with what someone filled in.
+    loop {
+        let rig = &everything(&app).await["rig"];
+        if rig["stage"] == "done" && rig["idea"].is_null() {
+            assert_eq!((&rig["verdict"], &rig["outdated"]), (&"fixed".into(), &false.into()));
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(post("/api/takeout", &order(1)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(post("/api/takeout", &order(0)).await.0, StatusCode::OK);
+    assert_eq!((files(), &everything(&app).await["kept"]), (before, &serde_json::json!([])));
+
+    // They go when someone doesn't want them, and when the factory runs, because they were about the last run.
+    assert_eq!(post("/api/forget", "{}").await.0, StatusCode::OK);
+    let all = everything(&app).await;
+    assert_eq!((&all["ideas"]["stage"], &all["rig"]["stage"]), (&"empty".into(), &"empty".into()));
+    assert_eq!(post("/api/ideas", "{\"trail\": \"model.a\"}").await.0, StatusCode::ACCEPTED);
+    assert_eq!(post("/api/run", "{}").await.0, StatusCode::ACCEPTED);
+    while everything(&app).await["ideas"]["stage"] != "empty" {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     stop(&app).await;
 }
 

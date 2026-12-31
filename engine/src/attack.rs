@@ -91,7 +91,7 @@ fn is_text(kind: &str) -> bool {
     ["VARCHAR", "text", "character varying", "character", "citext"].contains(&kind)
 }
 
-fn is_number(kind: &str) -> bool {
+pub(crate) fn is_number(kind: &str) -> bool {
     let whole = kind.strip_prefix('U').unwrap_or(kind);
     ["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "smallint", "integer", "bigint", "numeric"].contains(&whole)
         || is_float(kind)
@@ -980,6 +980,19 @@ pub struct Advice {
     pub code: Option<String>,
     /// The lines for gremlin.yml that say what that file is for.
     pub listing: Option<String>,
+    /// The same as in the code, when that's a check for one column in a .yml file.
+    #[serde(skip)]
+    pub check: Option<NewCheck>,
+}
+
+/// A check for a column that doesn't have it yet.
+#[derive(Clone, Debug)]
+pub struct NewCheck {
+    pub column: String,
+    /// Whether the name only works in quotes.
+    pub quoted: bool,
+    /// What it looks for, the way a .yml file says that.
+    pub test: String,
 }
 
 impl Advice {
@@ -1115,12 +1128,13 @@ fn advice(conn: &Connection, project: &Project, target: &Node, base: &str, attac
     let own = |what: &str, text: String, sql: &dyn Fn(&str) -> String| {
         let file = file_name(&format!("{short}_{what}"));
         let code = (!is_template(&sql("")) && notices(sql)).then(|| format!("{}\n", sql(&reference(source, &target.name))))?;
-        Some(Advice { text, file: Some(format!("{}/{file}.sql", project.tests)), code: Some(code), listing: None })
+        Some(Advice { text, file: Some(format!("{}/{file}.sql", project.tests)), code: Some(code), ..Advice::default() })
     };
     let listed = |column: &str, test: &str, text: String, sql: &dyn Fn(&str) -> String| {
         let quoted = !plain(column) || is_keyword(conn, column);
         let code = yml_lines(source, &target.name, column, quoted, test).filter(|_| notices(sql))?;
-        Some(Advice { text, file: target.listed.clone(), code: Some(code), listing: None })
+        let check = Some(NewCheck { column: column.into(), quoted, test: test.into() });
+        Some(Advice { text, file: target.listed.clone(), code: Some(code), check, ..Advice::default() })
     };
     let words = |text: String| Advice { text, ..Advice::default() };
     match attack.trick {
@@ -1236,7 +1250,7 @@ pub(crate) fn plain(name: &str) -> bool {
 }
 
 /// A column can be called "order", but in SQL that only works in quotes.
-fn is_keyword(conn: &Connection, name: &str) -> bool {
+pub(crate) fn is_keyword(conn: &Connection, name: &str) -> bool {
     let sql = "SELECT count(*) FROM duckdb_keywords() WHERE keyword_name = lower(?) AND keyword_category <> 'unreserved'";
     conn.query_row(sql, [name], |r| r.get::<_, u64>(0)).map_or(true, |found| found > 0)
 }

@@ -14,7 +14,8 @@ import { COLORS, LAMPS, ORES } from "./palette";
 import { seeded } from "./random";
 import { Zones } from "./zones";
 
-const GATE_X = MACHINE / 2 + 1.1;
+/** From the middle of a machine to the gate behind it. */
+export const GATE_X = MACHINE / 2 + 1.1;
 /** How far apart belts come in at a loading dock. The dock has one piece for each of them. */
 const LANE = 1.1;
 /** How strong the glow around a lamp is. */

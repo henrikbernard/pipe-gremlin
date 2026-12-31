@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -22,9 +22,10 @@ use crate::{
     attack::{self, Look, Restless, Round},
     engine::{Engine, LAST_RUN, Plan, settled},
     floor::{CheckState, CheckStatus, Events, NodeState, Purpose, Shift, Shifts, Status, Stopped, carry_over, now},
+    idea::keep::{Patch, others},
     jinja::{Relation, quote_ident, quote_text},
     production::{Place, place, reads_past_ref},
-    project::{Check, Kind, Node, Project, RIG, RIG_AGAIN, RIG_BEFORE, Rule, Site, Swap, WORKSHOP, leads_to, profile_file},
+    project::{Check, Kind, Node, Project, RIG_AGAIN, RIGS, Rule, Site, Swap, WORKSHOP, leads_to, profile_file},
     release::{Cargo, Change, HOLD, Room, freeze, made, unchanged, with_room},
     warehouse::{Annex, Warehouse, columns, count, failures, from_scratch, lock, table_type, within_limit},
 };
@@ -192,6 +193,12 @@ pub struct State {
     pub outlets: Vec<Outlet>,
     pub tally: Tally,
     pub notes: Vec<String>,
+    /// The incremental tables that keep the rows they have, so that only new ones are different.
+    #[serde(default)]
+    pub lasting: Vec<String>,
+    /// The idea that it's about, for as long as that isn't in the files yet.
+    #[serde(default)]
+    pub idea: Option<String>,
     /// Whether someone edited the project since then.
     pub outdated: bool,
     /// Until when people can look at it, in seconds since 1970. After that, it's thrown away.
@@ -212,12 +219,43 @@ pub struct Attempt {
     pub engine: Arc<Engine>,
     /// The files that it was made of.
     files: PathBuf,
+    /// The lines in there that weren't in the project, for an idea.
+    draft: Option<Draft>,
     /// Both versions of every table that's different.
     pairs: OnceLock<BTreeMap<String, Pair>>,
-    // In this order: a database has to be closed before its folder goes.
+    // In this order: a database has to be closed before its folder goes, and before another one gets its name.
     _made: Annex,
     before: OnceLock<Annex>,
     _room: Room,
+    _berth: Berth,
+}
+
+/// What's different between an idea and the project.
+pub(crate) struct Draft {
+    pub idea: String,
+    pub patch: Patch,
+    /// Stands for all the other files.
+    pub others: String,
+}
+
+impl Draft {
+    /// Puts the lines of an idea in a copy of the project. What comes of it says nothing about other files than the ones that it's for.
+    fn put(&self, copy: &Path) -> Result<()> {
+        ensure!(others(copy, &self.patch.file)? == self.others, "Some files changed in the meantime.");
+        self.patch.put(copy)
+    }
+}
+
+/// A pair of names for the databases of a try. Someone else can have them when this is gone.
+struct Berth {
+    names: [&'static str; 2],
+    taken: Arc<Mutex<BTreeSet<[&'static str; 2]>>>,
+}
+
+impl Drop for Berth {
+    fn drop(&mut self) {
+        lock(&self.taken).remove(&self.names);
+    }
 }
 
 struct Pair {
@@ -254,7 +292,7 @@ impl Version {
     }
 }
 
-/// Where changes are tried. There is room for one at a time.
+/// Where changes are tried, one after another. People look at one of them at a time.
 pub struct Rig {
     root: PathBuf,
     workshop: Arc<Engine>,
@@ -262,19 +300,29 @@ pub struct Rig {
     shifts: Shifts,
     events: Events,
     stand: Mutex<Stand>,
+    berths: Arc<Mutex<BTreeSet<[&'static str; 2]>>>,
 }
 
 #[derive(Default)]
 struct Stand {
+    /// The one that people look at.
     state: State,
-    attempt: Option<Arc<Attempt>>,
+    /// Someone's own change, and the ideas of the gremlin.
+    attempts: Vec<Arc<Attempt>>,
+}
+
+impl Stand {
+    fn shown(&self) -> Option<&Arc<Attempt>> {
+        self.attempts.iter().find(|attempt| attempt.id == self.state.id)
+    }
 }
 
 impl Rig {
     /// Next to a workshop. Only one of the two works at a time.
     pub fn beside(workshop: &Arc<Engine>) -> Self {
         let (warehouse, shifts, events) = workshop.shared();
-        Self { root: workshop.root.clone(), workshop: workshop.clone(), warehouse, shifts, events, stand: Mutex::default() }
+        let (root, workshop) = (workshop.root.clone(), workshop.clone());
+        Self { root, workshop, warehouse, shifts, events, stand: Mutex::default(), berths: Arc::default() }
     }
 
     pub fn start(&self) -> Result<Arc<Shift>> {
@@ -290,12 +338,13 @@ impl Rig {
     }
 
     pub fn attempt(&self) -> Option<Arc<Attempt>> {
-        lock(&self.stand).attempt.clone()
+        lock(&self.stand).shown().cloned()
     }
 
     /// The try that someone is looking at, as long as it's there.
     pub fn this_attempt(&self, id: &str) -> Result<Arc<Attempt>> {
-        self.attempt().filter(|attempt| attempt.id == id).context("That try isn't there any more. Try it again.")
+        let attempt = lock(&self.stand).attempts.iter().find(|attempt| attempt.id == id).cloned();
+        attempt.context("That try isn't there any more. Try it again.")
     }
 
     fn tell<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
@@ -315,11 +364,28 @@ impl Rig {
         json!({"type": "rig", "rig": lock(&self.stand).state})
     }
 
-    /// Throws away the last try, and waits for whoever is still looking at it.
-    fn clear(&self) {
-        let attempt = lock(&self.stand).attempt.take();
-        while attempt.as_ref().is_some_and(|attempt| Arc::strong_count(attempt) > 1) {
+    /// Throws away some of the tries, and waits for whoever is still looking at them.
+    fn throw_away(&self, which: impl Fn(&Attempt) -> bool) {
+        let gone: Vec<Arc<Attempt>> = lock(&self.stand).attempts.extract_if(.., |attempt| which(attempt)).collect();
+        while gone.iter().any(|attempt| Arc::strong_count(attempt) > 1) {
             thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Throws away the last try of someone's own change. The ideas have their own time.
+    fn clear(&self) {
+        self.throw_away(|attempt| attempt.draft.is_none());
+    }
+
+    /// Throws away the tries of the gremlin's ideas, apart from these.
+    pub(crate) fn forget_ideas(&self, but: &[&str]) {
+        self.throw_away(|attempt| attempt.draft.is_some() && !but.contains(&attempt.id.as_str()));
+        let is_gone = {
+            let stand = lock(&self.stand);
+            stand.state.stage == Stage::Done && stand.shown().is_none()
+        };
+        if is_gone {
+            self.tell(|state| *state = State::default());
         }
     }
 
@@ -332,9 +398,14 @@ impl Rig {
 
     /// Whether a run does what this try did, because nobody edited anything since then.
     pub fn still_fits(&self, id: &str) -> Result<()> {
-        if self.is_outdated(&self.this_attempt(id)?.files) {
+        let attempt = self.this_attempt(id)?;
+        let (outdated, idea) = self.standing(&attempt);
+        if outdated {
             self.project_changed();
             bail!("The files have changed since that try. Try it again.");
+        }
+        if idea.is_some() {
+            bail!("That's only an idea so far. Put it in the file first.");
         }
         Ok(())
     }
@@ -343,27 +414,51 @@ impl Rig {
     pub fn project_changed(&self) {
         let Some(attempt) = self.attempt() else { return };
         // Reading all those files takes a moment, and there can be another try by then.
-        let outdated = self.is_outdated(&attempt.files);
+        let standing = self.standing(&attempt);
+        let is_news = |state: &State| state.id == attempt.id && (state.outdated, &state.idea) != (standing.0, &standing.1);
         let state = self.state();
-        if state.id == attempt.id && state.stage == Stage::Done && state.outdated != outdated {
+        if state.stage == Stage::Done && is_news(&state) {
             self.tell(|state| {
-                if state.id == attempt.id {
-                    state.outdated = outdated;
+                if is_news(state) {
+                    (state.outdated, state.idea) = standing.clone();
                 }
             });
         }
     }
 
-    /// Whether the files on disk aren't these any more.
-    fn is_outdated(&self, files: &Path) -> bool {
-        !unchanged(&self.root, files).unwrap_or(false)
+    /// Whether this try is about other files than the ones on disk. And which idea it is, for as long as its lines aren't in there.
+    fn standing(&self, attempt: &Attempt) -> (bool, Option<String>) {
+        let is_same = unchanged(&self.root, &attempt.files).unwrap_or(false);
+        let Some(Draft { idea, patch, others: rest }) = attempt.draft.as_ref().filter(|_| !is_same) else { return (!is_same, None) };
+        // Without them, everything still has to be the way it was. When they're in there, it's something else that changed.
+        let waits = others(&self.root, &patch.file).is_ok_and(|others| others == *rest) && patch.fits(&self.root);
+        let is_in = !waits && patch.is_in(&self.root);
+        (!waits, (!is_in).then(|| idea.clone()))
+    }
+
+    /// The same for one of the ideas.
+    pub(crate) fn standing_of(&self, id: &str) -> Option<(bool, Option<String>)> {
+        self.this_attempt(id).ok().map(|attempt| self.standing(&attempt))
+    }
+
+    /// Lets people look at the try of an idea, the way they look at one of their own.
+    pub(crate) fn show(&self, state: State) -> Result<()> {
+        let attempt = self.this_attempt(&state.id)?;
+        // Nobody looks at the last one any more.
+        self.clear();
+        self.tell(|shown| *shown = state);
+        // It was tried without telling anyone, so this has to go to whoever watches the tries.
+        let _ = self.events.send(attempt.engine.snapshot().to_string().into());
+        drop(attempt);
+        self.project_changed();
+        Ok(())
     }
 
     /// Throws away a try that nobody looks at any more. It has copies of real data.
     pub fn tidy(&self) {
         let old = || {
             let stand = lock(&self.stand);
-            stand.attempt.is_some() && stand.state.until.is_some_and(|until| now() > until)
+            stand.shown().is_some_and(|attempt| attempt.draft.is_none()) && stand.state.until.is_some_and(|until| now() > until)
         };
         if old()
             && let Ok(_shift) = self.start()
@@ -389,7 +484,7 @@ impl Rig {
         self.clear();
         let full_refresh = wish.full_refresh;
         self.tell(|state| *state = State { stage: Stage::Building, full_refresh, ..State::default() });
-        let result = with_room(|| self.compare(&shift, wish));
+        let result = with_room(|| self.compare(&shift, wish, None));
         // Whatever went wrong after that, went wrong because of it.
         let result = if shift.cancelled() && result.is_err() { Err(Stopped.into()) } else { result };
         if result.is_err() {
@@ -406,11 +501,26 @@ impl Rig {
         result.map(latest)
     }
 
+    /// Tries an idea, without anyone looking at it yet. The files on disk stay the way they are.
+    pub(crate) fn try_idea(&self, shift: &Arc<Shift>, wish: &Wish, draft: Draft) -> Result<State> {
+        let result = with_room(|| self.compare(shift, wish, Some(draft)));
+        if shift.cancelled() && result.is_err() { Err(Stopped.into()) } else { result }
+    }
+
     fn site(&self, files: &Path) -> Site {
         Site { root: self.root.clone(), files: files.into(), target: None, home: Some(WORKSHOP) }
     }
 
-    fn compare(&self, shift: &Arc<Shift>, wish: &Wish) -> Result<State> {
+    /// A pair of names for the databases of a try that nobody else has.
+    fn berth(&self) -> Result<Berth> {
+        let mut taken = lock(&self.berths);
+        let names = RIGS.into_iter().find(|names| !taken.contains(names)).context("Someone still looks at too many tries. Try again.")?;
+        taken.insert(names);
+        Ok(Berth { names, taken: self.berths.clone() })
+    }
+
+    /// Without an idea, it's about the files the way they are.
+    fn compare(&self, shift: &Arc<Shift>, wish: &Wish, draft: Option<Draft>) -> Result<State> {
         let saved = self.workshop.last_run();
         if saved.values().all(|state| state.tried.is_empty()) {
             bail!("There's no run to compare with yet. Run the factory first.");
@@ -418,6 +528,8 @@ impl Rig {
         let room = Room::new(&self.root)?;
         let files = room.path.join("project");
         freeze(&self.root, &files)?;
+        draft.as_ref().map_or(Ok(()), |draft| draft.put(&files))?;
+        let is_own = draft.is_none();
         let last = self.root.join(".gremlin").join(LAST_RUN);
         let new = Project::load(&self.site(&files))?;
         // Without those files there are still the tables of the last run.
@@ -432,20 +544,28 @@ impl Rig {
         }
         let built = self.touched(&new, old.as_deref(), saved);
 
-        let made_here = bench.database(RIG)?;
-        let engine = bench.engine(&files, RIG, &built, &self.events)?;
+        let quiet: Events = broadcast::channel(1).0;
+        let berth = self.berth()?;
+        let [name, name_before] = berth.names;
+        let made_here = bench.database(name)?;
+        // Nobody looks at an idea before it's clear what comes of it.
+        let engine = bench.engine(&files, name, &built, if is_own { &self.events } else { &quiet })?;
         let attempt = Arc::new(Attempt {
             id: room.id.clone(),
             engine: engine.clone(),
             files: files.clone(),
+            draft,
             pairs: OnceLock::new(),
             _made: made_here,
             before: OnceLock::new(),
             _room: room,
+            _berth: berth,
         });
-        lock(&self.stand).attempt = Some(attempt.clone());
-        self.tell(|state| (state.id, state.edits) = (attempt.id.clone(), edits.clone()));
-        engine.publish(engine.snapshot());
+        if is_own {
+            lock(&self.stand).attempts.push(attempt.clone());
+            self.tell(|state| (state.id, state.edits) = (attempt.id.clone(), edits.clone()));
+            engine.publish(engine.snapshot());
+        }
 
         // Nobody can write in the raw data for as long as this is open, so both versions get the same.
         let _lease = self.warehouse.lease(&new.profile.databases);
@@ -455,7 +575,9 @@ impl Rig {
         raw.watch(&conn, &plan);
         let looks = plan.looks();
         let after = bench.build(&engine, plan)?;
-        self.tell(|state| state.stage = Stage::Comparing);
+        if is_own {
+            self.tell(|state| state.stage = Stage::Comparing);
+        }
 
         shift.watch(std::slice::from_ref(&conn));
         let new = Arc::new(new);
@@ -465,7 +587,6 @@ impl Rig {
         // When there's new raw data, everything can also be the way it was because of the change.
         let is_fresh = new.nodes.iter().any(|node| node.kind == Kind::Source && built.contains(&node.id));
         if has_news || is_fresh {
-            let quiet: Events = broadcast::channel(1).0;
             let learn = |restless: &mut Restless| {
                 let _open = bench.database(RIG_AGAIN)?;
                 let engine = bench.engine(&files, RIG_AGAIN, &built, &quiet)?;
@@ -488,8 +609,8 @@ impl Rig {
                 whole.then_some(built)
             });
             if let Some(old_built) = again {
-                let _ = attempt.before.set(bench.database(RIG_BEFORE)?);
-                let engine = bench.engine(&last, RIG_BEFORE, &old_built, &quiet)?;
+                let _ = attempt.before.set(bench.database(name_before)?);
+                let engine = bench.engine(&last, name_before, &old_built, &quiet)?;
                 let plan = engine.plan_aside(shift.clone(), &old_built, &looks, false);
                 raw.watch(&conn, &plan);
                 let mut rebuilt = bench.build(&engine, plan)?;
@@ -527,7 +648,7 @@ impl Rig {
         }
         shift.unless_stopped(Ok(()))?;
 
-        let there = old.is_some().then(|| bench.load(&last, RIG, &built).ok()).flatten();
+        let there = old.is_some().then(|| bench.load(&last, name, &built).ok()).flatten();
         let sides = Sides { conn: &conn, new: &new, old: old.as_deref(), before: &before, after: &after, saved, restless: &restless };
         let Goods { items, same, pairs, unclear } = sides.items(&built);
         let _ = attempt.pairs.set(pairs);
@@ -538,13 +659,15 @@ impl Rig {
         let is_same = items.is_empty() && outlets.is_empty() && unclear.is_empty() && moves.is_empty();
         notes.extend(unclear.into_iter().chain(moves));
         notes.extend(restless.notes(&new, "this change"));
-        notes.extend(sides.remarks(&built, wish, &items));
+        let lasting = sides.lasting(&built, wish, &items);
+        notes.extend(sides.remarks(&built, &lasting));
         notes.extend(self.other_profile(&new, saved, &built));
         shift.unless_stopped(Ok(()))?;
         if raw.changed(&conn) {
             bail!("The raw data changed while I was trying this, so I can't tell what your change does. Try it again.");
         }
         let until = Some(now() + HOLD.as_secs());
+        let (outdated, idea) = self.standing(&attempt);
         let mut state = State {
             stage: Stage::Done,
             id: attempt.id.clone(),
@@ -559,10 +682,15 @@ impl Rig {
             outlets,
             tally: sides.tally(),
             notes,
-            outdated: self.is_outdated(&files),
+            lasting,
+            idea,
+            outdated,
             until,
         };
         state.said = in_words(&state, is_mixed);
+        if !is_own {
+            lock(&self.stand).attempts.push(attempt);
+        }
         Ok(state)
     }
 
@@ -1151,8 +1279,24 @@ impl Sides<'_> {
         tally
     }
 
+    /// The tables with a history. Those don't show everything that the change does to them, whether they were edited themselves or
+    /// something before them.
+    fn lasting(&self, built: &HashSet<String>, wish: &Wish, items: &[Item]) -> Vec<String> {
+        let is_other = |node: &Node| {
+            let edited = self.saved.get(&node.id).is_none_or(|state| state.fingerprint != node.fingerprint);
+            edited || items.iter().any(|item| item.cargo.node == node.id)
+        };
+        let lasting = self.new.nodes.iter().enumerate().filter(|(i, node)| {
+            let goes_on = node.kind == Kind::Incremental && built.contains(&node.id) && !from_scratch(node, wish.full_refresh);
+            let old = || node.relation.as_ref().and_then(|relation| table_type(self.conn, relation).ok()?);
+            let kept = goes_on && self.after.table(&node.id).is_some() && old().as_deref() == Some("BASE TABLE");
+            kept && (is_other(node) || self.new.before(&[*i]).into_iter().any(|i| is_other(&self.new.nodes[i])))
+        });
+        lasting.map(|(_, node)| node.name.clone()).collect()
+    }
+
     /// Why the next run may still do something else.
-    fn remarks(&self, built: &HashSet<String>, wish: &Wish, items: &[Item]) -> Vec<String> {
+    fn remarks(&self, built: &HashSet<String>, lasting: &[String]) -> Vec<String> {
         let mut remarks = Vec::new();
         let there = |node: &Node| built.contains(&node.id);
         // Without ref(), a query still gets what the last run made, and nobody knows that it has to be built again. Only a view looks
@@ -1177,22 +1321,10 @@ impl Sides<'_> {
                 blind(&check.title(&node.name), &[sql]);
             }
         }
-        // A table with a history doesn't show everything that the change does to it, whether it was edited itself or something before it.
-        let is_other = |node: &Node| {
-            let edited = self.saved.get(&node.id).is_none_or(|state| state.fingerprint != node.fingerprint);
-            edited || items.iter().any(|item| item.cargo.node == node.id)
-        };
-        let lasting = self.new.nodes.iter().enumerate().filter(|(i, node)| {
-            let goes_on = node.kind == Kind::Incremental && there(node) && !from_scratch(node, wish.full_refresh);
-            let old = || node.relation.as_ref().and_then(|relation| table_type(self.conn, relation).ok()?);
-            let kept = goes_on && self.after.table(&node.id).is_some() && old().as_deref() == Some("BASE TABLE");
-            kept && (is_other(node) || self.new.before(&[*i]).into_iter().any(|i| is_other(&self.new.nodes[i])))
-        });
-        let names: Vec<&str> = lasting.map(|(_, node)| node.name.as_str()).collect();
-        if !names.is_empty() {
+        if !lasting.is_empty() {
             let (keep, they) =
-                if names.len() == 1 { ("keeps the rows it has", "it starts") } else { ("keep the rows they have", "they start") };
-            remarks.push(format!("{} {keep}, so only new rows are different. With a full refresh, {they} over.", names.join(", ")));
+                if lasting.len() == 1 { ("keeps the rows it has", "it starts") } else { ("keep the rows they have", "they start") };
+            remarks.push(format!("{} {keep}, so only new rows are different. With a full refresh, {they} over.", lasting.join(", ")));
         }
         let known = |notice: &&String| self.old.is_some_and(|old| old.notices.contains(notice));
         remarks.extend(self.new.notices.iter().filter(|notice| self.old.is_some() && !known(notice)).cloned());
@@ -1302,13 +1434,14 @@ fn in_words(state: &State, is_mixed: bool) -> Vec<String> {
             let mut others = state.faults.iter().map(|fault| fault.elsewhere);
             let elsewhere =
                 others.all(|elsewhere| elsewhere) && state.lights.iter().filter(|light| light.fails()).all(|light| light.elsewhere);
-            let part = match () {
-                () if elsewhere => "This isn't because of your change, but something else is wrong now",
-                () if state.lights.iter().any(|light| light.turn == Turn::Fixed) && is_mixed => "Something is fixed, but not everything",
-                () if state.lights.iter().any(|light| light.turn == Turn::Fixed) => "This fixes something, but not everything",
-                () => "This isn't it yet",
-            };
-            format!("{part}: {}.", some(&what))
+            let fixed = lights(&|light| light.turn == Turn::Fixed, &|light| light.name.clone());
+            let (what, are) = (some(&what), if fixed.len() == 1 { "is" } else { "are" });
+            match () {
+                () if elsewhere => format!("This isn't because of your change, but something else is wrong now: {what}."),
+                () if fixed.is_empty() => format!("This isn't it yet: {what}."),
+                () if is_mixed => format!("{} {are} fixed, but {what}.", some(&fixed)),
+                () => format!("This fixes {}, but {what}.", some(&fixed)),
+            }
         }
         Some(Verdict::Broken) => {
             let mut what: Vec<String> = unbuilt(true).map(|fault| format!("{} can't be built", fault.name)).collect();
@@ -1342,4 +1475,26 @@ fn in_words(state: &State, is_mixed: bool) -> Vec<String> {
 fn some(list: &[String]) -> String {
     let more = if list.len() > 3 { format!(" and {} more", list.len() - 3) } else { String::new() };
     list[..list.len().min(3)].join(", ") + &more
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_idea_only_goes_with_the_files_that_it_was_made_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, model) = (dir.path().join("project"), dir.path().join("project/models/m.sql"));
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(root.join("dbt_project.yml"), "name: p\nprofile: p\n").unwrap();
+        std::fs::write(&model, "select 1\n").unwrap();
+        let patch = Patch { file: "models/more.sql".into(), at: 0, text: "select 2\n".into(), was: None };
+        let draft = Draft { idea: "a1".into(), others: others(&root, &patch.file).unwrap(), patch };
+        std::fs::write(&model, "select 3\n").unwrap();
+        assert_eq!(draft.put(&root).unwrap_err().to_string(), "Some files changed in the meantime.");
+        assert!(!root.join("models/more.sql").exists());
+        std::fs::write(&model, "select 1\n").unwrap();
+        draft.put(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("models/more.sql")).unwrap(), "select 2\n");
+    }
 }

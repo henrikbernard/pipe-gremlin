@@ -600,7 +600,7 @@ fn says_when_the_files_are_fine_again() {
     let mut events = runner.subscribe();
     let address = "127.0.0.1:4747".parse().unwrap();
     let pad = Arc::new(Pad::beside_own(&runner));
-    watch(Arc::new(App { workshop: runner, pad, rig: None, key: String::new(), ticket: Mutex::default(), address }));
+    watch(Arc::new(App { workshop: runner, pad, rig: None, ideas: None, key: String::new(), ticket: Mutex::default(), address }));
     let yml = fs::read_to_string(lab.dir.path().join("gremlin.yml")).unwrap();
     let mut answer = |yml: &str, kind: &str| {
         for turn in 0..300 {

@@ -850,7 +850,7 @@ fn what_nobody_got_to_before_is_not_still_wrong() {
     assert_eq!((state.faults.len(), fault.new, fault.waited, fault.elsewhere), (1, false, true, false));
     assert_eq!(
         (state.verdict, state.said[0].as_str()),
-        (Some(Verdict::Red), "This fixes something, but not everything: customers can't be built.")
+        (Some(Verdict::Red), "This fixes unique on stg_orders.id, but customers can't be built.")
     );
 
     // The same for a check, which is also another one now that only dbt can do.

@@ -1,7 +1,7 @@
 // The little map in the corner. Click it to go somewhere.
 import { PAD } from "../layout";
 import type { World } from "../world";
-import { LAMPS } from "../scene/palette";
+import { COLORS, LAMPS } from "../scene/palette";
 import { h } from "./dom";
 
 const css = (color: number) => `#${color.toString(16).padStart(6, "0")}`;
@@ -31,13 +31,13 @@ export function miniMap(world: World, onChoose: (id: string) => void): HTMLEleme
     for (const { points } of place.belts) points.forEach(([x, z], i) => g[i ? "lineTo" : "moveTo"](x, z));
     g.stroke();
     const size = Math.max(4.4, 5 / scale);
-    for (const { x, z, health, changes } of place.nodes) {
+    for (const { x, z, health, changes, idea } of place.nodes) {
       g.fillStyle = health === "idle" ? "#c9ccbf" : css(LAMPS[health]);
       g.fillRect(x - size / 2, z - size / 2, size, size);
-      if (!changes) continue;
-      // What a release changes in production.
+      if (!changes && !idea) continue;
+      // What a release changes in production, or what the gremlin would change here.
       const ring = size + 4.5 / scale;
-      g.strokeStyle = css(LAMPS.working);
+      g.strokeStyle = css(idea ? COLORS.idea : LAMPS.working);
       g.lineWidth = 1.6 / scale;
       g.strokeRect(x - ring / 2, z - ring / 2, ring, ring);
     }

@@ -8,7 +8,7 @@ export abstract class Sheet {
   protected readonly foot = h("footer", { class: "panel-foot" });
 
   constructor(label: string, private readonly whenClosed: () => void) {
-    this.root = h("aside", { class: "panel", "aria-label": label, tabindex: "-1", hidden: true }, this.head, this.body, this.foot);
+    this.root = h("aside", { class: "panel sheet", "aria-label": label, tabindex: "-1", hidden: true }, this.head, this.body, this.foot);
   }
 
   get open(): boolean {
@@ -25,6 +25,11 @@ export abstract class Sheet {
     if (!this.open) return;
     this.root.hidden = true;
     this.whenClosed();
+  }
+
+  /** This is about something else now, so it starts at the top. */
+  protected toTop(): void {
+    this.root.scrollTop = this.body.scrollTop = 0;
   }
 
   protected title(kind: string, name: string): HTMLElement {

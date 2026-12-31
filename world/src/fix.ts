@@ -7,7 +7,7 @@ import { CHANGE_TEXT, changesIn, inWords, plateOf, rowsOf } from "./launch";
 
 export const UNTRIED: Rig = {
   stage: "empty", id: "", full_refresh: false, edits: [], verdict: null, said: [], faults: [], lights: [], items: [], same: 0, outlets: [],
-  tally: { passed: 0, failed: 0, warned: 0, open: 0 }, notes: [], outdated: false, until: null,
+  tally: { passed: 0, failed: 0, warned: 0, open: 0 }, notes: [], outdated: false, until: null, lasting: [], idea: null,
 };
 
 /** Whether a problem at this machine can be followed back to where it starts. */

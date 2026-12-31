@@ -57,7 +57,7 @@ impl InDbt<'_> {
         };
         let code = yml_lines(Some(self.source), "", column, quoted, &test);
         let (code, file) = code.zip(self.file).ok_or(No::Unsure)?;
-        Ok(Advice { text, file: Some(file.into()), code: Some(code), listing: None })
+        Ok(Advice { text, file: Some(file.into()), code: Some(code), ..Advice::default() })
     }
 
     fn own(&self, root: &Path, what: &str, text: String, sql: &dyn Fn(&str) -> String) -> Result<Advice, No> {
@@ -70,7 +70,7 @@ impl InDbt<'_> {
         let mut names = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}_{n}") });
         let name = names.find(free).filter(|_| !is_template(&sql(""))).ok_or(No::Unsure)?;
         let code = sql(&reference(Some(self.source), "")) + "\n";
-        Ok(Advice { text, file: Some(format!("{}/{name}.sql", self.project.tests)), code: Some(code), listing: None })
+        Ok(Advice { text, file: Some(format!("{}/{name}.sql", self.project.tests)), code: Some(code), ..Advice::default() })
     }
 }
 
@@ -96,7 +96,7 @@ impl Bench<'_> {
         let quoted = self.named(column) != column;
         match &self.dbt {
             Some(dbt) => dbt.listed(column, quoted, check, text),
-            None => Ok(Advice { text, file: Some(FILE.into()), code: Some(code), listing: None }),
+            None => Ok(Advice { text, file: Some(FILE.into()), code: Some(code), ..Advice::default() }),
         }
     }
 
@@ -114,7 +114,7 @@ impl Bench<'_> {
         let mut names = (1..).map(|n| if n == 1 { format!("checks/{base}.sql") } else { format!("checks/{base}_{n}.sql") });
         let file = names.find(|name| !self.root.join(name).exists()).ok_or(No::Unsure)?;
         let listing = format!("checks:\n  {file}: {}\n", in_yml(&self.raw.name));
-        Ok(Advice { text, file: Some(file), code: Some(sql(&here) + "\n"), listing: Some(listing) })
+        Ok(Advice { text, file: Some(file), code: Some(sql(&here) + "\n"), listing: Some(listing), check: None })
     }
 
     /// The raw table, the way it's written in a query.

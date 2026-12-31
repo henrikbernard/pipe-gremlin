@@ -5,6 +5,8 @@
 For dbt projects on DuckDB, Gremlin now helps you to fix things:
 
 - Press `F` at a red lamp, or run `gremlin fix`, to see where a problem starts: in which table, which column and which rows. It also writes a task for your coding agent.
+- Press `I` to see what the gremlin would do about it, when that only takes a few more lines: a row that's missing in a seed, a value for a list, or a filter for rows that shouldn't be there. It tries every idea in a copy first, and shows what else it changes. One click puts the lines in your file, and another takes them out again. `gremlin fix` does the same in the terminal.
+- After an attack that nobody noticed, you can try the check that it suggests, and put that in your project with one click.
 - Press `T`, or run `gremlin try`, to see what a change does to your checks, your tables and the dashboards behind them, before you run it for real.
 - When you undo a change in your files, the lamps go back to what the last run said. And a seed only counts as changed when there's something else in it.
 

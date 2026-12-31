@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::{
-    jinja::{Jinja, NOT_YET, Relation, Seen, Target, asked_by, only_settings, quote_ident, quote_text, render_for, render_profile_text},
+    jinja::{
+        Jinja, NOT_YET, Relation, Seen, Target, asked_by, only_settings, quote_ident, quote_text, render_for, render_profile_text, unquoted,
+    },
     pipeline::Settings,
     postgres::Address,
     process::Surroundings,
@@ -33,10 +35,15 @@ pub const DESK: &str = "gremlin_desk";
 /// The catalog names of the throwaway databases in which the gremlin breaks things.
 pub const TRIAL: &str = "gremlin_trial";
 pub const CONTROL: &str = "gremlin_control";
-/// The catalog names of the databases of a try: what the project makes now, what it made in the last run, and what it makes
-/// when it's built once more.
-pub const RIG: &str = "gremlin_try";
-pub const RIG_BEFORE: &str = "gremlin_before";
+/// The catalog names of the databases of a try: what the project makes now, and what it made in the last run. There can be a few tries
+/// at once: the one of someone's own change, that of an idea of the gremlin, and two of the idea that it's still working on.
+pub const RIGS: [[&str; 2]; 4] = [
+    ["gremlin_try", "gremlin_before"],
+    ["gremlin_try_2", "gremlin_before_2"],
+    ["gremlin_try_3", "gremlin_before_3"],
+    ["gremlin_try_4", "gremlin_before_4"],
+];
+/// The same for what it makes when it's built once more. That's only there while one of them is being made.
 pub const RIG_AGAIN: &str = "gremlin_again";
 /// The catalog name of the database in which a release is built and checked.
 pub const RELEASE: &str = "gremlin_release";
@@ -1270,7 +1277,7 @@ impl Loader {
         Some(Check {
             id,
             name: custom_name.unwrap_or(test),
-            column: column.map(|c| c.trim_matches('"').to_string()),
+            column: column.map(|c| unquoted(&c).to_string()),
             blocking: !is_warning(config.get("severity")),
             needs,
             sql,
@@ -1867,8 +1874,8 @@ fn read_profile(root: &Path, name: &str, wanted: Option<&str>, file: &Settings, 
             if leads_to(&path).starts_with(leads_to(&root.join(".gremlin"))) {
                 bail!("profiles.yml points at {}, which is Gremlin's own folder", path.display());
             }
-            let own = [WORKSHOP, DESK, TRIAL, CONTROL, RIG, RIG_BEFORE, RIG_AGAIN, RELEASE, DRAFT, SAVED];
-            if own.iter().any(|own| alias.eq_ignore_ascii_case(own)) {
+            let own = [WORKSHOP, DESK, TRIAL, CONTROL, RIG_AGAIN, RELEASE, DRAFT, SAVED];
+            if own.iter().chain(RIGS.iter().flatten()).any(|own| alias.eq_ignore_ascii_case(own)) {
                 bail!(
                     "profiles.yml has a database called '{alias}', but that's the name of one of Gremlin's own. Give yours another name."
                 );
@@ -1919,7 +1926,7 @@ fn plain(path: &Path) -> PathBuf {
     path.into()
 }
 
-fn text(value: &Json) -> Option<String> {
+pub(crate) fn text(value: &Json) -> Option<String> {
     match value {
         Json::String(s) => Some(s.clone()),
         Json::Number(n) => Some(n.to_string()),

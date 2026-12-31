@@ -1,6 +1,6 @@
 # Fixing a problem
 
-A red lamp says that something is wrong, but not why. The gremlin follows it back to where it starts. Then you change the project, or your coding agent does, and you see what that does before it's real.
+A red lamp says that something is wrong, but not why. The gremlin follows it back to where it starts. When a few more lines are enough, it has an idea itself. For everything else, you change the project, or your coding agent does. Either way, you see what a change does before it's real.
 
 ```text
 find the cause  →  change the files  →  try it in a copy  →  run it
@@ -38,6 +38,52 @@ It takes the rows that the check found, and looks for them in the tables that th
 When it blames a model, it runs the SQL of that model again, to see whether the same rows really come out like that. And when rows in another table may be why, it can run that SQL as if those weren't there, or only once, to see whether the problem goes away. It only says that a problem starts somewhere when that's so for at least nine of every ten rows.
 
 When it can't follow something any further, it says so and stops there. It never guesses. It's always about the last run. If someone changed files since then, or the raw data is different now, it says that too.
+
+## What would the gremlin do?
+
+Some problems only take a few more lines in one file. For those, the gremlin has ideas. It tries each one in a copy first, and only shows those that take the problem away and break nothing else. In the world they stand on the floor as see-through machines. Press `I` or click one to see the exact lines, and what else they change. In the terminal, `gremlin fix` prints them below the cause. In the example there are two:
+
+```text
+row    Add ST-25 to stations
+       in seeds/stations.csv
+       24   ST-23,Weather Tower,55.68044,12.61930,18
+       25   ST-24,Beacon Park,55.70348,12.58260,14
+       26 + ST-25,‹station_name›,‹latitude›,‹longitude›,‹docks›
+       I can't know what else belongs in there, so you fill that in.
+       This fixes it. Nothing fails any more.
+         ~ stations         seed   changed      24 → 25 rows, +1 −0
+         + station_balance  table  built again  25 rows
+         Morning van route gets new data again
+
+skip   Leave 51 rows out of stg_trips
+       in models/staging/stg_trips.sql
+        9       rider = 'member' as is_member
+       10   from {{ source('operations', 'trips') }}
+       11 + where end_station_id is distinct from 'ST-25'
+       Rows of operations.trips that have ST-25 as end_station_id don't come in any more.
+       When another wrong value arrives, the check still says so. Better when someone can fix it where the data comes from.
+       This fixes it. Nothing fails any more.
+       These have fewer rows than before: stg_trips (51), station_visits (102). Make sure that nobody misses them.
+```
+
+Both make every check pass, but they don't do the same. With the second one, the city dashboard misses 51 trips. Only you know which one is right, so read what else it changes before you pick one.
+
+| What's wrong | What the gremlin can add |
+| --- | --- |
+| A value that a seed doesn't have | A row for it. You fill in what the gremlin can't know, such as a name (`row`) |
+| A value that isn't in the list of an `accepted_values` check | That value, in the list (`value`) |
+| A wrong or an empty value that was already in the raw data | A filter in the first model after it, so that those rows stay out (`skip`) |
+| Rows that arrived more than once and are exactly the same | `distinct` in the first model after them (`once`) |
+| An attack that no check noticed | The check that would have noticed it. **Try this check in a copy** is next to the attack |
+
+**Put it in the file** does just that, and **Take it out again** undoes it. After that, run the factory to make it real.
+
+In the terminal, those are `gremlin fix --use row` and `gremlin fix --undo`. It asks you what the gremlin can't know, or takes that from `--set station_name="Harbour Bath"`, once for every column. Then it tries the files as they are now, and exits the way `gremlin try` does. `--undo` takes out the last thing that went in, or with `--select stations` the last thing for that seed, model or file.
+
+- **It only adds.** Everything else in the file stays the way it is, letter by letter. It never takes a check or a row out of a file.
+- **It leaves a file alone when someone else changed it.** After an edit it doesn't put anything in that file, and doesn't take anything out any more. Undo the edit, and it can again.
+- **It has no idea** when that takes more than a few lines. That's so with more than five wrong values, when a model does something wrong itself, or when rows would have to stay out of SQL with a join in it. Then it says so, and it's up to you or your coding agent.
+- **It looks by itself** after you press `F`, if it expects that to take ten seconds at most. Otherwise it asks first.
 
 ## Let your coding agent fix it
 
@@ -77,7 +123,7 @@ In the world, you can also walk through the factory as it is after the change, a
 | **Nothing fails, just like before** | 0 |
 | **This fixes it.** Something failed, and nothing does any more | 0 |
 | **Nothing fails, but** a check is gone, only warns now, or looks for less than before. That's not a fix | 1 |
-| **This isn't it yet.** Something still fails | 1 |
+| **This isn't it yet.** Something still fails. Or it fixes one thing, but something else still fails | 1 |
 | **This breaks something** that worked | 1 |
 | It couldn't try, for example because there was no run yet or nothing changed. Or the files or the raw data changed while it was busy, so the answer wouldn't be about what's there now | 2 |
 
@@ -91,18 +137,16 @@ You can also make the check in the example pass by leaving out those 51 trips. T
 - **Incremental tables keep the rows they have,** as in a normal run, so only new rows are different. `gremlin try --full-refresh`, or **Try with incremental tables from scratch**, shows what happens when they start over. In the example, leaving out those 51 trips takes two bikes off the list for a service, but only then. If you like what you see, **Run the factory** in that panel does the same for real, unless the files have changed since.
 - **Only your change counts.** If the raw data changed since the last run too, Gremlin builds the old files again as well, from the same data. That takes the files of the last run. Without those, such as right after an update from 0.1.0, it says what's different but not that your change did it. Columns that are different every time, for example because of `now()` or `random()`, are left out. It says which ones.
 - **A name is a change too.** When a table gets another name in the database, or is stored in another way, it says so. Whatever reads that table outside the project may not find it any more.
-- **Someone else can try it as well.** When the world is open, `gremlin try` and `gremlin fix` in a terminal use the Gremlin that has the project open. The gremlin tells you when a try is done, and `T` shows it. So you can watch what your agent is doing.
+- **Someone else can try it as well.** When the world is open, `gremlin try` and `gremlin fix` in a terminal use the Gremlin that has the project open. The gremlin tells you when a try is done, and `T` shows it. When it has ideas, `I` shows those. So you can watch what your agent is doing.
 - **It takes as long as building what the change touches,** and sometimes two or three times that, when it also has to build the old version, or find out what changes by itself.
 
 ## What it won't do
 
-- **Change your files.** You do that, or your agent.
+- **Change your files by itself.** One of its own ideas only goes in when you say so, and comes out again when you say so. You do the rest, or your agent.
 - **Call something a fix** when a check is gone or finds less.
 - **Touch production.** A fix only gets there with a release.
 - **Guess.** When it doesn't know, it says so.
 
 ## What comes next
 
-1. **Finding the cause and trying a change,** for dbt on DuckDB. This works.
-2. **Ideas from the gremlin itself,** for when adding a few lines is enough: a row that's missing in a seed, a new value in a list, double rows, or a check that would have noticed something. It tries each idea in a copy first, and shows it as a see-through machine with the results next to it. You see the exact lines. One click puts them in your file and another takes them out again, but not when you edited that file in the meantime.
-3. **All of this on Postgres,** for dbt and for your own Python and SQL.
+Finding the cause, the gremlin's own ideas and trying a change all work for dbt on DuckDB. Next is all of this on Postgres, for dbt and for your own Python and SQL.

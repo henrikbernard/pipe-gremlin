@@ -15,6 +15,7 @@ use common::{project, run, write};
 use gremlin::{
     engine::Engine,
     floor::{Purpose, RunRequest},
+    idea::Ideas,
     release::Pad,
     rig::{Rig, Stage},
     server::{App, watch},
@@ -50,12 +51,14 @@ fn a_terminal_asks_the_world_that_is_open() {
     let engine = Arc::new(Engine::open(root).unwrap());
     run(&engine, RunRequest::default());
     let (pad, rig) = (Arc::new(Pad::beside(&engine)), Arc::new(Rig::beside(&engine)));
+    let ideas = Some(Arc::new(Ideas::beside(&engine, &rig)));
     // This came with the project, so nobody asked for it.
     write(root, ".gremlin/ask-0123456789abcdef.json", "{\"try\":{}}");
     let app = App {
         workshop: engine.clone(),
         pad,
         rig: Some(rig.clone()),
+        ideas,
         key: String::new(),
         ticket: Mutex::default(),
         address: "127.0.0.1:0".parse().unwrap(),
@@ -89,6 +92,151 @@ fn a_terminal_asks_the_world_that_is_open() {
     assert_eq!((code, why.trim()), (2, "The factory is already running"));
     drop(shift);
     assert!(is_clean(root));
+}
+
+#[test]
+fn a_terminal_can_do_what_the_gremlin_would_do() {
+    let [(_, seed), model, schema] = FILES;
+    let dir = project(&[("seeds/orders_raw.csv", seed), model, schema]);
+    let root = dir.path();
+    let text = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    let does = |is_open: bool| {
+        let (code, said, why) = gremlin(root, &["fix"]);
+        assert_eq!(code, 0, "{said}{why}");
+        for part in [
+            "\nvalue  Allow lost in orders.status\n       in models/schema.yml\n",
+            "{values: [paid, lost]}",
+            "\nskip   Leave 1 row out of orders\n",
+            "       1   select id as order_id, status from {{ ref('orders_raw') }}\n       2 + where status is distinct from 'lost'\n",
+            "~ orders  view  changed      2 → 1 rows, +0 −1",
+            "\"gremlin fix --use value\" puts that one in the file.",
+        ] {
+            assert!(said.contains(part), "{part} isn't in there:\n{said}");
+        }
+        assert_eq!([text("models/schema.yml"), text("models/orders.sql")], [schema.1, model.1]);
+
+        let (code, said, why) = gremlin(root, &["fix", "--use", "skip"]);
+        assert_eq!(
+            (code, said.contains("models/orders.sql has this now:"), said.contains("This fixes it.")),
+            (0, true, true),
+            "{said}{why}"
+        );
+        assert_eq!(said.contains("The world is open"), is_open, "{said}");
+        assert!(text("models/orders.sql").ends_with("where status is distinct from 'lost'"));
+        // It isn't in the last run yet, so there's still something to have an idea about, but not in that file.
+        let (code, _, why) = gremlin(root, &["fix", "--use", "skip"]);
+        assert_eq!((code, why.contains("models/orders.sql isn't what it was in the last run")), (2, true), "{why}");
+        let (code, said, _) = gremlin(root, &["fix", "--undo"]);
+        assert_eq!((code, said.trim()), (0, "models/orders.sql is what it was before \"Leave 1 row out of orders\"."));
+        assert_eq!(text("models/orders.sql"), model.1);
+        assert_eq!(gremlin(root, &["fix", "--undo"]).2.trim(), "There's nothing of mine in any file.");
+        assert!(is_clean(root));
+    };
+    let engine = Arc::new(Engine::open(root).unwrap());
+    run(&engine, RunRequest::default());
+    drop(engine);
+    does(false);
+    let engine = Arc::new(Engine::open(root).unwrap());
+    let (pad, rig) = (Arc::new(Pad::beside(&engine)), Arc::new(Rig::beside(&engine)));
+    let ideas = Arc::new(Ideas::beside(&engine, &rig));
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (key, ticket) = (String::new(), Mutex::default());
+    watch(Arc::new(App { workshop: engine, pad, rig: Some(rig.clone()), ideas: Some(ideas.clone()), key, ticket, address }));
+    does(true);
+    // The world shows what the terminal asked for.
+    assert_eq!(ideas.state().what, "accepted_values on orders.status");
+}
+
+#[test]
+fn a_terminal_stays_with_the_problem_that_someone_chose() {
+    let dir = project(&[
+        ("seeds/sales.csv", "id,shop,status\n1,A,paid\n2,B,paid\n3,A,lost\n"),
+        ("seeds/shops.csv", "shop\nA\n"),
+        ("models/sale_shops.sql", "select id, shop from {{ ref('sales') }}"),
+        ("models/sale_states.sql", "select id,\n\tstatus\nfrom {{ ref('sales') }}"),
+        (
+            "models/schema.yml",
+            "models:
+  - name: sale_shops
+    columns: [{name: shop, data_tests: [{relationships: {arguments: {to: ref('shops'), field: shop}}}]}]
+  - name: sale_states
+    columns: [{name: status, data_tests: [{accepted_values: {arguments: {values: [paid]}}}]}]
+",
+        ),
+    ]);
+    let root = dir.path();
+    let text = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    run(&Engine::open(root).unwrap(), RunRequest::default());
+    // The first thing that's wrong is something else, so without its name the next command would be about that.
+    let (_, said, _) = gremlin(root, &["fix", "--select", "sale_states"]);
+    for part in
+        ["\"gremlin fix --select sale_states --use value\" puts that one", "\"gremlin fix --select sale_states --task\" writes this"]
+    {
+        assert!(said.contains(part), "{part} isn't in there:\n{said}");
+    }
+    assert!(said.contains("2       status\n") && !said.contains('\u{fffd}'), "{said}");
+    assert_eq!(gremlin(root, &["fix", "--select", "sale_states", "--use", "value"]).0, 1);
+    assert_eq!(gremlin(root, &["fix", "--use", "row"]).0, 0);
+    assert_eq!((text("seeds/shops.csv").as_str(), text("models/schema.yml").contains("[paid, lost]")), ("shop\nA\nB\n", true));
+
+    // Someone edits the last one. Taking out something else instead would be a surprise.
+    fs::write(root.join("seeds/shops.csv"), "shop\nA\nB\nC\n").unwrap();
+    let (code, _, why) = gremlin(root, &["fix", "--undo"]);
+    let other = "\"gremlin fix --undo --select models/schema.yml\" takes out what I put in models/schema.yml before that.";
+    let edited = "Someone edited seeds/shops.csv since then, so take those lines out yourself.";
+    assert_eq!((code, why.trim()), (2, format!("{edited} {other}").as_str()));
+    for name in ["shops", "seeds/shops.csv"] {
+        assert_eq!(gremlin(root, &["fix", "--undo", "--select", name]).2.trim(), edited);
+    }
+    assert!(text("models/schema.yml").contains("[paid, lost]"));
+    // From somewhere else, the command still has to be about this project.
+    let (away, here) = (tempfile::tempdir().unwrap(), root.to_str().unwrap());
+    let (_, said, _) = gremlin(away.path(), &["fix", here]);
+    for part in ["--use skip\"", "--undo\"", "--task\""] {
+        assert!(said.contains(&format!("\"gremlin fix {here} {part}")), "{part} isn't in there:\n{said}");
+    }
+    assert!(said.contains(&format!("\"gremlin try {here}\"")), "{said}");
+    assert_eq!(gremlin(root, &["fix", "--undo", "--select", "sale_states"]).0, 0);
+    assert!(text("models/schema.yml").contains("[paid]"));
+    let (code, _, why) = gremlin(root, &["fix", "--undo", "--select", "sale_states"]);
+    assert_eq!((code, why.trim()), (2, "There's nothing of mine in any file that's about sale_states."));
+    // Once someone took it out themselves, there's nothing left.
+    fs::write(root.join("seeds/shops.csv"), "shop\nA\n").unwrap();
+    assert_eq!(gremlin(root, &["fix", "--undo"]).2.trim(), "There's nothing of mine in any file.");
+}
+
+#[test]
+fn a_terminal_asks_for_what_only_people_know() {
+    let dir = project(&[
+        ("seeds/sales.csv", "id,shop\n1,A\n2,B\n3,b\n4,C=D\n"),
+        ("seeds/shops.csv", "shop,city,docks\nA,Lund,3\n"),
+        ("models/shop_sales.sql", "select id, shop from {{ ref('sales') }}"),
+        (
+            "models/schema.yml",
+            "models:\n  - name: shop_sales\n    columns: [{name: shop, data_tests: [{relationships: {arguments: {to: ref('shops'), field: shop}}}]}]\n",
+        ),
+    ]);
+    let root = dir.path();
+    run(&Engine::open(root).unwrap(), RunRequest::default());
+    let (_, said, _) = gremlin(root, &["fix"]);
+    assert!(said.contains("3 + B,‹city›,‹docks›\n") && said.contains("5 + b,‹city›,‹docks›\n"), "{said}");
+    let set = |parts: &[&str]| {
+        let args: Vec<&str> = ["fix", "--use", "row"].into_iter().chain(parts.iter().flat_map(|part| ["--set", part])).collect();
+        gremlin(root, &args)
+    };
+    let (code, _, why) = set(&["B.city=Oslo", "b.docks=4", "C=D.docks="]);
+    assert_eq!((code, why.contains("--set B.docks=… --set C=D.city=… --set b.city=…")), (2, true), "{why}");
+    let (code, _, why) = set(&["city=Oslo"]);
+    let all = "B.city, B.docks, C=D.city, C=D.docks, b.city, b.docks";
+    assert_eq!((code, why.trim()), (2, format!("--set city doesn't belong to this: it can be {all}.").as_str()));
+    let (code, _, why) = set(&["B.City=Oslo"]);
+    assert_eq!((code, why.trim()), (2, "--set B.City=Oslo can be about more than one of these: B.city, b.city."));
+    let (code, said, why) = set(&["B.city=Oslo", "B.docks=", "b.city=Turku = Åbo", "b.docks=4", "C=D.city=Rome", "C=D.docks=1"]);
+    assert_eq!((code, said.contains("This fixes it.")), (0, true), "{said}{why}");
+    let rows = "B,Oslo,\nC=D,Rome,1\nb,Turku = Åbo,4\n";
+    assert_eq!(fs::read_to_string(root.join("seeds/shops.csv")).unwrap(), format!("shop,city,docks\nA,Lund,3\n{rows}"));
+    assert_eq!(gremlin(root, &["fix", "--undo"]).0, 0);
+    assert_eq!(fs::read_to_string(root.join("seeds/shops.csv")).unwrap(), "shop,city,docks\nA,Lund,3\n");
 }
 
 #[test]
@@ -171,8 +319,9 @@ fn a_terminal_waits_for_as_long_as_it_takes() {
     run(&engine, RunRequest::default());
     write(dir.path(), "models/big.sql", slow);
     let (pad, rig) = (Arc::new(Pad::beside(&engine)), Arc::new(Rig::beside(&engine)));
+    let ideas = Some(Arc::new(Ideas::beside(&engine, &rig)));
     let address = "127.0.0.1:0".parse().unwrap();
-    watch(Arc::new(App { workshop: engine.clone(), pad, rig: Some(rig), key: String::new(), ticket: Mutex::default(), address }));
+    watch(Arc::new(App { workshop: engine.clone(), pad, rig: Some(rig), ideas, key: String::new(), ticket: Mutex::default(), address }));
     let stop = thread::spawn(move || {
         thread::sleep(Duration::from_secs(14));
         engine.stop();

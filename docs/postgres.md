@@ -82,7 +82,7 @@ That plan built in schemas of its own on your dev server. This one makes databas
 - **dbt 2.** Its documentation doesn't list Postgres yet. It writes the same `manifest.json`, so it can probably be added later. Until then, Gremlin says that it needs dbt 1.
 - **The dbt command of the dbt platform.** That's also called `dbt`, but it works with the connection that's set over there, not with the one that Gremlin gives it. So Gremlin asks which dbt it is before it does anything, and stops if it's that one.
 - **Sources with a fixed `database`.** In Gremlin's database, that name is wrong, and Postgres refuses it. Gremlin says which source it is, and that `{{ target.dbname }}` works everywhere.
-- **Finding the cause and trying a change.** `F`, `T`, `gremlin fix` and `gremlin try` only work for dbt projects on DuckDB so far. Postgres [comes later](fixing.md#what-comes-next).
+- **Finding the cause and trying a change.** `F`, `I`, `T`, `gremlin fix` and `gremlin try` only work for dbt projects on DuckDB so far. Postgres [comes later](fixing.md#what-comes-next).
 - **Projects on DuckDB** stay the way they are. Running those with your own dbt could give them packages and snapshots as well. That's a choice for later.
 
 ### In this order

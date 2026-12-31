@@ -35,6 +35,7 @@ You can also get a file from [the releases](https://github.com/henrikbernard/pip
 | `R` | Run the factory, or stop it |
 | `G` | Ask the gremlin for the next problem |
 | `F` | Let the gremlin show you where a problem starts |
+| `I` | Look at what the gremlin would do about it |
 | `T` | Try what you changed, before you run it for real |
 | `X` | At raw data: let the gremlin break a copy, or see what got through. With [your own code](#without-dbt), it first shows you what it can do |
 | `L` | Go to the launch pad: see what would change in production, release it, or undo a release |
@@ -46,9 +47,11 @@ Keep your own editor open next to it. The factory follows every file you save.
 
 ## Fixing what's broken
 
-Press `F` at a machine with a red lamp. The gremlin runs back along the belts to where the problem starts, and shows you the rows that it's about. Fix it yourself, or paste the task that it writes for you into Claude Code, Codex or another coding agent. There's no AI in Gremlin itself.
+Press `F` at a machine with a red lamp. The gremlin runs back along the belts to where the problem starts, and shows you the rows that it's about.
 
-Then press `T`. Gremlin builds your change in a copy, and shows what it does to your checks, your tables and the dashboards behind them. A check that you removed or weakened doesn't count as a fix. In the terminal it's `gremlin fix` and `gremlin try`, so your agent can see for itself whether its change works.
+When a few more lines are enough, it has an idea itself: a row that's missing in a seed, a value for a list, or a filter for rows that shouldn't be there. It tries that in a copy first, and puts it on the floor as a see-through machine. Press `I` to see the exact lines and what they change. One click puts them in your file, and another takes them out again.
+
+For everything else, fix it yourself, or paste the task that the gremlin writes for you into Claude Code, Codex or another coding agent. There's no AI in Gremlin itself. Then press `T`. Gremlin builds your change in a copy, and shows what it does to your checks, your tables and the dashboards behind them. A check that you removed or weakened doesn't count as a fix. In the terminal it's `gremlin fix` and `gremlin try`, so your agent can see for itself whether its change works.
 
 [Fixing a problem](docs/fixing.md) says how. So far this only works for dbt projects on DuckDB. Version 0.1.0 doesn't have it yet, so until the next one you have to [build Gremlin yourself](CONTRIBUTING.md#build-it-yourself) for it.
 
@@ -66,7 +69,7 @@ A green check only tells you that today's data is fine. Would you notice if tomo
 
 The end of the line is everything that nothing else is made from. People may look at something before that as well, so the gremlin also says how far it got.
 
-Open an attack to see the broken rows, what changed because of them and, where Gremlin has one, a check to paste into your project. Every check it suggests was tried on both versions: it's quiet on your real data and goes off on the broken copy. **Show on the map** lets you follow the broken data through the factory.
+Open an attack to see the broken rows, what changed because of them and, where Gremlin has one, a check for your project. Every check it suggests was tried on both versions: it's quiet on your real data and goes off on the broken copy. **Show on the map** lets you follow the broken data through the factory.
 
 dbt's incremental tables are built from scratch for every attack. In real life they keep the rows they already have, so there an attack can do less, or stay longer.
 
@@ -95,7 +98,7 @@ Is your pipeline a pile of Python and SQL that fills tables in Postgres (15 or n
 
 This is about dbt projects by themselves. For your own code, with or without dbt, [it's in the guide](docs/custom-code.md#your-databases-stay-the-way-they-are).
 
-With DuckDB, Gremlin runs your project itself and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. With Postgres, it starts your own dbt in a database that it made on the server in `GREMLIN_DB`, and copies the raw tables that your project uses there, in a transaction that can't write. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in copies next to that database, and those are deleted afterwards. The same goes for a change that you try, and for a rehearsal, which starts with a copy of what production has.
+With DuckDB, Gremlin runs your project itself and builds in its own database, `.gremlin/workshop.duckdb` in the project folder. With Postgres, it starts your own dbt in a database that it made on the server in `GREMLIN_DB`, and copies the raw tables that your project uses there, in a transaction that can't write. It opens the databases in your `profiles.yml` read-only, and only while it needs them. `dbt build` keeps working on the same project. The gremlin's attacks happen in copies next to that database, and those are deleted afterwards. The same goes for a change that you try, for the gremlin's own ideas, and for a rehearsal, which starts with a copy of what production has. It only writes in the files of your project when you put one of those ideas in there, or take it out again.
 
 Only a release that you confirm, an undo or a refresh changes production. That also gives it a small extra schema, `gremlin`, with the list of releases. On Postgres, what an undo needs is in production too, in schemas such as `gremlin_7`.
 

@@ -368,6 +368,104 @@ export interface Rig {
   /** Whether someone edited the project since then. */
   outdated: boolean;
   until: number | null;
+  /** The incremental tables that keep the rows they have. */
+  lasting: string[];
+  /** The idea that this is about, for as long as that isn't in the files yet. */
+  idea: string | null;
+}
+
+/** A line of a file. One that goes has the number that it had. */
+export interface Line {
+  number: number;
+  text: string;
+  mark: "same" | "new" | "old";
+}
+
+/** New rows for a seed. What's null in there is a blank. */
+export interface Form {
+  names: string[];
+  cells: (string | null)[][];
+  delimiter: string;
+  /** Whether the file puts everything between quotes. */
+  is_quoted: boolean;
+}
+
+/** Something that only people know. */
+export interface Blank {
+  /** Which of the new rows it's in, and which of its cells it is. */
+  row: number;
+  cell: number;
+  column: string;
+  about: string;
+  /** What belongs in there, in words, and what the last row has there. */
+  kind: string;
+  like: string;
+  /** Whether a check doesn't want it to be empty. */
+  needed: boolean;
+}
+
+/** Something that the gremlin would add to one file. */
+export interface Idea {
+  id: string;
+  kind: "row" | "value" | "skip" | "once" | "check";
+  /** The machine that it changes. */
+  node: string;
+  name: string;
+  what: string;
+  /** What you had better know before you say yes. */
+  said: string[];
+  /** Without a hash for what was in the file, there's no such file yet. */
+  patch: { file: string; was: string | null };
+  lines: Line[];
+  form: Form | null;
+  blanks: Blank[];
+  /** What came of it in a copy. Null when it wasn't tried yet. */
+  result: Rig | null;
+  /** The same with incremental tables from scratch, if that makes a difference. */
+  later: Rig | null;
+}
+
+/** What people want ideas about: what's wrong with a machine or a check, or an attack that nobody noticed. */
+export type About = { trail: string | null } | { attack: { node: string; attack: string } };
+
+/** What the gremlin has in mind right now. */
+export interface Ideas {
+  stage: "empty" | "trying" | "done";
+  about: About | null;
+  /** The id of the machine or check that has the problem, and what people call it. */
+  problem: string;
+  what: string;
+  ideas: Idea[];
+  /** What it also thought of, and why that's no good. */
+  notes: string[];
+}
+
+/** Lines of the gremlin that someone put in a file. */
+export interface Kept {
+  id: string;
+  node: string;
+  name: string;
+  what: string;
+  file: string;
+  text: string;
+  /** Whether nobody edited the file since then. Only then can the gremlin take them out again. */
+  stands: boolean;
+}
+
+/** What the gremlin would try, before it does that. */
+export interface Prospects {
+  ideas: { what: string; file: string }[];
+  notes: string[];
+  /** Roughly how long that takes. */
+  seconds: number;
+}
+
+/** Where a problem starts, the same as a task for a coding agent, and what the gremlin could do about it. That last one is only
+ * there in the workshop. */
+export interface Found {
+  trail: Trail;
+  task: string;
+  prospects: Prospects | null;
 }
 
 export interface Wish {
@@ -381,10 +479,11 @@ export interface Wish {
 export type Where = "workshop" | "release" | "try";
 
 export type ServerEvent =
-  /** `rig` is null when Gremlin can't try changes in this kind of project yet. */
-  | { type: "all"; workshop: Factory; pad: Pad; release: Factory | null; rig: Rig | null; try: Factory | null }
+  /** `rig` and what follows are null when Gremlin can't try changes in this kind of project yet. */
+  | { type: "all"; workshop: Factory; pad: Pad; release: Factory | null; rig: Rig | null; try: Factory | null; ideas: Ideas | null; kept: Kept[] | null }
   | { type: "pad"; pad: Pad }
   | { type: "rig"; rig: Rig }
+  | { type: "ideas"; ideas: Ideas; kept: Kept[] }
   | ({ type: "snapshot"; floor: Where } & Factory)
   | { type: "node"; floor: Where; id: string; state: NodeState }
   | { type: "run"; floor: Where; run: Run }
@@ -463,9 +562,8 @@ export const api = {
   output: (node: string, place: Place) => ask<Code[]>(`/api/output?${about(place, { node })}`),
   columns: (node: string, place: Place) => ask<(string | null)[][]>(`/api/columns?${about(place, { node })}`),
   failures: (node: string, check: string, place: Place) => ask<Rows>(`/api/failures?${about(place, { node, check })}`),
-  /** Where a problem starts, and the same as a task for a coding agent. It's about a machine or a check, or else about whatever is
-   * wrong first. Nulls when nothing is. */
-  trail: (id: string | null, place: Place) => ask<{ trail: Trail; task: string } | { trail: null; task: null }>(`/api/trail?${about(place, id === null ? {} : { about: id })}`),
+  /** It's about a machine or a check, or else about whatever is wrong first. Nulls when nothing is. */
+  trail: (id: string | null, place: Place) => ask<Found | { trail: null }>(`/api/trail?${about(place, id === null ? {} : { about: id })}`),
   /** With `tried`, this only runs when the files are still the ones of that try. */
   run: (options: { node?: string; downstream?: boolean; full_refresh?: boolean; load?: boolean; tried?: string } = {}) => post("/api/run", options),
   stop: () => post("/api/stop", {}),
@@ -481,6 +579,15 @@ export const api = {
   attempt: (options: { full_refresh?: boolean } = {}) => post("/api/try", options),
   /** Throws the try away. The files stay the way they are. */
   discard: () => post("/api/discard", {}),
+  /** Lets the gremlin look for ideas and try them in a copy. */
+  think: (about: About) => post("/api/ideas", about),
+  /** Puts the factory as it is with an idea on the floor. */
+  show: (id: string) => post("/api/show", { id }),
+  /** Puts an idea in its file, with this in the blanks. */
+  keep: (id: string, cells: string[]) => post("/api/keep", { id, cells }),
+  takeOut: (id: string) => post("/api/takeout", { id }),
+  /** Throws the ideas away. What's in the files stays there. */
+  forget: () => post("/api/forget", {}),
   rehearse: (wish: Wish) => post("/api/rehearse", wish),
   launch: (id: string, name: string) => post<Entry>("/api/launch", { id, name }),
   undo: (target: string, id: string, name: string) => post<Entry>("/api/undo", { target, id, name }),

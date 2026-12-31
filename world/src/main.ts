@@ -3,21 +3,23 @@ import "@fontsource/barlow/latin-600.css";
 import "@fontsource/barlow-condensed/latin-600.css";
 import "@fontsource/ibm-plex-mono/latin-400.css";
 import "./styles.css";
-import { api, enter, listen, type Factory, type Pad, type Place, type ProjectNode, type Report, type Rig, type Run, type ServerEvent, type Where, type Wish } from "./api";
+import { api, enter, listen, type About, type Factory, type Found, type Ideas, type Kept, type Pad, type Place, type ProjectNode, type Report, type Rig, type Run, type ServerEvent, type Where, type Wish } from "./api";
 import { builtSince, isEdited, isReady, leadsBack, needsTry, pathOf, trailPlates, trailText, tryHealth, trying, tryPlates, tryRemark, tryState, UNTRIED } from "./fix";
 import { count } from "./flow";
 import { canFix, healthOf, isDbtOnPostgres, isLeftOut, isOwnCode, problems, remark, type Remark } from "./health";
+import { ghostsOf, ideasText, isAbout, isLast, keptOf, NO_IDEAS, problemOf, QUICK, stepOf, UP_TO_YOU, walkRemark } from "./idea";
 import { EMPTY, LAUNCH_PAD, lastText, padHealth, padRemark, platesOf, rocketOn, STAGE_TEXT, waitingText, working } from "./launch";
 import { attackable, openAttacks, raidOf, raidRemark, rawFor, verdictText } from "./trial";
 import { loadArt } from "./scene/assets";
 import { TryPanel } from "./ui/attempt";
 import { h, isTyping } from "./ui/dom";
 import { Finder } from "./ui/finder";
+import { IdeaPanel } from "./ui/idea";
 import { LaunchPanel } from "./ui/launch";
 import { miniMap } from "./ui/map";
 import { swap } from "./ui/parts";
 import { Panel, type Tab, type View } from "./ui/panel";
-import { TrailPanel, type Found } from "./ui/trail";
+import { TrailPanel } from "./ui/trail";
 import { World } from "./world";
 
 const app = document.querySelector<HTMLElement>("#app")!;
@@ -39,6 +41,14 @@ let yours = "";
 let asking = false;
 /** The problem that you followed back on this floor. */
 let found: Found | null = null;
+/** What the gremlin would do about a problem, and what's in the files because of that. */
+let ideas: Ideas = NO_IDEAS;
+let kept: Kept[] = [];
+/** Whether you asked for those ideas, and want to see them right away. */
+let curious: "now" | "later" | null = null;
+/** When the gremlin last changed a file for you. It says so itself, so for a moment there's nothing else to say about that. */
+let wrote = 0;
+const justWrote = () => Date.now() - wrote < 3000;
 /** What the gremlin is looking for right now. Whoever does something else doesn't wait for the answer any more. */
 let question: symbol | null = null;
 /** Whether another version of the files can solve the trouble on screen. */
@@ -57,7 +67,11 @@ const seesTry = () => seen() === "try";
 const place = (): Place => ({ workshop: null, release: { release: pad.id }, try: { attempt: rig.id } })[seen()];
 const active = (): Run | null => [workshop, release, attempt].find((factory) => factory?.run.running)?.run ?? null;
 /** Only one thing happens at a time. */
-const busy = () => active() !== null || working(pad) || trying(rig);
+const busy = () => active() !== null || working(pad) || trying(rig) || ideas.stage === "trying";
+/** The last try of the files. An idea that you're looking at isn't one, because it isn't in there yet. */
+const own = (): Rig => (rig.idea === null ? rig : UNTRIED);
+/** The idea that's on the floor. */
+const walked = () => (seesTry() && rig.idea !== null ? (ideas.ideas.find((idea) => idea.id === rig.idea) ?? null) : null);
 
 const stage = h("div", { class: "stage" });
 const projectName = h("h1");
@@ -66,6 +80,7 @@ const notices = h("details", { class: "notices" });
 const runButton = h("button", { class: "primary", onclick: () => startOrStop() });
 const padButton = h("button", { onclick: () => goToPad() }, h("span", { class: "dot" }), "Launch pad ", h("kbd", {}, "L"));
 const tryButton = h("button", { hidden: true, onclick: () => goToTry() });
+const ideaButton = h("button", { hidden: true, onclick: () => goToIdea() });
 const findButton = h("button", { onclick: () => find() }, "Find ", h("kbd", {}, "/"));
 const askButton = h("button", { onclick: () => ask() }, "Ask the gremlin ", h("kbd", {}, "G"));
 const progress = h("progress", { "aria-label": "Progress", hidden: true });
@@ -85,11 +100,32 @@ const panel = new Panel({
     lookInside(id);
   },
   onFollow: (id) => follow(id),
+  onCheck: (node, attack) => think({ attack: { node, attack } }, "now"),
+  onTakeOut: (id) => begin(() => takeOut(id)),
   onClose: () => closed(),
 });
 const trailPanel = new TrailPanel({
   onMachine: (id) => go(id),
   onFollow: (id) => follow(id),
+  onIdea: (id) => openIdea(id),
+  onThink: (trail) => think({ trail: problemOf(trail) }, "later"),
+  onClose: () => closed(),
+});
+const ideaPanel = new IdeaPanel({
+  onPick: (id) => openIdea(id),
+  onBack: () => goBack(),
+  onWalk: (id) => walkThrough(id),
+  onLeave: () => showFloor("workshop"),
+  onKeep: (id, cells) => keep(id, cells),
+  onTakeOut: (id) => takeOut(id),
+  onRun: ({ full_refresh }) => runTry(full_refresh),
+  onAgain: () => ideas.about && think(ideas.about, "now"),
+  onForget: () => begin(() => api.forget()),
+  onStop: () => stop(),
+  onMachine: (id) => {
+    go(id);
+    lookInside(id);
+  },
   onClose: () => closed(),
 });
 const tryPanel = new TryPanel({
@@ -131,7 +167,7 @@ const launchPanel = new LaunchPanel({
   onClose: () => closed(),
 });
 /** Only one of these is open at a time. */
-const panels = [panel, launchPanel, trailPanel, tryPanel];
+const panels = [panel, launchPanel, trailPanel, tryPanel, ideaPanel];
 const finder = new Finder((id) => {
   go(id);
   if (panels.some((one) => one.open)) lookInside(id);
@@ -146,7 +182,7 @@ const world = createWorld();
 const header = h("header", { class: "hud top" },
   h("div", { class: "plate project" }, projectName, summary, notices),
   banner,
-  h("div", { class: "buttons" }, progress, runButton, tryButton, padButton, askButton, findButton),
+  h("div", { class: "buttons" }, progress, runButton, ideaButton, tryButton, padButton, askButton, findButton),
 );
 
 app.replaceChildren(
@@ -166,6 +202,7 @@ function createWorld(): World {
         drawPrompt();
       },
       onPick: (id) => lookInside(id),
+      onGhost: (id) => openIdea(id),
     });
   } catch (error) {
     app.replaceChildren(h("p", { class: "opening" }, "This browser can't draw 3D graphics (WebGL 2). Try another browser, or use \"gremlin run\" in the terminal."));
@@ -232,11 +269,11 @@ function goToPad(): void {
 function goToTry(): void {
   if (!workshop) return;
   if (!canFix(workshop.project)) return world.say({ text: "Trying a change only works for dbt on DuckDB so far." });
-  if (needsTry(rig)) {
+  if (needsTry(own())) {
     // It hasn't started yet, but it's on its way.
     if (asking) return void (expecting = "try");
     if (expecting || busy()) return world.say({ text: "One thing at a time. Press T again when this is done." });
-    return void tryChange({ full_refresh: rig.full_refresh });
+    return void tryChange({ full_refresh: own().full_refresh });
   }
   const news = !seesTry();
   showFloor("try");
@@ -279,6 +316,107 @@ async function follow(id: string | null): Promise<void> {
   const { project, states } = floor()!;
   world.setStates(states, plates());
   world.follow(pathOf(trail), trailText(trail, project.nodes.some((node) => node.id === trail.cause)));
+  // What it would do about it is part of the answer, unless that takes long or someone is changing things already.
+  const { prospects } = answer;
+  if (prospects?.ideas.length && prospects.seconds <= QUICK && !trail.edited && !busy() && !isAbout(ideas, trail)) void think({ trail: problemOf(trail) }, "later");
+}
+
+/** Lets the gremlin try what it would do about something. */
+function think(about: About, when: "now" | "later"): Promise<void> {
+  return begin(async () => {
+    curious = when;
+    try {
+      await api.think(about);
+    } catch (error) {
+      curious = null;
+      throw error;
+    }
+  }, true);
+}
+
+/** Takes you to an idea: to the see-through machine, and to what it would do. */
+function openIdea(id: string): void {
+  const idea = ideas.ideas.find((one) => one.id === id);
+  if (!idea) return;
+  if (walked()?.id !== id) showFloor("workshop");
+  go(idea.node);
+  // From here on, the panel says it all.
+  world.say({ text: "" }, 0);
+  openPanel(ideaPanel, () => ideaPanel.about(id));
+}
+
+/** Shows the gremlin's ideas, one after another. The one at this machine comes first. */
+function goToIdea(): void {
+  if (!workshop) return;
+  if (!canFix(workshop.project)) return world.say({ text: "I only have ideas for dbt on DuckDB so far." });
+  if (ideas.stage === "trying") {
+    curious = "now";
+    return world.say({ text: "I'm still trying what I'd do. I'll show you as soon as I know what comes of it." });
+  }
+  const all = ideas.ideas;
+  if (all.length) {
+    const open = all.findIndex((idea) => idea === ideaPanel.idea);
+    if (open >= 0 && all.length === 1) return ideaPanel.close();
+    const here = open < 0 ? all.findIndex((idea) => idea.node === near) : open + 1;
+    return openIdea(all[Math.max(0, here) % all.length]!.id);
+  }
+  if (found && seen() === "workshop") {
+    if (isAbout(ideas, found.trail)) return world.say({ text: ideasText(ideas) });
+    if (found.prospects?.ideas.length) return void think({ trail: problemOf(found.trail) }, "now");
+    return world.say({ text: found.prospects?.notes[0] ?? UP_TO_YOU });
+  }
+  // Ideas are about the last run, so that's where this goes on, with the same problem. Without one on screen, that comes first.
+  const problem = found && problemOf(found.trail);
+  showFloor("workshop");
+  if (problem) void follow(problem);
+  else followHere();
+}
+
+/** Back from an idea to what it's about. */
+function goBack(): void {
+  const { about, problem } = ideas;
+  if (!about) return;
+  if ("attack" in about) {
+    showFloor("workshop");
+    go(about.attack.node);
+    return lookInside(about.attack.node, "Attacks", about.attack.attack);
+  }
+  const known = found;
+  if (known && seen() === "workshop" && isAbout(ideas, known.trail)) openPanel(trailPanel, () => trailPanel.about(known));
+  else {
+    showFloor("workshop");
+    void follow(problem);
+  }
+}
+
+/** Puts the factory as it is with this idea on the floor. */
+function walkThrough(id: string): void {
+  const idea = ideas.ideas.find((one) => one.id === id);
+  if (!idea || !isLast(idea, stepOf(idea, kept), rig) || !attempt) return void expect("try", () => api.show(id));
+  showFloor("try");
+  world.say(floorRemark(), 14);
+}
+
+/** Puts an idea in the file that it's for. */
+async function keep(id: string, cells: string[]): Promise<void> {
+  const idea = ideas.ideas.find((one) => one.id === id);
+  // What you filled in takes another try, and that one is yours.
+  asking = cells.length > 0;
+  try {
+    await api.keep(id, cells);
+  } catch (error) {
+    asking = false;
+    throw error;
+  }
+  wrote = Date.now();
+  world.say({ text: `It's in ${idea?.patch.file ?? "the file"} now. ${cells.length ? "Let me see what that does." : "Run the factory to make it real."}` });
+}
+
+async function takeOut(id: string): Promise<void> {
+  const file = kept.find((one) => one.id === id)?.file;
+  wrote = Date.now();
+  await api.takeOut(id);
+  world.say({ text: `I took it out. ${file ?? "The file"} is what it was before.` });
 }
 
 function stopAsking(): void {
@@ -331,7 +469,7 @@ function ask(): void {
   if (!here) return;
   const { project, states, run, trials } = here;
   if (seesRelease()) world.say(releaseRemark());
-  else if (seesTry()) world.say(tryRemark(rig));
+  else if (seesTry()) world.say(floorRemark());
   else {
     // When the factory works, it also talks about what the checks would miss, and about production.
     const works = !run.running && project.nodes.length > 0 && project.nodes.every((n) => ["good", "warning"].includes(healthOf(n, states[n.id])));
@@ -340,6 +478,9 @@ function ask(): void {
   }
   turn++;
 }
+
+/** What came of a try, or of an idea. */
+const floorRemark = (): Remark => (rig.idea === null ? tryRemark(rig) : walkRemark(ideas.ideas.find((idea) => idea.id === rig.idea) ?? null, rig));
 
 /** The machines that keep the release from going out. */
 const culprits = () => (release && pad.stage === "blocked" ? release.project.nodes.filter((n) => healthOf(n, release!.states[n.id]) === "bad") : []);
@@ -432,9 +573,11 @@ function drawTrial(): Report | null {
   world.watch(report);
   panel.watch(report);
   // Next to the panel about it, this would say the same thing twice.
-  banner.hidden = !report && (seesRelease() ? launchPanel.open : !seesTry() || tryPanel.open);
+  const idea = walked();
+  banner.hidden = !report && (seesRelease() ? launchPanel.open : !seesTry() || (idea ? ideaPanel.open : tryPanel.open));
   banner.classList.toggle("of-release", !report && seesRelease());
-  banner.classList.toggle("of-try", !report && seesTry());
+  banner.classList.toggle("of-try", !report && seesTry() && !idea);
+  banner.classList.toggle("of-idea", !report && idea !== null);
   const back = (words: string, action: () => void) => h("button", { onclick: action }, words, h("kbd", {}, "Esc"));
   if (report) {
     const name = project.nodes.find((n) => n.id === report.node)?.name ?? report.node;
@@ -453,6 +596,14 @@ function drawTrial(): Report | null {
         back("Back to the workshop ", () => showFloor("workshop")),
       ),
     );
+  } else if (idea) {
+    swap(banner,
+      h("p", {}, h("strong", {}, "This is only an idea."), rig.outdated ? ` It shows the factory with this: ${idea.what}. The files have changed since, so it can be different by now.` : ` It shows the factory after the next run with this: ${idea.what}. In the real one and in your files, nothing has changed.`),
+      h("div", { class: "actions" },
+        h("button", { onclick: () => openIdea(idea.id) }, "What it does ", h("kbd", {}, "I")),
+        back("Back to the workshop ", () => showFloor("workshop")),
+      ),
+    );
   } else if (seesTry()) {
     swap(banner,
       h("p", {}, h("strong", {}, "This is only a try."), ` It shows the factory after the next run, with ${rig.outdated ? "the files as they were a moment ago" : "the files as they are now"}. In the real one, nothing has changed.`),
@@ -467,8 +618,9 @@ function drawTrial(): Report | null {
 
 async function startOrStop(): Promise<void> {
   if (busy()) return stop();
+  if (walked()) return world.say({ text: "This is only an idea. Put it in the file first, and then a run makes it real." });
   // What you tried is also what you get, if that was good.
-  if (!seesRelease()) return runTry(seesTry() && isReady(rig) && rig.full_refresh);
+  if (!seesRelease()) return runTry(seesTry() && isReady(own()) && rig.full_refresh);
 }
 
 async function stop(): Promise<void> {
@@ -494,6 +646,7 @@ function drawPrompt(): void {
   if (prompts.hidden) return;
   const parts = [h("button", { class: "prompt", onclick: () => lookInside(near!) }, h("kbd", {}, "E"), node ? `Look inside ${node.name}` : "Open the launch pad")];
   if (node && canFollow(here!, node)) parts.push(h("button", { class: "prompt", onclick: () => follow(node.id) }, h("kbd", {}, "F"), "Find the cause"));
+  if (node && ghosts().some((ghost) => ghost.node === node.id)) parts.push(h("button", { class: "prompt wonder", onclick: () => goToIdea() }, h("kbd", {}, "I"), "Look at the idea"));
   if (node && canBreak(here!, node)) {
     parts.push(h("button", { class: "prompt mischief", onclick: () => loose(node.id) }, h("kbd", {}, "X"), known(node.id) ? "What got through" : isOwnCode(here!.project) ? "Ways to break it" : "Break a copy"));
   }
@@ -519,14 +672,21 @@ function drawHud(): void {
   summary.textContent = raided ? `The gremlin is breaking a copy of ${raided.name}`
     : run.running && run.now ? `Running ${run.now}`
     : seesRelease() || working(pad) ? `Release for ${pad.target} · ${STAGE_TEXT[pad.stage].toLowerCase()}`
-    : seesTry() || trying(rig) ? `Try · ${trying(rig) ? tryState(rig).toLowerCase() : mood}` : `${machines} · ${mood}`;
-  runButton.hidden = seesRelease() && !busy();
+    : ideas.stage === "trying" ? "The gremlin is trying an idea in a copy"
+    : seesTry() || trying(rig) ? `${walked() ? "Idea" : "Try"} · ${trying(rig) ? tryState(rig).toLowerCase() : mood}` : `${machines} · ${mood}`;
+  runButton.hidden = (seesRelease() || walked() !== null) && !busy();
   runButton.replaceChildren(busy() ? "Stop " : "Run the factory ", h("kbd", {}, "R"));
   padButton.dataset.health = padHealth(pad);
-  tryButton.hidden = !workshop || !canFix(workshop.project) || (rig.stage === "empty" && !isEdited(workshop.project, workshop.states));
-  tryButton.disabled = needsTry(rig) && busy();
-  tryButton.dataset.health = rig.outdated ? "changed" : tryHealth(rig);
-  swap(tryButton, h("span", { class: "dot" }), h("span", {}, trying(rig) ? "Trying the change " : needsTry(rig) ? "Try the change " : "What the change does "), h("kbd", {}, "T"));
+  const change = own();
+  tryButton.hidden = !workshop || !canFix(workshop.project) || (change.stage === "empty" && !isEdited(workshop.project, workshop.states));
+  tryButton.disabled = needsTry(change) && busy();
+  tryButton.dataset.health = change.outdated ? "changed" : tryHealth(change);
+  swap(tryButton, h("span", { class: "dot" }), h("span", {}, trying(change) ? "Trying the change " : needsTry(change) ? "Try the change " : "What the change does "), h("kbd", {}, "T"));
+  const many = ideas.ideas.length;
+  ideaButton.hidden = !many && ideas.stage !== "trying";
+  const steps = ideas.ideas.map((idea) => stepOf(idea, kept));
+  ideaButton.dataset.step = ideas.stage === "trying" ? "trying" : (["ready", "kept"] as const).find((step) => steps.includes(step)) ?? "old";
+  swap(ideaButton, h("span", { class: "dot" }), h("span", {}, ideas.stage === "trying" ? "Trying an idea " : many === 1 ? "The gremlin's idea " : `${many} ideas `), h("kbd", {}, "I"));
   const going = active();
   progress.hidden = !busy();
   // Without a number, the bar only shows that something is going on.
@@ -546,11 +706,21 @@ function drawPad(): void {
   world.setRocket(rocketOn(pad, run), pad.stage === "leaving");
   const project = workshop?.project ?? null;
   launchPanel.update({ pad, run, project, busy: busy(), shown: seesRelease(), broken: culprits() });
-  tryPanel.update({ rig, run: attempt?.run ?? null, project, busy: busy(), shown: seesTry() });
+  tryPanel.update({ rig: own(), run: attempt?.run ?? null, project, busy: busy(), shown: seesTry() });
+  drawIdeas();
+}
+
+/** The see-through machines. They're about the workshop, and an attack that you're watching isn't. */
+const ghosts = () => (seen() === "workshop" && !watched ? ghostsOf(ideas, kept) : []);
+
+function drawIdeas(): void {
+  world.setGhosts(ghosts());
+  trailPanel.update({ ideas, kept, busy: busy() });
+  ideaPanel.update({ ideas, kept, rig, busy: busy(), shown: seesTry() });
 }
 
 function view(): View {
-  return { ...floor()!, place: place(), busy: busy(), cargo: { workshop: [], release: pad.cargo, try: rig.items }[seen()] };
+  return { ...floor()!, place: place(), busy: busy(), cargo: { workshop: [], release: pad.cargo, try: rig.items }[seen()], kept };
 }
 
 /** Everything, from the start. */
@@ -602,19 +772,21 @@ function onEvent(event: ServerEvent): void {
     const first = workshop === null;
     changeFloor(() => {
       ({ release, pad, try: attempt } = event);
-      rig = event.rig ?? UNTRIED;
+      [rig, ideas, kept] = [event.rig ?? UNTRIED, event.ideas ?? NO_IDEAS, event.kept ?? []];
       if (!factoryAt(wanted)) wanted = "workshop";
     });
     // Whatever you asked for, this tab didn't hear how it went.
     if (expecting !== "try" || !trying(rig)) expecting = null;
     if (!trying(rig)) asking = false;
     else if (asking && rig.id) [yours, asking] = [rig.id, false];
+    if (ideas.stage !== "trying") curious = null;
     onWorkshop(event.workshop);
     if (first && !["empty", "settled"].includes(pad.stage)) world.say(releaseRemark(0), 14);
     return;
   }
   if (event.type === "pad") return onPad(event.pad);
   if (event.type === "rig") return onRig(event.rig);
+  if (event.type === "ideas") return onIdeas(event.ideas, event.kept);
   if (event.type === "snapshot") {
     const { floor: where, project, states, run, trials } = event;
     const now = { project, states, run, trials };
@@ -654,7 +826,7 @@ function onWorkshop(now: Factory): void {
   if (started) world.say(run.raid ? { node: run.raid, text: "Watch this." } : { text: "Here we go." }, 2.5);
   else if (finished && run.stopped) world.say({ text: run.raid ? "Stopped. The broken copy is gone." : "Stopped. Nothing half-built was left behind." });
   else if (finished && run.raid) world.say(raidRemark(project, run.raid, raidOf(trials[run.raid], run.raid_number)));
-  else if (!before || finished || edited) {
+  else if (!before || finished || (edited && !justWrote())) {
     turn = 1;
     world.say(remark(project, states, run), before ? 8 : 14);
   }
@@ -715,6 +887,29 @@ function onPad(now: Pad): void {
   }
 }
 
+function onIdeas(now: Ideas, files: Kept[]): void {
+  const before = ideas;
+  [ideas, kept] = [now, files];
+  // A run throws them away, and then there's nothing to see any more.
+  if (now.stage === "empty" && ideaPanel.open) ideaPanel.close();
+  const here = floor();
+  if (!here) return;
+  panel.update(view());
+  drawTrial();
+  drawPad();
+  drawHud();
+  if (now.stage === before.stage || now.stage === "trying") return;
+  const when = curious;
+  curious = null;
+  // When someone stopped it, or it didn't work out, that speaks for itself.
+  if (now.stage === "empty") return;
+  if (ideaPanel.open && !ideaPanel.idea) ideaPanel.close();
+  if (when === "now" && now.ideas[0]) return openIdea(now.ideas[0].id);
+  if (when) world.sayNext(ideasText(now));
+  // Someone in a terminal can want to know as well.
+  else if (now.ideas.length) world.say({ text: `Someone asked me about ${now.what}. ${ideasText(now)}` }, 12);
+}
+
 function onRig(now: Rig): void {
   const before = rig;
   const asked = expecting === "try";
@@ -726,13 +921,22 @@ function onRig(now: Rig): void {
     rig = now;
     if (now.id !== before.id || now.stage === "empty") attempt = null;
     if (now.stage === "empty" && wanted === "try") wanted = "workshop";
-    if (now.id && now.id !== before.id && asked) wanted = "try";
+    if (now.id && asked && (now.id !== before.id || now.idea !== null)) wanted = "try";
   });
   if (now.id !== before.id || now.stage !== before.stage) drawFloor();
   else {
     if (seesTry()) drawTrial();
     drawPad();
     drawHud();
+  }
+  // An idea was tried before, so there's nothing to wait for. And once it's in a file, whoever did that knows.
+  if (now.stage === "done" && ideas.ideas.some((idea) => idea.result?.id === now.id)) {
+    if (asked && now.idea !== null) {
+      expecting = null;
+      drawFloor();
+      world.say(floorRemark(), 14);
+    }
+    return;
   }
   if (now.stage === before.stage) return;
   if (now.stage === "empty") {
@@ -746,7 +950,7 @@ function onRig(now: Rig): void {
     expecting = next;
     // When it didn't work out, the reason is on screen already. And after a run it speaks for itself.
     if (trying(before)) world.say({ text: "" }, 0);
-    else if (!active()) world.say({ text: "The try is gone. Your files are the way you left them." });
+    else if (!active() && !justWrote() && before.idea === null) world.say({ text: "The try is gone. Your files are the way you left them." });
     return;
   }
   if (now.stage !== "done") {
@@ -760,7 +964,8 @@ function onRig(now: Rig): void {
   const { text, node } = tryRemark(now);
   if (seesTry() && node) return world.say({ text, node }, 14);
   // On another floor, it would run to a machine that looks fine there.
-  const more = seesTry() || tryPanel.open ? "" : " Press T to look at it.";
+  const isHere = seesTry() || tryPanel.open || (ideaPanel.idea !== null && keptOf(ideaPanel.idea, kept) !== null);
+  const more = isHere ? "" : " Press T to look at it.";
   world.say({ text: `${mine ? "" : "Someone tried a change. "}${text}${more}` }, 14);
 }
 
@@ -789,9 +994,10 @@ addEventListener("keydown", (e) => {
     if (launchPanel.open) launchPanel.close();
     else goToPad();
   } else if (e.code === "KeyT") {
-    if (tryPanel.open && !needsTry(rig)) tryPanel.close();
+    if (tryPanel.open && !needsTry(own())) tryPanel.close();
     else goToTry();
-  } else if (e.code === "KeyF") followHere();
+  } else if (e.code === "KeyI") goToIdea();
+  else if (e.code === "KeyF") followHere();
   else if (e.code === "KeyX") loose(meant(canBreak));
   else if (e.code === "KeyR") void startOrStop();
   else if (e.code === "KeyG") ask();

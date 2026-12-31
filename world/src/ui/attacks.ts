@@ -1,7 +1,7 @@
 // What the gremlin did to a copy of a raw table, and whether anybody noticed.
 import { api, type Advice, type Attack, type Evidence, type Place, type Project, type ProjectNode, type Report, type Run, type Trial } from "../api";
 import { count } from "../flow";
-import { isOwnCode, progressIn } from "../health";
+import { canFix, isOwnCode, progressIn } from "../health";
 import { happened, RESULT_TEXT, sorted, triesOf, troubleIn, verdictText, type Try } from "../trial";
 import { h } from "./dom";
 import { note, recipe, rowTable, swap } from "./parts";
@@ -11,6 +11,8 @@ export interface AttackEvents {
   onAttack(node: string, attacks?: string[]): void;
   /** Shows on the factory floor what this attack did. */
   onWatch(node: string, attack: string): void;
+  /** Tries the check that would have noticed an attack. */
+  onCheck(node: string, attack: string): void;
 }
 
 export interface AttackView {
@@ -141,7 +143,7 @@ export class AttackList {
   }
 
   private proof(project: Project, attack: Attack, report: Report): HTMLElement[] {
-    const { place, version } = this.view!;
+    const { place, version, busy } = this.view!;
     const key = JSON.stringify({ ...report, outdated: false, version: place ? version : "" });
     const found = this.evidence.get(key);
     if (found === undefined) {
@@ -160,7 +162,11 @@ export class AttackList {
         now.rows.length ? rowTable(now, "Only in the broken version") : null);
     }
     const { advice } = found;
-    if (advice) parts.push(h("h4", {}, "How your checks could notice"), h("p", {}, advice.text), ...advise(advice, nameOf(report.node)));
+    if (advice) {
+      const canTry = advice.code !== null && !place && canFix(project);
+      parts.push(h("h4", {}, "How your checks could notice"), h("p", {}, advice.text), ...advise(advice, nameOf(report.node)),
+        canTry ? h("div", { class: "actions" }, h("button", { disabled: busy, title: "After that, the gremlin can put it in the file for you", onclick: () => this.events.onCheck(report.node, report.id) }, "Try this check in a copy")) : null);
+    }
     return parts.filter((part) => part !== null);
   }
 }

@@ -1,5 +1,5 @@
 // Looking inside a machine: its rows, code, columns, checks and what the gremlin did to it.
-import { api, type Cargo, type Code, type Factory, type Kind, type NodeState, type Place, type ProjectNode, type Report } from "../api";
+import { api, type Cargo, type Code, type Factory, type Kept, type Kind, type NodeState, type Place, type ProjectNode, type Report } from "../api";
 import { leadsBack } from "../fix";
 import { count, rowsText } from "../flow";
 import { canFix, checkText, failureText, healthOf, healthText, isDbtOnPostgres, isHook, isInDbt, isLeftOut, isMissing, isOwnCode, makersText } from "../health";
@@ -34,6 +34,8 @@ export interface View extends Factory {
   busy: boolean;
   /** What the release does to production, or what the change does that someone tries. */
   cargo: Cargo[];
+  /** What's in the files because of the gremlin. */
+  kept: Kept[];
 }
 
 export interface PanelEvents extends AttackEvents {
@@ -41,6 +43,8 @@ export interface PanelEvents extends AttackEvents {
   onTravel(node: string): void;
   /** Finds out where the problem of this machine or check starts. */
   onFollow(id: string): void;
+  /** Takes lines of the gremlin out of their file again. */
+  onTakeOut(id: string): void;
   onClose(): void;
 }
 
@@ -179,6 +183,7 @@ export class Panel {
   private drawHead(node: ProjectNode, state?: NodeState): void {
     const { project, states, place, busy } = this.view!;
     const health = healthOf(node, state);
+    const kept = place ? [] : this.view!.kept.filter((one) => one.node === node.id && one.stands);
     const facts = [
       state?.rows != null ? rowsText(state.rows) : null,
       state?.ms != null && state.status === "built" ? `took ${duration(state.ms)}` : null,
@@ -226,6 +231,9 @@ export class Panel {
       parents.length ? this.links("Comes from", parents) : null,
       children.length ? this.links("Goes to", children) : null,
       hint ? h("p", { class: "hint" }, hint) : null,
+      ...kept.map(({ id, what, file }) => h("div", { class: "kept" },
+        h("p", {}, h("strong", {}, "From the gremlin: "), `${what}. That's in ${file}.`),
+        h("button", { disabled: busy, onclick: () => this.events.onTakeOut(id) }, "Take it out again"))),
       actions.length ? h("div", { class: "actions" }, ...actions) : null,
     ];
     swap(this.head, ...parts.filter((p) => p !== null));

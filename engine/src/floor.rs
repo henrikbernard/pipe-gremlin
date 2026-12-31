@@ -555,6 +555,12 @@ impl Floor {
         let found = trials.get(id).and_then(|t| t.found.iter().find(|(r, _)| r.attack.id == attack));
         found.map(|(_, details)| details.clone()).context("The gremlin hasn't tried that yet")
     }
+
+    /// What an attack did, in words.
+    pub fn attacked(&self, id: &str, attack: &str) -> Option<String> {
+        let trials = lock(&self.trials);
+        trials.get(id)?.found.iter().find(|(report, _)| report.attack.id == attack).map(|(report, _)| report.attack.text.clone())
+    }
 }
 
 /// A bug while building one machine must not leave the others waiting for it forever.

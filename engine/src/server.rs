@@ -30,6 +30,7 @@ use walkdir::WalkDir;
 use crate::{
     desk::Desk,
     floor::{Factory, Job, RaidRequest, RunRequest, Stopped},
+    idea::{About, Ideas},
     production::{What, hex},
     release::{Pad, Wish},
     rig::{self, Rig},
@@ -48,6 +49,8 @@ pub struct App {
     pub pad: Arc<Pad>,
     /// Where changes are tried. Nothing for a project where Gremlin can't do that yet.
     pub rig: Option<Arc<Rig>>,
+    /// What the gremlin would do about a problem. Also only there when it can try that.
+    pub ideas: Option<Arc<Ideas>>,
     pub key: String,
     /// Can be swapped for the key once, by the browser that Gremlin starts itself. Other users of
     /// this computer can see the arguments of a program, so the real key must not be among them.
@@ -79,6 +82,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/run", post(run))
         .route("/api/try", post(attempt))
         .route("/api/discard", post(discard))
+        .route("/api/ideas", post(think))
+        .route("/api/show", post(show))
+        .route("/api/keep", post(keep))
+        .route("/api/takeout", post(take_out))
+        .route("/api/forget", post(forget))
         .route("/api/attack", post(attack))
         .route("/api/rehearse", post(rehearse))
         .route("/api/launch", post(launch))
@@ -183,7 +191,7 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-/// The workshop, the launch pad with the release that's on it, and the change that someone tried.
+/// The workshop, the launch pad with the release that's on it, the change that someone tried, and what the gremlin has in mind.
 fn everything(app: &App) -> String {
     let release = app.pad.release().map(|release| release.engine.snapshot());
     let attempt = app.rig.as_ref().and_then(|rig| rig.attempt()).map(|attempt| attempt.engine.snapshot());
@@ -195,6 +203,8 @@ fn everything(app: &App) -> String {
         "release": release,
         "rig": rig,
         "try": attempt,
+        "ideas": app.ideas.as_ref().map(|ideas| ideas.state()),
+        "kept": app.ideas.as_ref().map(|ideas| ideas.kept()),
     })
     .to_string()
 }
@@ -257,6 +267,10 @@ struct TargetQuery {
 impl App {
     fn rig(&self) -> Result<&Arc<Rig>> {
         self.rig.as_ref().context(rig::NOT_YET)
+    }
+
+    fn ideas(&self) -> Result<&Arc<Ideas>> {
+        self.ideas.as_ref().context(rig::NOT_YET)
     }
 }
 
@@ -324,15 +338,21 @@ async fn differences(State(app): State<Arc<App>>, Query(q): Query<NodeQuery>) ->
     answer(app, move |app| app.rig()?.examples(&q.place.attempt.unwrap_or_default(), &q.node)).await
 }
 
-/// Where a problem starts, and the same as a task for a coding agent.
+/// Where a problem starts, the same as a task for a coding agent, and what the gremlin could try itself.
 async fn trail(State(app): State<Arc<App>>, Query(q): Query<TrailQuery>) -> Response {
     let work = move |app: &App| {
         // First, because there can be another release on the pad by the time it knows.
         let state = app.pad.state();
         let target = q.place.release.as_ref().filter(|id| **id == state.id).map(|_| state.target);
-        let trail = ask(app, &q.place, |factory| factory.trail(q.about.as_deref()))?;
+        let is_workshop = q.place.release.is_none() && q.place.attempt.is_none();
+        let ideas = app.ideas.as_ref().filter(|_| is_workshop);
+        let trail = match ideas {
+            Some(ideas) => ideas.follow(q.about.as_deref())?,
+            None => ask(app, &q.place, |factory| factory.trail(q.about.as_deref()))?,
+        };
         let task = trail.as_ref().map(|trail| trail.task(target.as_deref()));
-        Ok(json!({"trail": trail, "task": task}))
+        let prospects = trail.as_ref().zip(ideas).map(|(trail, ideas)| ideas.prospects(trail));
+        Ok(json!({"trail": trail, "task": task, "prospects": prospects}))
     };
     answer(app, work).await
 }
@@ -349,6 +369,7 @@ async fn run(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> R
     // After this, a try has nothing new to say any more.
     let work = |app: &App, job: Job| {
         app.rig.iter().for_each(|rig| rig.discard());
+        app.ideas.iter().for_each(|ideas| ideas.discard());
         job()
     };
     start(app, &headers, &body, plan, work).await
@@ -375,6 +396,83 @@ async fn discard(State(app): State<Arc<App>>) -> Response {
         let _shift = rig.start()?;
         rig.discard();
         Ok(json!({"discarded": true}))
+    })
+    .await
+}
+
+/// Lets the gremlin look for ideas, and try each of them next to the workshop. That changes no file of the project.
+async fn think(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    let plan = |app: &App, about: About| {
+        app.ideas()?;
+        Ok((app.rig()?.start()?, about))
+    };
+    start(app, &headers, &body, plan, |app, (shift, about)| app.ideas()?.think(shift, &about, None)).await
+}
+
+/// Which idea it's about.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdeaRequest {
+    id: String,
+}
+
+/// Lets someone walk through the factory as it is with an idea.
+async fn show(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    match asked::<IdeaRequest>(&headers, &body) {
+        Ok(ask) => {
+            let work = move |app: &App| {
+                let _shift = app.rig()?.start()?;
+                app.ideas()?.show(&ask.id)?;
+                Ok(json!({"shown": true}))
+            };
+            answer(app, work).await
+        }
+        Err(refused) => *refused,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepRequest {
+    id: String,
+    /// What a person typed in the blanks.
+    #[serde(default)]
+    cells: Vec<String>,
+}
+
+/// Puts an idea in the file that it's for. The page only says which one, and what someone typed in it. Never what else goes in there,
+/// or where. After that, it shows what the project does now.
+async fn keep(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    let plan = |app: &App, ask: KeepRequest| {
+        let shift = app.rig()?.start()?;
+        app.ideas()?.keep(&ask.id, &ask.cells)?;
+        Ok((shift, ask.id))
+    };
+    start(app, &headers, &body, plan, |app, (shift, id)| app.ideas()?.follow_up(shift, &id)).await
+}
+
+/// Takes an idea out of its file again.
+async fn take_out(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
+    match asked::<IdeaRequest>(&headers, &body) {
+        Ok(ask) => {
+            let work = move |app: &App| {
+                let _shift = app.rig()?.start()?;
+                app.ideas()?.take_out(&ask.id)?;
+                Ok(json!({"gone": true}))
+            };
+            answer(app, work).await
+        }
+        Err(refused) => *refused,
+    }
+}
+
+/// Throws away what the gremlin has in mind. What's in the files already stays there.
+async fn forget(State(app): State<Arc<App>>) -> Response {
+    answer(app, |app| {
+        let ideas = app.ideas()?;
+        let _shift = app.rig()?.start()?;
+        ideas.discard();
+        Ok(json!({"forgotten": true}))
     })
     .await
 }
@@ -496,8 +594,8 @@ async fn stop(State(app): State<Arc<App>>) -> Response {
 
 /// Rebuilds the world when files in the project change, and does what someone in a terminal asks for.
 pub fn watch(app: Arc<App>) {
-    if let Some(rig) = &app.rig {
-        Desk::open(&app.workshop.root).tend(app.workshop.clone(), rig.clone());
+    if let (Some(rig), Some(ideas)) = (&app.rig, &app.ideas) {
+        Desk::open(&app.workshop.root).tend(rig.clone(), ideas.clone());
     }
     thread::spawn(move || {
         let workshop = &app.workshop;
@@ -506,12 +604,14 @@ pub fn watch(app: Arc<App>) {
             thread::sleep(Duration::from_millis(700));
             app.pad.tidy();
             app.rig.iter().for_each(|rig| rig.tidy());
+            app.ideas.iter().for_each(|ideas| ideas.tidy());
             let current = signature(&workshop.root, &workshop.sources());
             if current == known {
                 continue;
             }
             app.pad.project_changed();
             app.rig.iter().for_each(|rig| rig.project_changed());
+            app.ideas.iter().for_each(|ideas| ideas.project_changed());
             match workshop.reload() {
                 Ok(true) => {
                     known = current;

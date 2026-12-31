@@ -406,6 +406,11 @@ impl Warehouse {
     }
 }
 
+/// An empty database that has nothing to do with the workshop.
+pub fn scratch() -> Result<Connection> {
+    Ok(Connection::open_in_memory_with_flags(config()?)?)
+}
+
 fn config() -> Result<Config> {
     let config = Config::default().enable_autoload_extension(false)?;
     Ok(config.with("autoinstall_known_extensions", "false")?.with("allow_community_extensions", "false")?)
@@ -481,10 +486,19 @@ pub fn build(conn: &Connection, node: &Node, full_refresh: bool) -> Result<u64> 
 
 /// Reads a seed file, guessing column types by the same rules as dbt.
 fn seed_query(conn: &Connection, node: &Node) -> Result<String> {
+    seed_query_for(conn, node, &node.path)
+}
+
+/// What a seed would be if this were its file, as a query in brackets.
+pub fn seed(conn: &Connection, node: &Node, file: &Path) -> Result<String> {
+    Ok(format!("({})", seed_query_for(conn, node, file)?))
+}
+
+fn seed_query_for(conn: &Connection, node: &Node, path: &Path) -> Result<String> {
     let delimiter = node.config.get("delimiter").and_then(|d| d.as_str()).unwrap_or(",");
     let file = format!(
         "read_csv({}, header = true, all_varchar = true, quote = '\"', escape = '\"', delim = {})",
-        quote_text(&node.path.to_string_lossy()),
+        quote_text(&path.to_string_lossy()),
         quote_text(delimiter)
     );
     let names = column_names(conn, &file)?;

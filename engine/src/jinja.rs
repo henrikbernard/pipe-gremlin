@@ -675,7 +675,7 @@ fn keep(out: &mut String, text: &str, inside: bool) {
 }
 
 /// Just behind the end of a tag. What's in quotes doesn't end it.
-fn end_of_tag(text: &str, close: &str) -> usize {
+pub(crate) fn end_of_tag(text: &str, close: &str) -> usize {
     let (mut quote, mut escaped) = (None, false);
     for (at, c) in text.char_indices().skip(2) {
         match quote {
@@ -706,6 +706,11 @@ fn end_of_raw(text: &str) -> usize {
 
 pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// A name that someone wrote in SQL, without the quotes around it. A quote in the name itself still counts double in there.
+pub fn unquoted(name: &str) -> &str {
+    name.strip_prefix('"').and_then(|name| name.strip_suffix('"')).unwrap_or(name)
 }
 
 pub fn quote_text(text: &str) -> String {

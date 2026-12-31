@@ -22,6 +22,8 @@ export const COLORS = {
   gremlin: 0x8d54b8,
   gremlinDark: 0x5f3585,
   eye: 0xffd54a,
+  /** What the gremlin would change. */
+  idea: 0x4fc3ff,
   /** Lines and names on the ground. */
   chalk: 0xf6f1dd,
 } as const;

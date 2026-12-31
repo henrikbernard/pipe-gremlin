@@ -6,6 +6,7 @@ pub mod engine;
 pub mod example;
 pub mod files;
 pub mod floor;
+pub mod idea;
 pub mod jinja;
 pub mod lineage;
 pub mod pipeline;
